@@ -206,12 +206,58 @@ class TestPreLlmCallHook(unittest.TestCase):
 
     def test_injects_rules_when_withheld_on_first_turn(self):
         p = self._provider()
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True):
+        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
+                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
+                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False):
             result = p.pre_llm_call(platform="cli", is_first_turn=True)
-        self.assertIsInstance(result, dict)
+        assert isinstance(result, dict), result
         self.assertIn("context", result)
         self.assertIn("# Oracle 26ai Memory Rules", result["context"])
         self.assertIn("'memory' toolset", result["context"])
+        # Healthy gated session: the tools do reach the model, so the note must
+        # not cry warning (#38).
+        self.assertNotIn("WARNING", result["context"])
+
+    def test_warns_when_oracle_toolset_also_disabled(self):
+        p = self._provider()
+        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
+                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
+                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=True), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            result = p.pre_llm_call(platform="cli", is_first_turn=True)
+        assert isinstance(result, dict), result
+        context = result["context"]
+        self.assertIn("# Oracle 26ai Memory Rules", context)
+        # Loud, actionable: names the situation, the fix, and what not to do.
+        self.assertIn("WARNING: no oracle_* tool is offered", context)
+        self.assertIn("'oracle' toolset is disabled for this platform", context)
+        self.assertIn("hermes tools enable oracle", context)
+        self.assertIn("MEMORY.md", context)
+        self.assertTrue(any("no oracle_* tool can reach this session" in line for line in logs.output),
+                        logs.output)
+
+    def test_warns_when_registry_copy_never_registered(self):
+        p = self._provider()
+        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
+                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", False), \
+                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            result = p.pre_llm_call(platform="cli", is_first_turn=True)
+        assert isinstance(result, dict), result
+        context = result["context"]
+        self.assertIn("WARNING: no oracle_* tool is offered", context)
+        self.assertIn("did not register in this process", context)
+        self.assertTrue(any("no oracle_* tool can reach this session" in line for line in logs.output),
+                        logs.output)
+
+    def test_no_warning_logged_when_tools_reach_the_session(self):
+        p = self._provider()
+        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
+                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
+                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False):
+            with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                result = p.pre_llm_call(platform="cli", is_first_turn=True)
+        self.assertIsNotNone(result)
 
 
 class TestPreToolCallHook(unittest.TestCase):
@@ -260,6 +306,203 @@ class TestPreToolCallHook(unittest.TestCase):
             p = self._oracle_only_provider()
             p._hermes_home = home
             self.assertIsNone(p.pre_tool_call(tool_name="write_file", args={"path": str(Path(td) / "notes.txt")}))
+
+
+class TestOracleToolsetDisabled(unittest.TestCase):
+    """The mirror of Hermes' resolution for the plugin's own 'oracle' toolset
+    (#38): only a successful resolution that leaves 'oracle' out counts."""
+
+    def test_true_when_oracle_absent_from_saved_list(self):
+        saved = _install_hermes_cli(
+            platform_toolsets={"cli": ["browser", "file", "web"]},
+            enabled={"browser", "file", "web"},
+        )
+        try:
+            self.assertTrue(oracle_plugin._oracle_toolset_disabled("cli"))
+        finally:
+            _restore_modules(saved)
+
+    def test_false_when_oracle_present(self):
+        saved = _install_hermes_cli(
+            platform_toolsets={"cli": ["browser", "file", "web", "oracle"]},
+            enabled={"browser", "file", "web", "oracle"},
+        )
+        try:
+            self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"))
+        finally:
+            _restore_modules(saved)
+
+    def test_false_when_platform_has_no_saved_list(self):
+        # No saved list: plugin toolsets default on, memory included or not.
+        saved = _install_hermes_cli(platform_toolsets={}, enabled=set())
+        try:
+            self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"))
+        finally:
+            _restore_modules(saved)
+
+    def test_desktop_resolves_as_cli(self):
+        saved = _install_hermes_cli(
+            platform_toolsets={"cli": ["browser"]},
+            enabled={"browser"},
+        )
+        try:
+            self.assertTrue(oracle_plugin._oracle_toolset_disabled("desktop"))
+        finally:
+            _restore_modules(saved)
+
+    def test_false_on_exception(self):
+        saved = _install_hermes_cli(load_config_raises=True)
+        try:
+            self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"))
+        finally:
+            _restore_modules(saved)
+
+
+class TestGatedSessionSimulation(unittest.TestCase):
+    """#38 end to end, without a database: a session whose platform toolset
+    list has no 'memory' entry still gets the eight oracle_* tools (registry
+    copy under the plugin's own toolset) and the rule block (pre_llm_call),
+    and a tool call through the registry handler reaches the live provider."""
+
+    def setUp(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def tearDown(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def _gated_config(self, *, oracle_enabled=True):
+        """A saved cli list without 'memory'; 'oracle' in or out of the resolved
+        set as the argument says."""
+        enabled = {"browser", "file", "web"} | ({"oracle"} if oracle_enabled else set())
+        return _install_hermes_cli(
+            platform_toolsets={"cli": ["browser", "file", "web"]},
+            enabled=enabled,
+        )
+
+    def test_tools_and_rules_present_with_memory_toolset_off(self):
+        saved = self._gated_config()
+        try:
+            mock_ctx = MagicMock()
+            oracle_plugin.register(mock_ctx)
+
+            # The eight oracle_* tools are registered under the plugin's own
+            # 'oracle' toolset — independent of the gated-off 'memory' one.
+            self.assertEqual(mock_ctx.register_tool.call_count, len(oracle_plugin.TOOL_SCHEMAS))
+            names = [c.kwargs["name"] for c in mock_ctx.register_tool.call_args_list]
+            self.assertEqual(names, [s["name"] for s in oracle_plugin.TOOL_SCHEMAS])
+            self.assertTrue(all(c.kwargs["toolset"] == "oracle" for c in mock_ctx.register_tool.call_args_list))
+            self.assertTrue(oracle_plugin._TOOLSET_REGISTERED)
+
+            # The rule block arrives through pre_llm_call, and says the tools
+            # are available (they are: registry copy + enabled toolset).
+            provider = mock_ctx.register_memory_provider.call_args[0][0]
+            result = provider.pre_llm_call(platform="cli", is_first_turn=True)
+            self.assertIsInstance(result, dict)
+            self.assertIn("# Oracle 26ai Memory Rules", result["context"])
+            self.assertNotIn("WARNING", result["context"])
+        finally:
+            _restore_modules(saved)
+
+    def test_registry_handler_reaches_the_live_provider(self):
+        saved = self._gated_config()
+        try:
+            mock_ctx = MagicMock()
+            oracle_plugin.register(mock_ctx)
+            handlers = {c.kwargs["name"]: c.kwargs["handler"] for c in mock_ctx.register_tool.call_args_list}
+
+            live = oracle_plugin.OracleMemoryProvider()
+            live._pool = MagicMock()
+            live._session_id = "sess-gated"
+            live.handle_tool_call = MagicMock(return_value='{"result": "ok"}')
+            oracle_plugin._register_live_provider(live)
+
+            out = handlers["oracle_search"]({"query": "x"}, session_id="sess-gated")
+            self.assertEqual(out, '{"result": "ok"}')
+            live.handle_tool_call.assert_called_once_with("oracle_search", {"query": "x"})
+        finally:
+            _restore_modules(saved)
+
+    def test_warning_path_when_oracle_toolset_also_off(self):
+        saved = self._gated_config(oracle_enabled=False)
+        try:
+            mock_ctx = MagicMock()
+            oracle_plugin.register(mock_ctx)
+            provider = mock_ctx.register_memory_provider.call_args[0][0]
+            with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+                result = provider.pre_llm_call(platform="cli", is_first_turn=True)
+            self.assertIn("WARNING: no oracle_* tool is offered", result["context"])
+            self.assertIn("hermes tools enable oracle", result["context"])
+        finally:
+            _restore_modules(saved)
+
+    def test_normal_setup_unchanged_with_memory_on(self):
+        # memory present: nothing withheld, so pre_llm_call stays silent even
+        # though the registry copy exists (redundant but harmless, README).
+        saved = _install_hermes_cli(
+            platform_toolsets={"cli": ["memory", "browser"]},
+            enabled={"memory", "browser", "oracle"},
+        )
+        try:
+            mock_ctx = MagicMock()
+            oracle_plugin.register(mock_ctx)
+            self.assertEqual(mock_ctx.register_tool.call_count, len(oracle_plugin.TOOL_SCHEMAS))
+            provider = mock_ctx.register_memory_provider.call_args[0][0]
+            self.assertIsNone(provider.pre_llm_call(platform="cli", is_first_turn=True))
+        finally:
+            _restore_modules(saved)
+
+
+class _BareCtxWithoutRegisterTool:
+    """A PluginContext shape from a Hermes build without register_tool (#38)."""
+
+    def __init__(self):
+        self.providers = []
+        self.hooks = []
+
+    def register_memory_provider(self, provider):
+        self.providers.append(provider)
+
+    def register_hook(self, name, fn):
+        self.hooks.append(name)
+
+
+class TestRegisterWarnings(unittest.TestCase):
+    def setUp(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def tearDown(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def test_warns_once_when_register_tool_is_absent(self):
+        ctx = _BareCtxWithoutRegisterTool()
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            oracle_plugin.register(ctx)
+            oracle_plugin.register(ctx)  # second load must not re-warn
+        self.assertEqual(len(ctx.providers), 2)  # provider still registers
+        self.assertEqual(len([h for h in ctx.hooks if h == "pre_llm_call"]), 2)
+        warnings = [line for line in logs.output if "no PluginContext.register_tool" in line]
+        self.assertEqual(len(warnings), 1, logs.output)
+        self.assertFalse(oracle_plugin._TOOLSET_REGISTERED)
+
+    def test_warns_naming_tools_that_failed_to_register(self):
+        mock_ctx = MagicMock()
+        mock_ctx.register_tool.side_effect = lambda **kwargs: (_ for _ in ()).throw(
+            RuntimeError("duplicate name")
+        ) if kwargs.get("name") == "oracle_add" else None
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            oracle_plugin.register(mock_ctx)
+        self.assertTrue(oracle_plugin._TOOLSET_REGISTERED)  # guard still set
+        joined = "\n".join(logs.output)
+        self.assertIn("oracle_add", joined)
+        self.assertIn("failed to register", joined)
 
 
 if __name__ == "__main__":
