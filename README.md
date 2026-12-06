@@ -232,6 +232,7 @@ Calling `oracle_add` again with the same `memory_id` updates the row in place (t
 
 - **`oracle-skill-corpus`** — discover and materialize shared-corpus skills dynamically from Oracle ADB at runtime without local disk installation.
 - **`oracle-import`** — bulk-ingest conversation archives (ShareGPT / Claude / ChatGPT / JSON) and large documents into ADB without LLM rate limits or context inflation.
+- **`oracle-write-audit`** — audit local session state for Oracle writes that failed or were dropped (#40/#42), report the gaps, and plan opt-in recovery; read-only, standalone, no Hermes-core changes.
 
 ## Shared Multi-Server Skill Corpus
 

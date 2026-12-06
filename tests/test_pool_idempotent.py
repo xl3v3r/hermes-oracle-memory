@@ -40,8 +40,10 @@ class TestPoolIdempotent(unittest.TestCase):
             mock_session_pool.assert_called_once()
             self.assertEqual(provider._session_id, "session-2")
 
-    def test_queue_background_insert_before_initialize_drops_safely(self):
-        """Verify _queue_background_insert before init drops silently without raising or leaking memory."""
+    def test_queue_background_insert_before_initialize_drops_loudly(self):
+        """Verify _queue_background_insert before init does not raise or leak
+        memory, and reports every drop (#40/#42): a WARNING with the row's
+        identifiers each time, counted in health()."""
         provider = oracle_plugin.OracleMemoryProvider()
         self.assertIsNone(provider._pool)
         self.assertFalse(provider._initialized)
@@ -62,7 +64,7 @@ class TestPoolIdempotent(unittest.TestCase):
 
         # Provider background threads or pending queues must remain clean
         self.assertEqual(len(provider._sync_threads), 0)
-        self.assertTrue(provider._bg_drop_warned)
+        self.assertEqual(provider.health()["write_drops"]["background"], 10)
 
     def test_health_shape_and_values(self):
         """Verify health() returns the required diagnostic keys: pool, rows, last_write, init_error."""

@@ -196,12 +196,14 @@ class TestOracleChunkAndImport(unittest.TestCase):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
         mock_ctx.register_memory_provider.assert_called_once()
-        self.assertEqual(mock_ctx.register_skill.call_count, 2)
+        self.assertEqual(mock_ctx.register_skill.call_count, 3)
         registered_skills = {call[0][0]: call[0][1] for call in mock_ctx.register_skill.call_args_list}
         self.assertIn("oracle-import", registered_skills)
         self.assertTrue(registered_skills["oracle-import"].exists())
         self.assertIn("oracle-skill-corpus", registered_skills)
         self.assertTrue(registered_skills["oracle-skill-corpus"].exists())
+        self.assertIn("oracle-write-audit", registered_skills)
+        self.assertTrue(registered_skills["oracle-write-audit"].exists())
 
     def test_register_without_skill_support(self):
         class MinimalContext:

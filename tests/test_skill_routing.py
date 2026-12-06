@@ -378,7 +378,7 @@ class TestBundledSkillDescriptions(unittest.TestCase):
         ss = oracle_plugin._sync_skills_module()
         root = Path(__file__).resolve().parent.parent / "skills"
         files = sorted(root.glob("*/SKILL.md"))
-        self.assertEqual(len(files), 2)
+        self.assertEqual(len(files), 3)
         for f in files:
             fm, _ = ss.parse_frontmatter(f.read_text(encoding="utf-8"))
             desc = str(fm.get("description") or "")

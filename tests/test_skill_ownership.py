@@ -358,7 +358,11 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         self.assertEqual(calls, [("b", "handoff")])
         self.assertNotIn(b._lifecycle_key("handoff"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
 
-    def test_pending_event_of_stopping_provider_dropped(self):
+    def test_pending_event_of_stopping_provider_is_reported_not_silently_dropped(self):
+        # #40: when the provider stops while a coalesced event waits and no
+        # live peer can take it, the event still runs only once -- but the drop
+        # is reported at WARNING every time and counted in health(), not
+        # logged at INFO and forgotten.
         a, _, _ = _provider()
         gate, entered = threading.Event(), threading.Event()
         calls = []
@@ -371,7 +375,8 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
                 patch("pathlib.Path.home", return_value=Path(td)), \
                 patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(a, "_skill_ingest_once", side_effect=ingest):
+                patch.object(a, "_skill_ingest_once", side_effect=ingest), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             a.on_skill_lifecycle("edited", "drop")
             self.assertTrue(entered.wait(5))
             a.on_skill_lifecycle("edited", "drop")
@@ -380,6 +385,8 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
             for t in list(a._sync_threads):
                 t.join(5)
         self.assertEqual(calls, ["drop"])
+        self.assertEqual(a.health()["write_drops"]["lifecycle"], 1)
+        self.assertTrue(any("drop" in r.getMessage() for r in cm.records))
         self.assertNotIn(a._lifecycle_key("drop"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
         self.assertNotIn(a._lifecycle_key("drop"), oracle_plugin._LIFECYCLE_PENDING)
 

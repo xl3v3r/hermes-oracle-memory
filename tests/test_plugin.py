@@ -92,6 +92,14 @@ class TestSkillLifecycleHook(unittest.TestCase):
         capture.start()
         self.addCleanup(capture.stop)
 
+    def _routable_provider(self, mock_ctx):
+        """A registered provider whose pool is open, so skill-event routing
+        (#40: no dead-self fallback) delivers the event to its own hook
+        instead of reporting it as undeliverable."""
+        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider._pool = MagicMock()
+        return provider
+
     def test_register_hooks_on_skill_lifecycle(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
@@ -108,7 +116,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_used_action(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
@@ -135,7 +143,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_loaded_action(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
@@ -165,18 +173,21 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_ignored_actions(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         for ignored in ("created", "archived", "patched", "edited", "unknown"):
-            with patch.object(provider, "_queue_background_insert") as mock_insert:
+            with patch.object(provider, "_queue_background_insert") as mock_insert, \
+                 patch.object(provider, "_schedule_skill_lifecycle") as mock_schedule:
                 hook_cb(action=ignored, skill_name="test-skill", session_id="s1")
                 mock_insert.assert_not_called()
+                if ignored == "unknown":
+                    mock_schedule.assert_not_called()
 
     def test_on_skill_lifecycle_empty_skill_name(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
@@ -186,7 +197,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_failsafe_on_exception(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert", side_effect=RuntimeError("Insert failed")):
@@ -199,7 +210,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_dict_argument(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
@@ -212,7 +223,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_on_skill_lifecycle_session_id_fallback(self):
         mock_ctx = MagicMock()
         oracle_plugin.register(mock_ctx)
-        provider = mock_ctx.register_memory_provider.call_args[0][0]
+        provider = self._routable_provider(mock_ctx)
         provider._session_id = "provider-session-default"
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
@@ -384,13 +395,21 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
             a_ins.assert_called_once()
         self.assertTrue(b._write_queue.empty())
 
-    def test_queue_on_dead_provider_with_no_live_peer_drops_cleanly(self):
+    def test_queue_on_dead_provider_with_no_live_peer_reports_every_drop(self):
+        # #40/#42: with no live peer the row cannot be written; the drop is
+        # reported at WARNING EVERY time with the row's identifiers and counted
+        # in health() -- never once-then-DEBUG.
         b = oracle_plugin.OracleMemoryProvider()
         b._initialized = True; b._pool = None; b._write_stop.set()
-        b._queue_background_insert(memory_id="m1", session_id="s", role="fact",
-                                   content="c", target="memory", metadata={})
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            for i in range(2):
+                b._queue_background_insert(memory_id=f"m{i}", session_id="s", role="fact",
+                                           content="c", target="memory", metadata={"kind": "turn"})
         self.assertTrue(b._write_queue.empty())
         self.assertIsNone(b._write_worker)
+        self.assertEqual(len(cm.records), 2)
+        self.assertTrue(all(f"m{i}" in r.getMessage() for i, r in enumerate(cm.records)))
+        self.assertEqual(b.health()["write_drops"]["background"], 2)
 
     def test_shutdown_unregisters_provider(self):
         a = self._live("sess-A")

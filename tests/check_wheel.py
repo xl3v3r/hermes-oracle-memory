@@ -30,6 +30,8 @@ REQUIRED = (
     "scripts/sync_skills.py",
     "skills/oracle-import/SKILL.md",
     "skills/oracle-skill-corpus/SKILL.md",
+    "skills/oracle-write-audit/SKILL.md",
+    "skills/oracle-write-audit/scripts/audit_write_gaps.py",
 )
 
 
@@ -91,7 +93,7 @@ def check_installed() -> list[str]:
             pass
 
     plugin.register(Context())
-    for name in ("oracle-import", "oracle-skill-corpus"):
+    for name in ("oracle-import", "oracle-skill-corpus", "oracle-write-audit"):
         if name not in registered:
             problems.append(f"bundled skill {name} was not registered")
         elif not registered[name].exists():
