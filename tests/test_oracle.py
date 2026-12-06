@@ -40,6 +40,9 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_contains_query_edge_cases(self):
         provider = oracle_plugin.OracleMemoryProvider()
+        # Weighted term selection (the first eight words); rrf's stop-word-
+        # aware selection is covered in tests/test_fusion.py.
+        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
 
         # No usable term (None, empty, punctuation, short words): no text leg.
         # tests/test_fusion.py covers what the callers do with that.
@@ -62,6 +65,9 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_contains_query_reserved_words(self):
         provider = oracle_plugin.OracleMemoryProvider()
+        # Under rrf "not" and "and" are stop words and never reach CONTAINS;
+        # this checks the wrapping under the weighted selection.
+        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
 
         # Test queries with reserved words: not, and, or, accum, minus, within
         # Note: 'or' has length 2, so it is filtered out by the len(t) > 2 length check
@@ -368,6 +374,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
+        # The fallback keeps the vector score as it is under weighted; the
+        # rrf score of a one-leg row is covered in tests/test_fusion.py.
+        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
 
         mock_cur = MagicMock()
         mock_cur.arraysize = 64
@@ -509,6 +518,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
+        # The weighted scores and the prefix boost; the rrf fusion of the
+        # same shape is covered in tests/test_fusion.py.
+        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
 
         mock_cur = MagicMock()
         mock_cur.arraysize = 64
