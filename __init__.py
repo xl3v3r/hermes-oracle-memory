@@ -531,6 +531,9 @@ _LIVE_SEQ = itertools.count(1)
 # duplicate tool names, so guard the whole block: the first load in a process
 # owns the registrations (#38).
 _TOOLSET_REGISTERED = False
+# Set once when a Hermes build exposes no PluginContext.register_tool, so the
+# consequence is logged per process, not per load (#38).
+_REG_TOOL_ABSENT_WARNED = False
 # The provider instance that owns the registry copy of the oracle_* tools:
 # the handler routes through it when no live provider serves the caller's
 # session. The claim gate (#147659) refuses callers of other profiles.
@@ -540,9 +543,10 @@ _REGISTRY_PROVIDER = None  # type: ignore[assignment]  # set by register()
 def _reset_registration_state() -> None:
     """Reset the process-wide registration flags so tests can re-run register()
     in isolation (Hermes itself never calls this)."""
-    global _TOOLSET_REGISTERED, _REGISTRY_PROVIDER
+    global _TOOLSET_REGISTERED, _REGISTRY_PROVIDER, _REG_TOOL_ABSENT_WARNED
     _TOOLSET_REGISTERED = False
     _REGISTRY_PROVIDER = None
+    _REG_TOOL_ABSENT_WARNED = False
 
 
 def _make_registry_tool_handler(name: str) -> Callable[..., str]:
@@ -2032,6 +2036,30 @@ def _memory_block_withheld(platform: str) -> bool:
             return False  # no saved list: the default toolset includes memory
         enabled = _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True)
         return "memory" not in enabled
+    except Exception:
+        return False
+
+
+def _oracle_toolset_disabled(platform: str) -> bool:
+    """True only when the platform-toolset resolution SUCCEEDS and the plugin's
+    own 'oracle' toolset (#38) is not among the enabled toolsets for *platform*.
+
+    Same resolution as _memory_block_withheld, so agent.disabled_toolsets and a
+    saved list that leaves 'oracle' out both count. False when the toolset is
+    on, and false when the resolution cannot run: unknown is not off — the
+    registry copy defaults on, and a false alarm would name a fix the operator
+    never needed."""
+    try:
+        from hermes_cli.config import load_config
+        from hermes_cli.tools_config import _get_platform_tools
+
+        config = load_config()
+        resolve_platform = "cli" if platform == "desktop" else platform
+        platform_toolsets = config.get("platform_toolsets") or {}
+        if platform_toolsets.get(resolve_platform) is None:
+            return False  # no saved list: plugin toolsets default on
+        enabled = _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True)
+        return "oracle" not in enabled
     except Exception:
         return False
 
@@ -4996,7 +5024,14 @@ class OracleMemoryProvider(MemoryProvider):
         system-prompt block (the memory toolset is gated off for this platform,
         which also suppresses system_prompt_block — #38). Only the first turn
         of a session carries the digest; later turns keep the rules through
-        their own context. Nothing is injected when the block is present."""
+        their own context. Nothing is injected when the block is present.
+
+        The digest says whether the oracle_* tools actually reach the session:
+        the plugin's registry copy must have registered AND the 'oracle'
+        toolset must be enabled for the platform. When either fails, the note
+        becomes a loud warning naming the situation, the setting that fixes it
+        and what not to do instead — an oracle-only deployment must never
+        silently lose Oracle (#38)."""
         data = args[0] if args and isinstance(args[0], dict) else {}
         platform = kwargs.get("platform") or data.get("platform") or ""
         if not isinstance(platform, str) or not platform:
@@ -5011,14 +5046,35 @@ class OracleMemoryProvider(MemoryProvider):
             rules = ""
         if not rules:
             return None
-        return {
-            "context": (
-                f"{rules}\n\n"
+        if not _TOOLSET_REGISTERED or _oracle_toolset_disabled(platform):
+            reason = (
+                "the plugin's registry copy of these tools did not register in this process"
+                if not _TOOLSET_REGISTERED
+                else "the plugin's own 'oracle' toolset is disabled for this platform"
+            )
+            logger.warning(
+                "Oracle memory: the 'memory' toolset is gated off for platform %r and %s "
+                "— no oracle_* tool can reach this session (#38). Fix: hermes tools enable "
+                "oracle (or re-enable the platform's toolsets), then start a new session.",
+                platform, reason,
+            )
+            note = (
+                "WARNING: no oracle_* tool is offered in this session. The 'memory' toolset "
+                f"is disabled for this platform and {reason}. Do not work around this by "
+                "importing the plugin in a side process, and do not write facts to MEMORY.md. "
+                "To restore the tools: run `hermes tools enable oracle` (add --platform <p> "
+                "for another platform), or re-enable the toolsets for this platform in the "
+                "Hermes configuration, then start a new session. Any Oracle rows recalled "
+                "into this conversation are read-only context until then: they cannot be "
+                "searched, stored, or opened in full."
+            )
+        else:
+            note = (
                 "(These Oracle 26ai memory rules are sent here because the 'memory' "
                 "toolset is disabled for this platform; the oracle_* tools are "
                 "still available through the plugin's own 'oracle' toolset.)"
             )
-        }
+        return {"context": f"{rules}\n\n{note}"}
 
     def pre_tool_call(self, *args: Any, **kwargs: Any) -> dict[str, str] | None:
         """Enforce the oracle_only policy: refuse the built-in memory tool and
@@ -6631,7 +6687,7 @@ _safe_varchar_bytes = OracleMemoryProvider._safe_varchar_bytes
 
 
 def register(ctx) -> None:
-    global _TOOLSET_REGISTERED, _REGISTRY_PROVIDER
+    global _TOOLSET_REGISTERED, _REGISTRY_PROVIDER, _REG_TOOL_ABSENT_WARNED
     provider = OracleMemoryProvider()
     ctx.register_memory_provider(provider)
     if hasattr(ctx, "register_hook"):
@@ -6654,7 +6710,20 @@ def register(ctx) -> None:
     # separately from 'memory', so the tools stay available either way.
     # Registered once per process: the plugin's register() can run again on
     # later loads (status probes), and the registry rejects duplicate names.
-    if hasattr(ctx, "register_tool") and not _TOOLSET_REGISTERED:
+    if not hasattr(ctx, "register_tool"):
+        # No registry copy is possible on this Hermes build: with the 'memory'
+        # toolset also gated off, no oracle_* tool reaches any session. The
+        # pre_llm_call digest warns in-session; leave the trace in agent.log
+        # too, once per process (#38).
+        if not _REG_TOOL_ABSENT_WARNED:
+            _REG_TOOL_ABSENT_WARNED = True
+            logger.warning(
+                "Oracle memory: this Hermes build exposes no PluginContext.register_tool; "
+                "the oracle_* tools will only be offered while the 'memory' toolset is "
+                "enabled for the platform (#38)."
+            )
+    elif not _TOOLSET_REGISTERED:
+        failed: list[str] = []
         for schema in TOOL_SCHEMAS:
             name = schema.get("name")
             if not isinstance(name, str):
@@ -6669,9 +6738,16 @@ def register(ctx) -> None:
                     description="Oracle 26ai memory tool (oracle toolset, independent of the 'memory' toolset).",
                 )
             except Exception as exc:
+                failed.append(name)
                 logger.debug("Failed to register registry tool %s: %s", name, exc)
         _REGISTRY_PROVIDER = provider
         _TOOLSET_REGISTERED = True
+        if failed:
+            logger.warning(
+                "Oracle memory: %d of %d registry tools failed to register (%s); those "
+                "oracle_* tools stay unavailable until the next process start (#38)",
+                len(failed), len(TOOL_SCHEMAS), ", ".join(failed),
+            )
     if hasattr(ctx, "register_skill"):
         try:
             skill_path = Path(__file__).parent / "skills" / "oracle-import" / "SKILL.md"
