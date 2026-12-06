@@ -70,6 +70,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_POOL_IDLE_TIMEOUT` | `300` | Seconds an idle pooled session above the pool minimum stays open |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
@@ -138,7 +139,19 @@ By default (`off`) every session that uses the table reads and writes the same r
 | `auto` | the caller's own rows | the operator's rows (`global`) |
 | `required` | the caller's own rows | the operator's rows on `cli`, `tui` and `cron`; on any other platform the provider refuses to start |
 
-The identity is what Hermes passes to the provider: the gateway session key (for the API server, the `X-Hermes-Session-Key` header), or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
+The identity is what Hermes passes to the provider: the gateway session key, or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
+
+On Hermes 0.23.3 and later an API-server session reaches the provider with the session **route** as its gateway session key — `agent:<agent>:api_server:dm:<session id>` — not the value of the `X-Hermes-Session-Key` header. The route carries the frontend's session id, so without help every chat gets its own scope and one user's facts do not carry across their chats; sending `X-Hermes-Session-Key` alone does not change this on those versions. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. It takes a named preset or a custom pattern, and the first capture group is the user:
+
+| Value | Session id | Scope |
+|---|---|---|
+| `owui` | `owui-<user uuid>-<chat>-<task>` | `u:owui:<user uuid>`, lower case |
+| `re:^portal-(?P<user>[a-z0-9]+)-` | `portal-alice-771` | `u:api:alice` |
+
+- The preset `owui` matches the Open WebUI session id `owui-<user uuid>-…` and scopes the user under `owui:`. A custom pattern `re:<regular expression>` is matched from the start of the session id; its first capture group — or a group named `user` — is the user, scoped under `api:`. An unknown preset name, an invalid pattern, a pattern longer than 200 characters and a pattern with no capture group all fail closed.
+- The scope **key stays the full route**, so a tool call (whose caller key is the route) keeps matching; only the stored rows are grouped per user. Rows written earlier under per-chat scopes stay in the table under their old scope and are not moved.
+- With the setting unset, API-server sessions keep today's per-session (per-chat) scope. With it set, a session whose id names no user is refused in `required` mode — the chat runs, memory stays off, and every memory tool call returns the error — and falls back to the per-chat scope in `auto` mode.
+- Everything that is not an API-server route — other platforms, `cli`, `tui`, `cron`, and forks — is unaffected.
 
 In a scoped session:
 

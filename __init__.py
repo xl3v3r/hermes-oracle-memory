@@ -95,6 +95,25 @@ _SCOPE_WRITE = "scope_id = :scope"
 # Platforms where the caller is the operator of this machine.
 _SCOPE_LOCAL_PLATFORMS = frozenset({"cli", "tui", "cron", "local", "curator"})
 _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
+# Per-user scope for API-server sessions (#43). On Hermes 0.23.3+ an API-server
+# session reaches initialize() with the session ROUTE as its gateway session
+# key ("agent:<agent>:api_server:dm:<session id>"), not the value of the
+# X-Hermes-Session-Key header, so the route carries the chat id and every chat
+# would get its own scope. HERMES_ORACLE_SCOPE_API_SESSION names a preset or a
+# custom pattern that extracts the end user from the session id instead. The
+# scope KEY stays the full route: a tool call's caller_gsk is the route, so a
+# key other than the route would fail _caller_refusal with a mismatch.
+_API_SESSION_SETTING = "HERMES_ORACLE_SCOPE_API_SESSION"
+_API_PATTERN_MAX_LEN = 200
+_API_ROUTE_RE = re.compile(r"^agent:[^:]+:api_server:dm:(.+)$")
+_UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+# Named presets: name -> (compiled pattern, scope prefix, lowercase the user).
+# The first capture group of each pattern is the user token; the scope is
+# "u:<prefix>:<user>". Add a preset here to support another frontend.
+_API_SESSION_PRESETS = {
+    # Open WebUI sends X-Hermes-Session-Id "owui-<user uuid>-<chat>-<task>".
+    "owui": (re.compile(rf"^owui-({_UUID_RE})(?:-|$)"), "owui", True),
+}
 _SCOPED_CHUNK_DESCRIPTION = (
     "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
     "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
@@ -193,13 +212,100 @@ def _is_fork(kwargs: dict[str, Any]) -> bool:
     return bool(kwargs.get("parent_session_id")) and isinstance(ctx, str) and ctx not in ("", "primary", "cron")
 
 
-def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Scope:
+def _parse_api_session_setting(value: str):
+    """Parse HERMES_ORACLE_SCOPE_API_SESSION: a named preset or 're:<pattern>'.
+
+    Returns ``(match_user, error)``. ``match_user(session_id)`` returns the user
+    string for the scope (or None when the session id names no user); on error
+    it is None and ``error`` explains. A custom pattern's first capture group —
+    or a group named ``user`` — is the user identity, scoped under ``api:``."""
+    value = (value or "").strip()
+    if not value:
+        return None, ""
+    if value.startswith("re:"):
+        pattern = value[3:].strip()
+        if not pattern:
+            return None, f"{_API_SESSION_SETTING}: 're:' needs a regular expression"
+        if len(pattern) > _API_PATTERN_MAX_LEN:
+            return None, f"{_API_SESSION_SETTING}: the pattern is longer than {_API_PATTERN_MAX_LEN} characters"
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            return None, f"{_API_SESSION_SETTING}: the pattern is not a valid regular expression ({exc})"
+        if "user" in compiled.groupindex:
+            group: Any = "user"
+        elif compiled.groups >= 1:
+            group = 1
+        else:
+            return None, f"{_API_SESSION_SETTING}: the pattern needs one capture group for the user"
+
+        def match_custom(session_id: str, _compiled=compiled, _group=group) -> str | None:
+            hit = _compiled.match(session_id)
+            if not hit:
+                return None
+            user = (hit.group(_group) or "").strip()
+            return f"api:{user}" if user else None
+
+        return match_custom, ""
+    preset = _API_SESSION_PRESETS.get(value)
+    if preset is None:
+        return None, (
+            f"{_API_SESSION_SETTING}={value!r} is neither a known preset "
+            f"({', '.join(sorted(_API_SESSION_PRESETS))}) nor a 're:<pattern>'"
+        )
+    compiled, prefix, lowercase = preset
+
+    def match_preset(session_id: str, _compiled=compiled, _prefix=prefix, _lower=lowercase) -> str | None:
+        hit = _compiled.match(session_id)
+        if not hit:
+            return None
+        user = (hit.group(1) or "").strip()
+        if not user:
+            return None
+        return f"{_prefix}:{user.lower() if _lower else user}"
+
+    return match_preset, ""
+
+
+def _api_server_scope(mode: str, key: str, api_session: str) -> "_Scope | None":
+    """Per-user memory scope for an API-server session (#43), or None to fall
+    through to the generic derivation below.
+
+    Applies only when HERMES_ORACLE_SCOPE_API_SESSION is set. The session id is
+    taken from the route's last segment; a matching user gives the scope
+    "u:<prefix>:<user>" while the KEY stays the full route, so _caller_refusal
+    keeps matching the caller's session key. With no match, required mode fails
+    closed and auto mode falls through to today's per-chat scope. An invalid
+    setting fails closed in every mode but off."""
+    value = (api_session or "").strip()
+    if not value:
+        return None  # not configured: today's per-chat behaviour
+    match_user, error = _parse_api_session_setting(value)
+    if error or match_user is None:
+        return _Scope(error=error or f"{_API_SESSION_SETTING}: no user pattern")
+    hit = _API_ROUTE_RE.match(key) if key else None
+    if not hit:
+        return None  # not an API-server route (or no key): fall through
+    user = match_user(hit.group(1))
+    if user:
+        return _Scope(_scope_name(user), key)
+    if mode == "required":
+        return _Scope(
+            error=f"HERMES_ORACLE_SCOPE_MODE=required: the API-server session id names no user "
+            f"({_API_SESSION_SETTING} is set but matched nothing), so no memory scope can be bound"
+        )
+    return None  # auto: fall through to the per-chat scope
+
+
+def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "") -> _Scope:
     """The memory scope of a session, from what Hermes passes to initialize()
     (never from tool arguments or the database user).
 
     session key -> "u:<key>"; else platform + user id -> "u:<platform>:<id>";
     else 'global' in auto mode and on local platforms, an error otherwise.
-    A fork takes the scope of its live *parent* provider or fails closed."""
+    A fork takes the scope of its live *parent* provider or fails closed.
+    On platform api_server with HERMES_ORACLE_SCOPE_API_SESSION set (*api_session*),
+    the end user is taken from the session id instead; see _api_server_scope."""
     mode = mode.strip().lower() if isinstance(mode, str) else ""
     if mode in ("", "off"):
         return _Scope()
@@ -213,11 +319,17 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Sco
             error=f"HERMES_ORACLE_SCOPE_MODE={mode}: this forked agent's parent session has no live memory "
             "provider in this process, so its memory scope is unknown"
         )
-    key = _scope_key(kwargs.get("gateway_session_key"))
-    if key:
-        return _Scope(_scope_name(key), key)
     platform = kwargs.get("platform")
     platform = platform.strip() if isinstance(platform, str) else ""
+    key = _scope_key(kwargs.get("gateway_session_key"))
+    if platform == "api_server":
+        scoped = _api_server_scope(mode, key, api_session)
+        if scoped is not None:
+            return scoped
+        # None: the setting is unset, the key is not an API-server route, or
+        # auto mode named no user. Fall through to today's behaviour below.
+    if key:
+        return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
     user_id = "" if user_id is None or isinstance(user_id, bool) else str(user_id).strip()
     if platform and user_id:
@@ -226,7 +338,7 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Sco
         return _Scope(_SCOPE_GLOBAL)
     return _Scope(
         error=f"HERMES_ORACLE_SCOPE_MODE=required: no session key or user id on platform "
-        f"{platform or 'unknown'!r} (send X-Hermes-Session-Key), so no memory scope can be bound"
+        f"{platform or 'unknown'!r}, so no memory scope can be bound"
     )
 
 
@@ -2136,7 +2248,10 @@ class OracleMemoryProvider(MemoryProvider):
         parent = None
         if _is_fork(kwargs):
             parent = _live_provider_of_session(kwargs.get("parent_session_id"), exclude=self)
-        derived = _derive_scope(_setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent)
+        derived = _derive_scope(
+            _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
+            api_session=_setting(_API_SESSION_SETTING),
+        )
         self._scope_id, self._scope_key, self._scope_inherited = derived.scope, derived.key, derived.inherited
         self._scope_ns = ""
         if derived.error:
