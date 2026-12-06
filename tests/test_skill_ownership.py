@@ -296,7 +296,7 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         gate, entered = threading.Event(), threading.Event()
         calls = []
 
-        def ingest_a(name, roots):
+        def ingest_a(name, roots, host_id):
             calls.append(("a", name))
             entered.set()
             gate.wait(5)
@@ -305,7 +305,7 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
                 patch("pathlib.Path.home", return_value=Path(td)), \
                 patch.dict(sys.modules, {"hermes_constants": None}), \
                 patch.object(a, "_skill_ingest_once", side_effect=ingest_a), \
-                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r: calls.append(("b", n))):
+                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r, h: calls.append(("b", n))):
             a.on_skill_lifecycle("edited", "same")
             self.assertTrue(entered.wait(5))
             b.on_skill_lifecycle("edited", "same")  # coalesced, not a second writer
@@ -336,7 +336,7 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         gate, entered = threading.Event(), threading.Event()
         calls = []
 
-        def ingest_a(name, roots):
+        def ingest_a(name, roots, host_id):
             entered.set()
             gate.wait(5)
 
@@ -344,7 +344,7 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
                 patch("pathlib.Path.home", return_value=Path(td)), \
                 patch.dict(sys.modules, {"hermes_constants": None}), \
                 patch.object(a, "_skill_ingest_once", side_effect=ingest_a), \
-                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r: calls.append(("b", n))):
+                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r, h: calls.append(("b", n))):
             a.on_skill_lifecycle("edited", "handoff")
             self.assertTrue(entered.wait(5))
             b.on_skill_lifecycle("edited", "handoff")
@@ -363,7 +363,7 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         gate, entered = threading.Event(), threading.Event()
         calls = []
 
-        def ingest(name, roots):
+        def ingest(name, roots, host_id):
             calls.append(name)
             entered.set()
             gate.wait(5)

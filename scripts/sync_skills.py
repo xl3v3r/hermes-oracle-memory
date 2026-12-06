@@ -699,11 +699,13 @@ def chunk_markdown_text(text: str, max_words: int = 80, overlap: int = 10) -> li
     return chunks
 
 
-def get_host_id() -> str:
-    """This host's identity in skill-corpus ids (skill:<host>:<name>:c<N>).
-    HERMES_HOST_ID when set; otherwise the short host name, lower-cased (a
-    shell's HOSTNAME may be the FQDN while a systemd service sees none, and
-    both must give the same id). Keep identical to the plugin's get_host_id()."""
+def _bare_host_id() -> str:
+    """The host id without a profile suffix: HERMES_HOST_ID when set; otherwise
+    the short host name, lower-cased (a shell's HOSTNAME may be the FQDN while
+    a systemd service sees none, and both must give the same id). Built-in
+    memory mirror rows keep this tag on every profile of the host (#14): a
+    mirror is matched by agent id and content, and relabelling them would
+    orphan the rows written before the change."""
     host_id = (os.environ.get("HERMES_HOST_ID") or "").strip()
     if not host_id:
         host_id = (os.environ.get("HOSTNAME") or "").strip()
@@ -716,6 +718,53 @@ def get_host_id() -> str:
                 host_id = ""
         host_id = host_id.split(".")[0].lower()
     return re.sub(r"[^a-zA-Z0-9._-]", "", host_id) or "hermes"
+
+
+def _active_profile_name() -> str:
+    """The active Hermes profile's name, or "" for the default profile — and
+    for a home whose profile cannot be identified, which never gets an invented
+    identity. Inside Hermes this honours the per-context profile override;
+    standalone it reads $HERMES_HOME, else ~/.hermes."""
+    home: Path | None = None
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore[import-not-found]
+
+        home = Path(get_hermes_home())
+    except Exception:
+        env = (os.environ.get("HERMES_HOME") or "").strip()
+        home = Path(os.path.expanduser(env)) if env else Path.home() / ".hermes"
+    try:
+        from hermes_constants import profile_name_for_home  # type: ignore[import-not-found]
+
+        name = profile_name_for_home(home)
+        return "" if not name or name == "default" else str(name)
+    except Exception:
+        pass
+    p = Path(home)
+    if p.parent.name == "profiles" and not p.name.startswith("."):
+        return p.name
+    return ""
+
+
+def _host_id_with_profile(host_id: str, profile: str) -> str:
+    """*host_id* suffixed with the sanitised profile name; an empty profile
+    leaves *host_id* unchanged. The corpus id grammar separates segments with
+    ':' and allows only [A-Za-z0-9._-] inside one, so the suffix can never
+    break own_skill_rows_binds()."""
+    suffix = re.sub(r"[^a-zA-Z0-9._-]", "", profile or "")
+    return f"{host_id}-{suffix}" if suffix else host_id
+
+
+def get_host_id() -> str:
+    """This host's identity in skill-corpus ids (skill:<host>:<name>:c<N>).
+    An explicit HERMES_HOST_ID is used verbatim and never re-keyed. Otherwise
+    the short host name, lower-cased, with -<profile> appended for a named
+    Hermes profile, so two profiles on one host do not share one row set (#14);
+    the default profile keeps the bare id. Keep identical to the plugin's
+    get_host_id()."""
+    if (os.environ.get("HERMES_HOST_ID") or "").strip():
+        return _bare_host_id()
+    return _host_id_with_profile(_bare_host_id(), _active_profile_name())
 
 
 def like_escape(text: str) -> str:
@@ -1460,6 +1509,191 @@ def reverse_host_identity(conn: Any, table: str, dry_run: bool = True) -> dict[s
     return report
 
 
+# A Hermes profile name: lowercase letters, digits, '-' and '_', as Hermes
+# itself creates them (hermes_constants.PROFILE_ID_RE).
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _hermes_root() -> Path:
+    """The Hermes root that holds <root>/profiles: hermes_constants' default
+    root when available, else the active home's root ($HERMES_HOME, else
+    ~/.hermes; the grandparent when the active home is itself a profile)."""
+    try:
+        from hermes_constants import get_default_hermes_root  # type: ignore[import-not-found]
+
+        return Path(get_default_hermes_root())
+    except Exception:
+        pass
+    home = hermes_home()
+    return home.parent.parent if home.parent.name == "profiles" else home
+
+
+def profile_own_roots(profile: str) -> list[Path]:
+    """The named profile's own skill root: <root>/profiles/<name>/skills, kept
+    UNRESOLVED. The relabel compares a row's stored path against it lexically
+    (_lexically_under): resolving would let a profile whose skills dir is a
+    symlink to another profile's dir (#14, case 1) claim the other profile's
+    rows. The shared ~/.agents/skills root belongs to every profile, so it
+    never attributes a row to one either. Raises ValueError on an invalid name
+    and FileNotFoundError when the profile directory does not exist."""
+    if not _PROFILE_NAME_RE.match(profile or ""):
+        raise ValueError(f"invalid profile name: {profile!r}")
+    home = _hermes_root() / "profiles" / profile
+    if not home.is_dir():
+        raise FileNotFoundError(f"no such profile: {home}")
+    return [home / "skills"]
+
+
+_RELABEL_HOSTED_ID_RE = re.compile(r"^skill:[^:]+:([^:]+):c(\d+)$")
+_RELABEL_MAX_EXAMPLES = 50
+
+
+def _lexically_under(path: str, root: Path) -> bool:
+    """True when *path* lies under *root* without resolving anything. The
+    relabel attributes a row by the path it stores, lexically: a profile whose
+    skills dir is a symlink to another profile's dir (#14, case 1) must not
+    claim the rows the other profile stores under the real dir, so the
+    resolved comparison path_in_roots() makes is deliberately not used here."""
+    try:
+        Path(os.path.abspath(str(path))).relative_to(Path(os.path.abspath(str(root))))
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def relabel_profile_rows(
+    conn: Any,
+    table: str,
+    plans: Sequence[dict[str, Any]],
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Move skill rows stored under the bare host id onto a named profile's id
+    (#14, option B).
+
+    *plans* is a sequence of {"profile", "old_host", "new_host", "roots"} dicts,
+    one per named profile of this host (see profile_own_roots). A row moves when
+    its metadata.path lies lexically under exactly one plan's roots;
+    memory_id, conv_ref and metadata.host take that plan's new host. Rows whose
+    path lies outside every plan's roots — including the shared
+    ~/.agents/skills root, which belongs to every profile — stay under the bare
+    id and are reported. A target id the table already holds (the profile synced
+    after the upgrade) is a collision: the row stays and is reported. One
+    transaction; nothing is written on dry_run."""
+    for p in plans:
+        if not _HOST_RE.match(str(p.get("old_host") or "")) or not _HOST_RE.match(str(p.get("new_host") or "")):
+            raise ValueError(f"invalid host in plan: {p!r}")
+    report: dict[str, Any] = {
+        "dry_run": dry_run,
+        "moved_rows": 0,
+        "moved_skills": {},
+        "collisions": [],
+        "ambiguous": [],
+        "left_rows": 0,
+        "left_by_reason": {},
+        "left_examples": [],
+    }
+    moved_names: dict[str, set[str]] = {}
+    with conn.cursor() as cur:
+        # Ids the targets would move onto: a move onto a taken id is a
+        # collision, reported and left alone.
+        taken: set[str] = set()
+        for p in plans:
+            cur.execute(
+                f"SELECT memory_id FROM {table} WHERE role = 'skill' AND memory_id LIKE :pfx ESCAPE '\\'",  # nosec B608
+                {"pfx": like_escape(f"skill:{p['new_host']}:") + "%"},
+            )
+            taken.update(str(r[0]) for r in (cur.fetchall() or []))
+        old_hosts = sorted({str(p["old_host"]) for p in plans})
+        rows: list[tuple[str, Any, Any]] = []
+        for old in old_hosts:
+            cur.execute(
+                f"SELECT memory_id, conv_ref, json_value(metadata, '$.path') FROM {table} "  # nosec B608
+                "WHERE role = 'skill' AND memory_id LIKE :pfx ESCAPE '\\'",
+                {"pfx": like_escape(f"skill:{old}:") + "%"},
+            )
+            rows.extend((str(r[0]), r[1], r[2]) for r in (cur.fetchall() or []))
+        shared_root = (Path.home() / ".agents" / "skills").resolve()
+        plan_rows: list[dict[str, Any]] = []
+        for mid, conv_ref, path in rows:
+            m = _RELABEL_HOSTED_ID_RE.match(mid)
+            claims = [p for p in plans if path and any(_lexically_under(path, r) for r in p["roots"])]
+            if len(claims) == 1 and m:
+                p = claims[0]
+                new_id = f"skill:{p['new_host']}:{m.group(1)}:c{m.group(2)}"
+                if new_id in taken:
+                    report["collisions"].append({"memory_id": mid, "target": new_id})
+                    continue
+                taken.add(new_id)
+                plan_rows.append({
+                    "old_id": mid,
+                    "new_id": new_id,
+                    "new_ref": f"skill:{p['new_host']}:{m.group(1)}",
+                    "host": p["new_host"],
+                    "old_ref": conv_ref,
+                })
+                moved_names.setdefault(str(p["profile"]), set()).add(m.group(1))
+                continue
+            if len(claims) > 1:
+                report["ambiguous"].append({"memory_id": mid, "profiles": sorted(str(p["profile"]) for p in claims)})
+                continue
+            if not path:
+                reason = "no_path"
+            elif path_in_roots(path, [shared_root]):
+                reason = "shared_root"
+            else:
+                reason = "outside_roots"
+            report["left_by_reason"][reason] = report["left_by_reason"].get(reason, 0) + 1
+            if len(report["left_examples"]) < _RELABEL_MAX_EXAMPLES:
+                report["left_examples"].append({"memory_id": mid, "path": str(path or ""), "reason": reason})
+        report["moved_rows"] = len(plan_rows)
+        report["moved_skills"] = {k: sorted(v) for k, v in sorted(moved_names.items())}
+        report["left_rows"] = len(rows) - len(plan_rows)
+        if dry_run or not plan_rows:
+            return report
+        sql = f"""
+            UPDATE {table}
+            SET memory_id = :new_id, conv_ref = :new_ref,
+                metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')),
+                                          SET '$.host' = :host)
+            WHERE memory_id = :old_id AND role = 'skill'
+        """  # nosec B608
+        try:
+            cur.executemany(sql, plan_rows)
+            if (cur.rowcount or 0) != len(plan_rows):
+                raise RuntimeError(
+                    f"relabel_profile_rows: updated {cur.rowcount} rows, planned {len(plan_rows)}; rolled back"
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    logger.info("relabel_profile_rows: moved %d rows", report["moved_rows"])
+    return report
+
+
+def build_relabel_plans(profiles: Sequence[str]) -> list[dict[str, Any]]:
+    """The relabel plans for --relabel-profile names: each named profile's rows
+    move from this host's bare id onto <bare>-<profile>. An explicit
+    HERMES_HOST_ID is used verbatim and never re-keyed, so there is nothing to
+    relabel then; raises RuntimeError. Duplicate names are refused."""
+    if (os.environ.get("HERMES_HOST_ID") or "").strip():
+        raise RuntimeError(
+            "HERMES_HOST_ID is set; an explicit host id is used verbatim, so there is nothing to relabel"
+        )
+    old = _bare_host_id()
+    seen: set[str] = set()
+    plans: list[dict[str, Any]] = []
+    for name in profiles:
+        if name in seen:
+            raise RuntimeError(f"duplicate --relabel-profile: {name!r}")
+        seen.add(name)
+        new = _host_id_with_profile(old, name)
+        if new == old:
+            raise RuntimeError(f"profile name {name!r} yields an empty host suffix")
+        plans.append({"profile": name, "old_host": old, "new_host": new, "roots": profile_own_roots(name)})
+    return plans
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sync skills library into Oracle 26ai vector memory.")
     parser.add_argument("--mode", choices=["meta", "full"], default="meta", help="Ingestion mode: meta or full (default: meta)")
@@ -1479,8 +1713,12 @@ def main() -> None:
     parser.add_argument("--listing", action="append", default=[],
                         help="--list-local output file of a host (repeatable; default: this host)")
     parser.add_argument("--reverse-host-identity", action="store_true", help="Undo --migrate-host-identity")
+    parser.add_argument("--relabel-profile", action="append", default=[], metavar="NAME",
+                        help="Move this named profile's skill rows off the bare host id onto <host>-<profile> "
+                             "(repeatable; dry run unless --apply)")
     parser.add_argument("--apply", action="store_true",
-                        help="Write the --migrate-host-identity / --reverse-host-identity changes (default: dry run)")
+                        help="Write the --migrate-host-identity / --reverse-host-identity / --relabel-profile "
+                             "changes (default: dry run)")
     parser.add_argument("--env-file", default=None,
                         help="Load KEY=VALUE settings (OCI_DB_*) from this file; by default only the environment is read")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
@@ -1494,7 +1732,11 @@ def main() -> None:
     common = _load_common()
     common.load_env(args.env_file)
 
-    if args.dry_run and not (args.migrate_host_identity or args.reverse_host_identity):
+    # The identity migrations run against the table directly; they are dry runs
+    # unless --apply is given and never print the discovery list.
+    is_migration = bool(args.migrate_host_identity or args.reverse_host_identity or args.relabel_profile)
+
+    if args.dry_run and not is_migration:
         skills = discover_skills(dirs=args.dirs)
         print(f"Dry run: discovered {len(skills)} skills:")
         for s in skills:
@@ -1511,19 +1753,28 @@ def main() -> None:
     provider = common.load_plugin().OracleMemoryProvider()
     provider.initialize("skill-sync")
     if not provider.is_available():
-        if args.dry_run and not (args.migrate_host_identity or args.reverse_host_identity):
+        if args.dry_run and not is_migration:
             sys.exit(0)
         print(f"Error: Oracle memory provider unavailable: {provider.unavailable_reason()}", file=sys.stderr)
         sys.exit(1)
 
     try:
-        if args.migrate_host_identity or args.reverse_host_identity:
+        if is_migration:
             table_name = args.table or provider._table
+            plans = None
+            if args.relabel_profile:
+                try:
+                    plans = build_relabel_plans(args.relabel_profile)
+                except (ValueError, FileNotFoundError, RuntimeError) as e:
+                    print(f"Error: {e}", file=sys.stderr)
+                    sys.exit(1)
             with provider._pool.acquire() as conn:
                 conn.call_timeout = _ingest_timeout_ms()
                 # Migrations are dry runs unless --apply is given.
                 dry = args.dry_run or not args.apply
-                if args.reverse_host_identity:
+                if args.relabel_profile:
+                    rep = relabel_profile_rows(conn, table_name, plans or [], dry_run=dry)
+                elif args.reverse_host_identity:
                     rep = reverse_host_identity(conn, table_name, dry_run=dry)
                 else:
                     listings = [json.loads(Path(f).read_text(encoding="utf-8")) for f in args.listing] \

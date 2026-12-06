@@ -55,7 +55,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `OCI_WALLET_LOCATION` | - | mTLS client wallet directory. When unset: `TNS_ADMIN`, then `~/.oci/wallet`, then `$HERMES_HOME/oracle_wallet` |
 | `OCI_WALLET_PASSWORD` | - | Password of the wallet, when it has one |
 | `TNS_ADMIN` | - | Wallet / `tnsnames.ora` directory, used when `OCI_WALLET_LOCATION` is unset |
-| `HERMES_HOST_ID` | short host name, lower case | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`) |
+| `HERMES_HOST_ID` | short host name, lower case; named profiles append `-<profile>` | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`). An explicit value is used verbatim and never re-keyed — see [Host identity](#storage-layout) |
 | `HERMES_ORACLE_TABLE` | `HERMES_AGENT_MEMORY` | Memory table name |
 | `HERMES_ORACLE_SCHEMA_POLICY` | - | `REQUIRE_EXISTING`: run no DDL at start-up, only check the schema — see [INSTALL.md](INSTALL.md#step-7-security--least-privilege-operation) |
 | `HERMES_ORACLE_ONNX_MODEL` | `BGE_BASE_EN_V1_5` | In-database ONNX model name |
@@ -249,7 +249,8 @@ Per ingested skill `S`:
 
 - **Metadata** (JSON): `category, chunk_index, hash (sha256 of source file), kind=skill_ingest, mtime, path, skill_name, total_chunks, version, host, target=memory`
 - **Reconstruction fidelity**: Chunks are 80 whole words joined by single spaces with 10-word overlap. Reassembled text is word-accurate and lossless at word level (line/markdown formatting flattened).
-- **Host identity**: `{host}` is `HERMES_HOST_ID`, or the short host name in lower case. A host only replaces or deletes rows under its own `skill:{host}:` prefix. Profiles on one host share the id and so share one copy per skill name. A copy whose SKILL.md is live outside the profile's skill dirs (its skills dir and `~/.agents/skills`, plus any `--dirs`) is not replaced: the bulk sync reports it as `skipped_foreign` with a hint, and `replace_foreign` (`--replace-foreign`) replaces it. Profiles are not fully isolated (#14), so set `HERMES_HOST_ID` per profile to keep them apart.
+- **Host identity**: `{host}` is `HERMES_HOST_ID`, or the short host name in lower case with `-<profile>` appended for a named Hermes profile (`work` on host `box` → `box-work`); the default profile keeps the bare id. A host only replaces or deletes rows under its own `skill:{host}:` prefix, so two profiles on one host each keep their own copy per skill name (#14). An explicit `HERMES_HOST_ID` is used verbatim and never re-keyed — set the same value in two profiles to keep them sharing one copy. A copy whose SKILL.md is live outside the profile's skill dirs (its skills dir and `~/.agents/skills`, plus any `--dirs`) is not replaced: the bulk sync reports it as `skipped_foreign` with a hint, and `replace_foreign` (`--replace-foreign`) replaces it.
+- **Per-profile copies of shared-root skills**: a skill that lives in the shared `~/.agents/skills` root belongs to every profile on the host, so each profile stores its own copy under its own id — rows and embeddings for each. `oracle_load_skill(fetch)` then answers `multiple_variants` for that skill until the caller picks a variant; search and list still return one entry per skill name. Profile names appear in the `host` field other hosts see in the shared corpus.
 - **Backward compatibility**: Legacy single-row skills (pre-c0 era, no `:cN` suffix) are treated as meta rows and return with status `"meta_only"`. Legacy rows without a host (`skill:{S}:cN`) form the shared corpus; no host prunes them.
 
 ### Using `oracle_load_skill`
@@ -301,7 +302,7 @@ If several copies exist (different hosts or paths), returns `status: "multiple_v
 
 In a shared multi-server table, deletions are host-scoped:
 - **Other hosts' rows and the host-less shared corpus are never touched.**
-- Pruning is opt-in. It removes this host's skills whose `SKILL.md` is gone from the scanned roots (the active profile's skills dir and `~/.agents/skills`, or `--dirs`):
+- Pruning is opt-in. It removes the acting profile's skills whose `SKILL.md` is gone from the scanned roots (the active profile's skills dir and `~/.agents/skills`, or `--dirs`):
   ```bash
   python3 scripts/sync_skills.py --prune --dry-run      # preview
   python3 scripts/sync_skills.py --prune --prune-limit 500
@@ -313,7 +314,7 @@ In a shared multi-server table, deletions are host-scoped:
 ### Live Lifecycle Syncing
 
 The `on_skill_lifecycle` hook synchronizes changes in real-time as skills are managed by the agent:
-- The hook only schedules work. One background writer per skill looks up the file under the active profile's skill roots, checks the content hash and writes; events that arrive while it runs are coalesced into one re-run with the latest event.
+- The hook only schedules work. One background writer per skill looks up the file under the active profile's skill roots, checks the content hash and writes; events that arrive while it runs are coalesced into one re-run with the latest event. The host id is resolved where the event is scheduled, so a writer never acts under another profile's identity.
 - Actions `created`, `edited`, `patched`, `installed`, `restored` replace this host's copy of the skill (skipped when the hash is unchanged).
 - Action `archived` deletes this host's copy only if no `SKILL.md` for the skill is left on disk.
 - The file lookup walks the skill roots at any depth, as the bulk sync does: hidden trees are skipped, each real directory is entered once (link loops end), and a `SKILL.md` that resolves into an ignored tree such as `.archive/` is not live.
@@ -333,6 +334,18 @@ python3 scripts/sync_skills.py --reverse-host-identity
 ```
 
 The migration runs in one transaction, checks the updated row count before committing, and keeps the old id in `metadata.legacy_id` for the reverse step.
+
+### Profile Relabel
+
+A named Hermes profile stores its skills under `<host>-<profile>` instead of the bare host id. Rows such a profile stored earlier under the bare id are orphaned unless they are moved — without this step its first sync re-indexes every skill under the new id. `--relabel-profile NAME` moves the rows whose stored `metadata.path` lies under that profile's own skills dir onto the profile's id (`memory_id`, `conv_ref`, `metadata.host`). Like the legacy migration it is a dry run unless `--apply`, runs in one transaction, and checks the updated row count before committing:
+
+```bash
+# preview (default); repeatable, one per profile
+python3 scripts/sync_skills.py --relabel-profile work
+python3 scripts/sync_skills.py --relabel-profile work --relabel-profile dev --apply
+```
+
+Attribution is lexical: a row moves only when its stored path lies under exactly one named profile's skills dir. Rows that stay behind are reported with a reason — `no_path`, `shared_root` (the skill lives in `~/.agents/skills`, which belongs to every profile), `outside_roots` (a stored path outside every profile dir, e.g. a legacy row naming another profile's real dir) — or as a collision (the target id already exists because the profile synced after the upgrade). A row under two profiles' roots at once is reported as ambiguous and never moved. Built-in memory mirror rows (`md_*`) keep the bare host id on every profile: a mirror is matched by agent id and content, and relabelling them would orphan the rows written before the change. The command refuses to run when `HERMES_HOST_ID` is set — an explicit host id is used verbatim, so there is nothing to relabel.
 
 ## Vector Index Maintenance & ORA-51815
 
