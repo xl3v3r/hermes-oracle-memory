@@ -403,17 +403,19 @@ class TestBackfillNeverWritesOutdatedVectors(unittest.TestCase):
     def test_update_guarded_by_null_embedding_and_same_content(self):
         p, conn, cur = _provider()
         p._embed_pending.extend([("m1", "text one"), ("m2", "text two")])
-        cur.getarraydmlrowcounts.return_value = [1, 1]
         with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]):
             p._embed_worker_loop()  # inline: returns once the queue is empty
-        cur.executemany.assert_called_once()
-        conn.commit.assert_called_once()
-        sql, binds = cur.executemany.call_args[0]
-        self.assertTrue(cur.executemany.call_args[1].get("arraydmlrowcounts"))
+        # Per-row writes (#41): one guarded UPDATE + one commit per row.
+        self.assertEqual(cur.execute.call_count, 2)
+        self.assertEqual(conn.commit.call_count, 2)
+        sql = cur.execute.call_args_list[0].args[0]
         self.assertIn("embedding IS NULL", sql)
         self.assertIn("DBMS_LOB.COMPARE(content, :4) = 0", sql)
         # short text is bound as a plain string; no temporary LOBs
-        self.assertEqual([(b[2], b[3]) for b in binds], [("m1", "text one"), ("m2", "text two")])
+        self.assertEqual(
+            [(c.args[1][2], c.args[1][3]) for c in cur.execute.call_args_list],
+            [("m1", "text one"), ("m2", "text two")],
+        )
         conn.createlob.assert_not_called()
         self.assertEqual(list(p._embed_pending), [])
 
@@ -422,21 +424,22 @@ class TestBackfillNeverWritesOutdatedVectors(unittest.TestCase):
         big = "é" * 3000  # 6,000 UTF-8 bytes: over the plain-string limit
         p._embed_pending.extend([("m1", "short"), ("m2", big)])
         conn.createlob.side_effect = lambda typ, text: ("CLOB", text)
-        cur.getarraydmlrowcounts.side_effect = [[1], [1]]
         with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]):
             p._embed_worker_loop()
-        self.assertEqual(cur.executemany.call_count, 2)
-        small_binds = cur.executemany.call_args_list[0][0][1]
-        big_binds = cur.executemany.call_args_list[1][0][1]
-        self.assertEqual([b[3] for b in small_binds], ["short"])
-        self.assertEqual([b[3] for b in big_binds], [("CLOB", big)])
+        # Per-row writes (#41): short text plain-bound, long text a temporary CLOB.
+        self.assertEqual(cur.execute.call_count, 2)
+        conn.createlob.assert_called_once()
+        binds = [c.args[1] for c in cur.execute.call_args_list]
+        self.assertEqual([b[2] for b in binds], ["m1", "m2"])
+        self.assertEqual(binds[0][3], "short")
+        self.assertEqual(binds[1][3], ("CLOB", big))
 
     def test_unmatched_row_requeued_with_stored_text_then_given_up(self):
         p, conn, cur = _provider()
         p._embed_pending.append(("m1", "queued text"))
         # Every UPDATE matches nothing; the row still has no embedding and the
         # database holds other text (e.g. a charset substitution).
-        cur.getarraydmlrowcounts.return_value = [0]
+        cur.rowcount = 0  # (#41 per-row rowcount: the UPDATE guard matched nothing)
         cur.fetchall.return_value = [("m1", "stored text")]
         texts = []
 
@@ -456,7 +459,7 @@ class TestBackfillNeverWritesOutdatedVectors(unittest.TestCase):
     def test_unmatched_row_already_embedded_is_done(self):
         p, conn, cur = _provider()
         p._embed_pending.append(("m1", "old"))
-        cur.getarraydmlrowcounts.return_value = [0]
+        cur.rowcount = 0  # (#41 per-row rowcount: the UPDATE guard matched nothing)
         cur.fetchall.return_value = []  # embedded meanwhile (or deleted)
         with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]) as emb:
             p._embed_worker_loop()

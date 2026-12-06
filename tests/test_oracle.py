@@ -829,9 +829,10 @@ class TestOraclePlugin(unittest.TestCase):
 
         provider._embed_worker_loop()
 
-        sql, binds_list = mock_cur.executemany.call_args[0]
+        # Per-row backfill writes (#41): one guarded UPDATE per row, not a batch.
+        sql, binds = mock_cur.execute.call_args[0]
         self.assertIn("embedding_model", sql)
-        self.assertEqual(binds_list[0][1], "BGE_BASE_EN_V1_5")
+        self.assertEqual(binds[1], "BGE_BASE_EN_V1_5")
 
     def test_embed_many_tagged_reports_backend(self):
         import array

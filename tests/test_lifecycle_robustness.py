@@ -4,9 +4,11 @@ Fully mocked; touches no real HOME and no database."""
 
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -215,9 +217,44 @@ class TestBackfillWorker(unittest.TestCase):
         self.p._embed_pending.extend([("a", "x"), ("b", "y")])
         with patch.object(self.p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]):
             self.p._embed_worker_loop()
-        self.cur.executemany.assert_called_once()
-        self.assertEqual([b[2] for b in self.cur.executemany.call_args[0][1]], ["a", "b"])
+        # Per-row writes (#41): one execute + one commit per row, no executemany.
+        self.cur.executemany.assert_not_called()
+        self.assertEqual([c.args[1][2] for c in self.cur.execute.call_args_list], ["a", "b"])
+        self.assertEqual(self.conn.commit.call_count, 2)
         self.assertEqual(self.stop.waits, [])
+
+    def test_backfill_commits_each_row_separately(self):
+        # #41: every UPDATE is its own transaction -- one execute + one commit
+        # per row, in todo order -- so no batch-wide lock hold remains for a
+        # concurrent multi-row skill DELETE to cycle with.
+        todo = [([0.1], "M", "m1", "one"), ([0.2], "M", "m2", "two"), ([0.3], "M", "m3", "three")]
+        self.assertEqual(self.p._backfill_write(self.conn, todo), [])
+        self.cur.executemany.assert_not_called()
+        self.assertEqual(self.cur.execute.call_count, 3)
+        self.assertEqual(self.conn.commit.call_count, 3)
+        self.assertEqual([c.args[1][2] for c in self.cur.execute.call_args_list], ["m1", "m2", "m3"])
+
+    def test_backfill_reports_unmatched_rows_from_rowcount(self):
+        # rowcount 0 = the UPDATE guard matched nothing (the row changed or is
+        # gone); every id is reported, and each row still commits on its own.
+        self.cur.rowcount = 0
+        todo = [([0.1], "M", "m1", "one"), ([0.2], "M", "m2", "two")]
+        self.assertEqual(self.p._backfill_write(self.conn, todo), ["m1", "m2"])
+        self.assertEqual(self.conn.commit.call_count, 2)
+
+    def test_backfill_large_text_binds_a_temporary_clob(self):
+        # Text over the plain-string bind limit goes in as a temporary CLOB;
+        # todo order is kept and each row still commits separately.
+        big = "x" * (self.p._BACKFILL_STR_BIND_MAX_BYTES + 10)
+        self.conn.createlob.return_value = "LOB"
+        todo = [([0.1], "M", "m1", "small"), ([0.2], "M", "m2", big)]
+        self.assertEqual(self.p._backfill_write(self.conn, todo), [])
+        self.conn.createlob.assert_called_once()
+        binds = [c.args[1] for c in self.cur.execute.call_args_list]
+        self.assertEqual([b[2] for b in binds], ["m1", "m2"])
+        self.assertEqual(binds[0][3], "small")
+        self.assertEqual(binds[1][3], "LOB")
+        self.assertEqual(self.conn.commit.call_count, 2)
 
     def test_waits_out_cooldown_without_spending_attempts(self):
         self.p._embed_pending.append(("a", "x"))
@@ -256,10 +293,56 @@ class TestBackfillWorker(unittest.TestCase):
     def test_requeue_null_embeddings(self):
         self.cur.fetchall.return_value = [("a", "x"), ("b", None), ("c", "z")]
         with patch.object(self.p, "_queue_embed_backfill") as q:
-            self.assertEqual(self.p._requeue_null_embeddings(limit=7), 2)
-        self.assertIn("embedding IS NULL", self.cur.execute.call_args[0][0])
-        self.assertEqual(self.cur.execute.call_args[0][1], {"n": 7})
+            self.assertEqual(self.p._requeue_null_embeddings(limit=7, host_id="testhost"), 2)
+        sql = self.cur.execute.call_args[0][0]
+        self.assertIn("embedding IS NULL", sql)
+        # Host-scoped (#41): only this host's skill rows and rows tagged with
+        # its host id are claimed; the limit bind is unchanged.
+        self.assertIn("memory_id LIKE :skill_pfx ESCAPE '\\'", sql)
+        self.assertIn("JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host') = :host", sql)
+        self.assertEqual(
+            self.cur.execute.call_args[0][1],
+            {"n": 7, "host": "testhost", "skill_pfx": "skill:testhost:%"},
+        )
         self.assertEqual([c.args for c in q.call_args_list], [("a", "x"), ("c", "z")])
+
+    def test_requeue_scan_escapes_like_wildcards_in_an_explicit_host(self):
+        # An explicit HERMES_HOST_ID is used verbatim (#14 option B), so a
+        # wildcard inside it must not widen the LIKE prefix.
+        self.cur.fetchall.return_value = []
+        self.p._requeue_null_embeddings(host_id="Box%1")
+        binds = self.cur.execute.call_args[0][1]
+        self.assertEqual(binds["skill_pfx"], "skill:Box\\%1:%")
+        self.assertEqual(binds["host"], "Box%1")
+
+    def test_requeue_scan_claims_only_the_resolved_host_id(self):
+        """#41 + #14 option B: the scan's host filter is get_host_id() -- the
+        bare id for the default profile, -<profile> for a named profile, an
+        explicit HERMES_HOST_ID verbatim."""
+        self.cur.fetchall.return_value = []
+
+        def _resolved_host(hostname, hermes_home=None, hermes_host_id=None):
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("HERMES_HOST_ID", "HOSTNAME", "HERMES_HOME")}
+            env["HOSTNAME"] = hostname
+            if hermes_home:
+                env["HERMES_HOME"] = hermes_home
+            if hermes_host_id:
+                env["HERMES_HOST_ID"] = hermes_host_id
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.dict(sys.modules, {"hermes_constants": None}), \
+                        patch("pathlib.Path.home", return_value=root):
+                    self.p._requeue_null_embeddings()
+                    return self.cur.execute.call_args[0][1]["host"]
+
+        self.assertEqual(_resolved_host("TestBox.example.net"), "testbox")
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td).resolve() / "profiles" / "work"
+            prof.mkdir(parents=True)
+            self.assertEqual(_resolved_host("TestBox", hermes_home=str(prof)), "testbox-work")
+        self.assertEqual(_resolved_host("Other", hermes_host_id="Box-1"), "Box-1")
 
     def test_startup_scan_once_per_fingerprint_and_primary_only(self):
         self.p._pool_fingerprint = "fp-test-scan-%d" % id(self)
@@ -268,10 +351,13 @@ class TestBackfillWorker(unittest.TestCase):
             self.p._start_backfill_scan()
             self.assertIsNone(self.p._backfill_scan_thread)
             self.p._agent_context = "primary"
-            self.p._start_backfill_scan()
+            # The host id is resolved on the scheduling thread (#14/#41) and
+            # handed to the scan: the background thread never re-resolves it.
+            with patch.object(oracle_plugin, "get_host_id", return_value="hosta"):
+                self.p._start_backfill_scan()
             self.p._backfill_scan_thread.join(2)
             self.p._start_backfill_scan()  # same fingerprint: no second scan
-        rq.assert_called_once()
+        rq.assert_called_once_with(host_id="hosta")
 
 
 # --------------------------------------------------------------------------- #8
