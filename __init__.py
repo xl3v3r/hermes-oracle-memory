@@ -3482,13 +3482,20 @@ class OracleMemoryProvider(MemoryProvider):
     _BACKFILL_STR_BIND_MAX_BYTES = 4000
 
     def _backfill_write(self, conn: Any, todo: list[tuple[Any, Any, str, str]]) -> list[str]:
-        """Write the vectors in *todo* ((vec, model, memory_id, text) tuples) and
-        return the ids whose UPDATE matched no row (every id of a group whose
-        per-row counts the driver cannot report, so the caller re-checks them
-        instead of dropping a mismatch silently). The vector is written only
-        for the text it was computed from, and only while the row still has
-        none: a row updated meanwhile (here or on another host) keeps its newer
-        content's embedding."""
+        """Write the vectors in *todo* ((vec, model, memory_id, text) tuples) one
+        row at a time, committing after each row, and return the ids whose UPDATE
+        matched no row (the caller re-checks them instead of dropping a mismatch
+        silently). The vector is written only for the text it was computed from,
+        and only while the row still has none: a row updated meanwhile (here or on
+        another host) keeps its newer content's embedding.
+
+        Per-row commits are the structural half of the #41 deadlock fix: every
+        UPDATE holds its single row lock for its own statement only, so the
+        backfill never spans a batch with locks that a concurrent multi-row skill
+        DELETE waits on -- the cycle all 15 baseline graphs captured. A row
+        committed before a later row fails is retried as a no-op (its UPDATE
+        guard matches nothing once the embedding is set), so a batch that dies
+        midway re-queues safely through the existing backoff."""
         import oracledb
 
         sql = (
@@ -3498,31 +3505,19 @@ class OracleMemoryProvider(MemoryProvider):
             "AND DBMS_LOB.COMPARE(content, :4) = 0"
         )  # nosec B608
         limit = self._BACKFILL_STR_BIND_MAX_BYTES
-        small = [t for t in todo if len(t[3].encode("utf-8")) <= limit]
-        big = [t for t in todo if len(t[3].encode("utf-8")) > limit]
         unmatched: list[str] = []
-        for group in (small, big):
-            if not group:
-                continue
-            if group is big:
-                binds: list[tuple[Any, ...]] = [
-                    (vec, model, mid, conn.createlob(oracledb.DB_TYPE_CLOB, text)) for vec, model, mid, text in group
-                ]
-            else:
-                binds = [tuple(t) for t in group]
+        for vec, model, mid, text in todo:
+            # Text over the plain-string bind limit goes in as a temporary CLOB;
+            # the driver frees it on this row's commit below.
+            bind: Any = text
+            if len(text.encode("utf-8")) > limit:
+                bind = conn.createlob(oracledb.DB_TYPE_CLOB, text)
             with conn.cursor() as cur:
-                cur.executemany(sql, binds, arraydmlrowcounts=True)
-                try:
-                    counts = list(cur.getarraydmlrowcounts())
-                except Exception:
-                    counts = []
-            # Drop the temporary LOBs now: the driver frees them on the
-            # connection's next round trip (the commit).
-            del binds
-            if len(counts) == len(group):
-                unmatched.extend(t[2] for t, c in zip(group, counts) if not c)
-            else:
-                unmatched.extend(t[2] for t in group)
+                cur.execute(sql, (vec, model, mid, bind))
+                matched = (cur.rowcount or 0) > 0
+            conn.commit()
+            if not matched:
+                unmatched.append(mid)
         return unmatched
 
     def _backfill_reread(self, conn: Any, mids: list[str]) -> dict[str, str]:
@@ -3598,8 +3593,9 @@ class OracleMemoryProvider(MemoryProvider):
                 ]
                 if todo:
                     with pool.acquire() as conn:
+                        # _backfill_write commits per row (#41): no batch-wide
+                        # lock hold for a concurrent multi-row DELETE to wait on.
                         unmatched = self._backfill_write(conn, todo)
-                        conn.commit()
                         # Rows not confirmed written: done if they got an
                         # embedding meanwhile or are gone; otherwise re-queued
                         # once more with the text the database holds now. Not
@@ -3671,20 +3667,43 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 self._write_stop.wait(delay)
 
-    def _requeue_null_embeddings(self, limit: int = _BACKFILL_STARTUP_LIMIT) -> int:
+    def _requeue_null_embeddings(self, limit: int = _BACKFILL_STARTUP_LIMIT, host_id: str | None = None) -> int:
         """Queue rows that still have a NULL embedding (left by a cooldown, a
         transient error or a shutdown that could not drain the backfill).
         Read-only apart from the backfill UPDATEs it schedules. Returns the
-        number of rows queued."""
+        number of rows queued.
+
+        Only rows belonging to this process's host id are claimed (#41): the
+        skill-corpus rows under skill:<host>: and the rows tagged
+        metadata.host = <host>. The unfiltered scan let one process's backfill
+        UPDATE rows owned by another host id while that host's lifecycle DELETE
+        removed them -- 4 of the 11 UPDATE victims in the baseline crossed host
+        ids. Host resolution is get_host_id() exactly (#14 option B): the
+        default profile keeps the bare host id, an explicit HERMES_HOST_ID is
+        used verbatim, a named profile appends -<profile>; the relabel command
+        is unchanged. Rows carrying no host attribution (turn/tool rows, legacy
+        mirrors) are left alone: the process that wrote them queues their
+        backfill itself, and no other host may claim them. *host_id* defaults to
+        a fresh get_host_id(); the startup scan passes the id resolved on its
+        scheduling thread so a context-local profile home cannot shift it."""
         pool = self._pool
         if pool is None or not self._onnx_model:
             return 0
+        if host_id is None:
+            host_id = get_host_id()
         sql = f"""
             SELECT memory_id, content FROM {self._table}
             WHERE embedding IS NULL AND content IS NOT NULL
+              AND (memory_id LIKE :skill_pfx ESCAPE '\\'
+                   OR JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host') = :host)
             ORDER BY created_at DESC
             FETCH FIRST :n ROWS ONLY
         """  # nosec B608
+        binds = {
+            "n": int(limit),
+            "host": host_id,
+            "skill_pfx": _sync_skills_module().like_escape(f"skill:{host_id}:") + "%",
+        }
         with self._acquire_checked() as conn:
             try:
                 conn.call_timeout = self._search_ms
@@ -3692,7 +3711,7 @@ class OracleMemoryProvider(MemoryProvider):
                 pass
             with conn.cursor() as cur:
                 cur.arraysize = max(1, min(int(limit), 1000))
-                _execute_lobs_as_str(cur, sql, {"n": int(limit)})
+                _execute_lobs_as_str(cur, sql, binds)
                 rows = cur.fetchall() or []
         queued = 0
         for row in rows:
@@ -3706,7 +3725,9 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _start_backfill_scan(self) -> None:
         """Once per pool configuration per process, re-queue NULL-embedding rows
-        in the background (primary agents only; never blocks initialize())."""
+        in the background (primary agents only; never blocks initialize()). The
+        host id is resolved here, on the initializing thread, where the profile
+        context is live (#14/#41): the scan claims only this host's rows."""
         if self._agent_context != "primary" or not self._onnx_model:
             return
         key = self._pool_fingerprint
@@ -3714,10 +3735,11 @@ class OracleMemoryProvider(MemoryProvider):
             if key in _BACKFILL_SCANNED:
                 return
             _BACKFILL_SCANNED.add(key)
+        host_id = get_host_id()
 
         def _run() -> None:
             try:
-                self._requeue_null_embeddings()
+                self._requeue_null_embeddings(host_id=host_id)
             except Exception as e:
                 logger.info("embed backfill startup scan skipped: %s", e)
 

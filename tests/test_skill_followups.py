@@ -237,7 +237,9 @@ class TestBackfillEdges(unittest.TestCase):
     def test_rowcounts_unavailable_rereads_whole_group(self):
         p, conn, cur = _provider()
         p._embed_pending.extend([("m1", "text one"), ("m2", "text two")])
-        cur.getarraydmlrowcounts.side_effect = RuntimeError("driver cannot report row counts")
+        # Per-row writes (#41): a rowcount the driver cannot report leaves every
+        # row unconfirmed, so the whole group is re-read rather than dropped.
+        cur.rowcount = None
         # m1 got its vector; m2's stored text differs and it still has none.
         cur.fetchall.side_effect = [[("m2", "stored two")], []]
         texts = []
@@ -256,7 +258,7 @@ class TestBackfillEdges(unittest.TestCase):
     def test_no_reread_or_requeue_after_shutdown_began(self):
         p, conn, cur = _provider()
         p._embed_pending.append(("m1", "queued text"))
-        cur.getarraydmlrowcounts.return_value = [0]
+        cur.rowcount = 0  # (#41 per-row rowcount: the UPDATE guard matched nothing)
         cur.fetchall.return_value = [("m1", "stored text")]
         p._write_stop.set()
         with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]) as emb, \
