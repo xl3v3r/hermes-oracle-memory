@@ -604,6 +604,22 @@ def _register_live_provider(provider: Any) -> None:
         _LIVE_PROVIDERS.add(provider)
 
 
+def _other_live_provider(exclude: Any, *, skill_events: bool = False) -> Any:
+    """The newest live provider in this process other than *exclude*, or None.
+
+    With *skill_events*, only providers whose own lifecycle hook would process
+    the event are eligible: user-scoped providers skip skill telemetry and
+    corpus writes by design (#40). Skill corpus rows are host-keyed shared
+    data, not user data, so an eligible peer may write them whatever its
+    memory scope. Used to route an event once more when the chosen target
+    refuses or stops before its writer runs."""
+    with _LIVE_PROVIDERS_LOCK:
+        live = [p for p in _LIVE_PROVIDERS
+                if p is not exclude and p._pool is not None and not p._write_stop.is_set()
+                and (not skill_events or not p._user_scoped())]
+    return max(live, key=lambda p: getattr(p, "_live_seq", 0)) if live else None
+
+
 # oracle_chunk(file_path=...) stores the file in the SHARED database, where any
 # later oracle_search on any host can read it back. A prompt-injected call must
 # not be able to copy credentials there, so refuse well-known secret locations.
@@ -1228,6 +1244,15 @@ _BACKFILL_MAX_ATTEMPTS = 8
 _BACKFILL_STARTUP_LIMIT = 500
 _BACKFILL_SCANNED: set[str] = set()  # pool fingerprints already scanned in this process
 _BACKFILL_SCANNED_LOCK = threading.Lock()
+# Background turn/session/usage inserts (#42): a failed row is retried a
+# bounded number of times with exponential backoff -- DPY-4005 pool timeouts
+# arrive in bursts and the next attempt usually lands. A row that still fails
+# is reported at WARNING with its identifiers and counted; it is never
+# dropped silently. Shutdown stops the ladder: queued rows are reported at
+# once instead of retrying into the teardown budget.
+_BG_INSERT_ATTEMPTS = 3
+_BG_INSERT_RETRY_BASE_SECS = 1.0
+_BG_INSERT_RETRY_MAX_SECS = 4.0
 # --- Timeouts (1.1.1.3) -------------------------------------------------------
 # Read-path budget for one recall query (oracle_search / prefetch / oracle_get).
 # HERMES_ORACLE_SEARCH_TIMEOUT_MS is the documented knob; before 1.1.1.3 the
@@ -2078,7 +2103,13 @@ class OracleMemoryProvider(MemoryProvider):
         self._initialized = False
         self._pool_fingerprint = ""
         self._last_write_at: str | None = None
-        self._bg_drop_warned = False
+        # Write-loss accounting (#40/#42): every background insert or skill
+        # lifecycle event this provider could not deliver is counted here and
+        # surfaced in health(); _write_failures counts rows whose insert raised
+        # after the bounded retry ladder. Reported at WARNING by their callers.
+        self._counter_lock = threading.Lock()
+        self._drop_counts = {"background": 0, "lifecycle": 0}
+        self._write_failures = 0
         # Memory scope, bound in initialize(). None = HERMES_ORACLE_SCOPE_MODE=off.
         self._scope_id: str | None = None
         self._scope_key = ""  # the caller's session key the scope came from
@@ -2129,10 +2160,19 @@ class OracleMemoryProvider(MemoryProvider):
             return self._tuning[key]
         return _read_tuning(use_module_values=True)[key]
 
+    def _record_drop(self, kind: str) -> None:
+        """Count one write this provider could not deliver (#40/#42). The
+        caller reports it at WARNING every time; health() surfaces the count."""
+        with self._counter_lock:
+            self._drop_counts[kind] = self._drop_counts.get(kind, 0) + 1
+
     def health(self) -> dict[str, Any]:
         """Return health status of provider: pool, rows (capped), last_write,
         init_error, schema_warnings (missing indexes found at start-up),
-        vector_index (HNSW, IVF, none or unknown)."""
+        vector_index (HNSW, IVF, none or unknown), and the write-loss counts
+        of #40/#42: write_drops (background inserts and skill lifecycle events
+        this provider could not deliver) and write_failures (queued rows whose
+        insert raised after the bounded retry ladder)."""
         rows_count = 0
         if self._pool:
             try:
@@ -2148,6 +2188,9 @@ class OracleMemoryProvider(MemoryProvider):
                             rows_count = int(row[0])
             except Exception:
                 pass
+        with self._counter_lock:
+            drops = dict(self._drop_counts)
+            failures = self._write_failures
         return {
             "pool": bool(self._pool is not None),
             "rows": rows_count,
@@ -2155,6 +2198,8 @@ class OracleMemoryProvider(MemoryProvider):
             "init_error": self._init_error or None,
             "schema_warnings": list(self._schema_warnings),
             "vector_index": self._vector_index_kind,
+            "write_drops": drops,
+            "write_failures": failures,
             # The mode only: the scope itself names a user.
             "scope": "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL,
         }
@@ -2954,7 +2999,10 @@ class OracleMemoryProvider(MemoryProvider):
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
             # this row with "pool not initialized". Hand it to a live provider
-            # in this process if there is one; otherwise drop it loudly once.
+            # in this process if there is one (a queued row is stored with the
+            # writing provider's scope, so the handoff keeps the scope filter);
+            # otherwise report the drop EVERY time with the row's identifiers
+            # and count it (#40/#42: never INFO, never WARNING-once-then-DEBUG).
             live = self._live_provider_for(session_id) if self._initialized else None
             if live is not None and live is not self:
                 live._queue_background_insert(
@@ -2967,11 +3015,12 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 return
             reason = "provider shut down" if self._initialized else "provider not initialized"
-            if not self._bg_drop_warned:
-                self._bg_drop_warned = True
-                logger.warning("oracle background insert dropped: %s", reason)
-            else:
-                logger.debug("oracle background insert dropped: %s", reason)
+            kind = (metadata or {}).get("kind") or role or "?"
+            logger.warning(
+                "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s",
+                reason, kind, memory_id, session_id or "-",
+            )
+            self._record_drop("background")
             return
         self._write_queue.put(
             {
@@ -3001,11 +3050,37 @@ class OracleMemoryProvider(MemoryProvider):
                     return
                 continue
             try:
-                self._insert(**item)
-            except Exception as e:
-                logger.warning("oracle background insert failed: %s", e)
+                self._write_item_with_retry(item)
             finally:
                 self._write_queue.task_done()
+
+    def _write_item_with_retry(self, item: dict[str, Any]) -> None:
+        """Insert one queued background row, retrying transient failures a
+        bounded number of times with exponential backoff (#42: DPY-4005 pool
+        timeouts arrive in bursts and the next attempt usually lands).
+
+        A row that still fails is reported at WARNING with its identifiers
+        (memory_id, session, row kind -- never the content) and counted in
+        health(); it is not re-queued silently. Once shutdown has begun the
+        ladder stops: the row is reported at once instead of retrying into the
+        teardown budget."""
+        kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+        for attempt in range(1, _BG_INSERT_ATTEMPTS + 1):
+            try:
+                self._insert(**item)
+                return
+            except Exception as e:
+                if attempt >= _BG_INSERT_ATTEMPTS or self._write_stop.is_set():
+                    logger.warning(
+                        "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d",
+                        e, kind, item.get("memory_id"), item.get("session_id") or "-",
+                        attempt, _BG_INSERT_ATTEMPTS,
+                    )
+                    with self._counter_lock:
+                        self._write_failures += 1
+                    return
+                delay = min(_BG_INSERT_RETRY_BASE_SECS * (2 ** (attempt - 1)), _BG_INSERT_RETRY_MAX_SECS)
+                time.sleep(delay)
 
     # Text up to this many UTF-8 bytes is bound as a plain string (it converts
     # to CLOB in DBMS_LOB.COMPARE on any database); longer text goes in as a
@@ -4850,16 +4925,25 @@ class OracleMemoryProvider(MemoryProvider):
         if isinstance(new_session_id, str) and new_session_id:
             self._session_id = new_session_id
 
-    def _live_provider_for(self, session_id: str = "") -> "OracleMemoryProvider | None":
+    def _live_provider_for(self, session_id: str = "", *, skill_events: bool = False) -> "OracleMemoryProvider | None":
         """Self if usable, else a live provider in this process (prefer the one
-        serving *session_id*). None when no provider has an open pool."""
+        serving *session_id*). None when no provider has an open pool.
+
+        *skill_events* selects the peer filter for skill-lifecycle routing
+        (#40). Default (user-data writes): peers must share this provider's
+        memory scope, because a queued row is stored with the scope of the
+        provider that writes it. For skill events: peers must be able to
+        process them -- user-scoped providers skip skill telemetry and corpus
+        writes by design -- whatever their scope, because those rows are
+        operator-level shared data, not user data."""
         if self._pool is not None and not self._write_stop.is_set():
             return self
         with _LIVE_PROVIDERS_LOCK:
             live = [p for p in _LIVE_PROVIDERS
                     if p is not self and p._pool is not None and not p._write_stop.is_set()
                     # a queued row is written with the scope of the provider that writes it
-                    and p._scope_id == self._scope_id]
+                    and ((not skill_events and p._scope_id == self._scope_id)
+                         or (skill_events and not p._user_scoped()))]
         if not live:
             return None
         if session_id:
@@ -4944,16 +5028,72 @@ class OracleMemoryProvider(MemoryProvider):
         """Global hook entry point. Hermes binds this hook to whichever provider
         instance loaded LAST; once that instance's agent shuts down its pool is
         gone, so route to a live provider instead of failing every skill event
-        in every other session with "pool not initialized"."""
+        in every other session with "pool not initialized".
+
+        When no live provider serves the event (#40), this instance is
+        re-initialized with its last configuration instead of being used as a
+        dead fallback; only when even that fails is the event reported -- at
+        WARNING every time, naming the skill and action, counted in health().
+        It is never dropped silently."""
         data = args[0] if args and isinstance(args[0], dict) else {}
         sid = kwargs.get("session_id") or data.get("session_id") or ""
         sid = sid if isinstance(sid, str) else ""
+        action = kwargs.get("action") or data.get("action")
+        if not action and args and isinstance(args[0], str):
+            action = args[0]
+        skill_name = (
+            kwargs.get("skill_name")
+            or data.get("skill_name")
+            or (args[1] if len(args) > 1 and isinstance(args[1], str) else "")
+        )
+        # A lifecycle event means the locally installed skill set may have
+        # changed. Invalidate the cache here, at the hook boundary, so the
+        # bookkeeping survives even when the event itself cannot be delivered
+        # to Oracle (#40). The writer impl repeats the clear for direct calls.
+        with _LOCAL_SKILLS_LOCK:
+            _LOCAL_SKILLS_CACHE.clear()
         # The provider of the session the event came from, when it is known:
-        # this instance may belong to another user's session.
-        target = _live_provider_of_session(sid) or self._live_provider_for(sid) or self
-        # (falling back to self is safe: _queue_background_insert now drops
-        # rather than enqueues when this instance has no usable pool)
+        # this instance may belong to another user's session. Skill events are
+        # operator-level shared data (corpus rows and usage telemetry), never
+        # one user's private memory: any live peer whose hook would process
+        # them is eligible, whatever its scope (#40). User-scoped peers are
+        # not: their own hook skips skill writes by design.
+        target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
+        if target is None and self._revive_with_last_config():
+            target = self
+        if target is None:
+            logger.warning(
+                "on_skill_lifecycle: dropping %s event for skill '%s': no usable Oracle provider in this process",
+                action or "?", skill_name or "?",
+            )
+            self._record_drop("lifecycle")
+            return
         target._on_skill_lifecycle_impl(*args, **kwargs)
+
+    def _revive_with_last_config(self) -> bool:
+        """Re-open this provider's pool after a shutdown, using the
+        configuration it last initialized with (#40: a skill event must not be
+        lost because the hook-bound instance was retired). Credentials are
+        re-read from secrets, never stored. Returns True when the pool is
+        usable afterwards; False when there is no last configuration to revive
+        or the database refuses the connection."""
+        if self._pool is not None and not self._write_stop.is_set():
+            return True
+        if not self._dsn or not self._user:
+            return False  # never initialized with a usable configuration
+        password = get_secret("OCI_DB_PASSWORD")
+        if not isinstance(password, str) or not password:
+            return False
+        pool_call_timeout = max(self._search_ms, self._ingest_ms)
+        pool_wait_ms = _pool_wait_timeout_ms()
+        pool_idle_s = _pool_idle_timeout_secs()
+        fingerprint = (
+            f"{self._user}@{self._dsn}:{self._table}"
+            f":ct={pool_call_timeout}:wt={pool_wait_ms}:it={pool_idle_s}"
+        )
+        with self._pool_lock:
+            self._initialize_pool_locked(password, fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s)
+        return self._pool is not None and not self._write_stop.is_set()
 
     def _on_skill_lifecycle_impl(
         self,
@@ -5051,13 +5191,19 @@ class OracleMemoryProvider(MemoryProvider):
     def _lifecycle_key(self, skill_name: str) -> tuple[str, str, str]:
         return (self._pool_fingerprint, self._table, skill_name)
 
-    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str) -> None:
+    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str, _rerouted: bool = False) -> None:
         """Run *op* for *skill_name* on a writer thread, one writer per skill
         and database table in this process (whichever provider instance the
         event reached). An event for a skill whose writer is still busy is
         coalesced, not dropped: the writer runs once more with the latest event.
+
         *roots* and *host_id* are the scheduling session's: both carry the
-        profile context a new thread may not inherit."""
+        profile context a new thread may not inherit.
+
+        When the writer cannot start because this provider shut down between
+        routing and scheduling (#40), the event is routed once more through the
+        live set; only when no peer takes it is the drop reported -- at WARNING
+        every time, naming the skill and operation, counted in health()."""
         key = self._lifecycle_key(skill_name)
         with _LIFECYCLE_LOCK:
             if key in _LIFECYCLE_IN_FLIGHT:
@@ -5074,10 +5220,23 @@ class OracleMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.debug("on_skill_lifecycle: cannot start writer for '%s': %s", skill_name, e)
         if not started:
-            logger.info("on_skill_lifecycle: provider shutting down; not processing '%s'", skill_name)
+            # A coalesced event supersedes the one being scheduled (the writer
+            # re-reads the current file state); reroute whichever is latest.
             with _LIFECYCLE_LOCK:
+                pending = _LIFECYCLE_PENDING.pop(key, None)
                 _LIFECYCLE_IN_FLIGHT.discard(key)
-                _LIFECYCLE_PENDING.pop(key, None)
+            reroute_op, reroute_roots, reroute_host = op, roots, host_id
+            if pending is not None:
+                reroute_op, reroute_roots, reroute_host = pending[1], pending[2], pending[3]
+            peer = None if _rerouted else _other_live_provider(self, skill_events=True)
+            if peer is not None:
+                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host, _rerouted=True)
+                return
+            logger.warning(
+                "on_skill_lifecycle: dropping %s of '%s': provider shutting down and no live peer to route to",
+                reroute_op, skill_name,
+            )
+            self._record_drop("lifecycle")
 
     def _run_skill_lifecycle(
         self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path], host_id: str
@@ -5106,7 +5265,18 @@ class OracleMemoryProvider(MemoryProvider):
             if nxt is not None and nxt[0] is not self:
                 nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3])
             elif nxt is not None:
-                logger.info("on_skill_lifecycle: provider shutting down; not processing '%s'", skill_name)
+                # This provider stopped while the coalesced event waited: route
+                # it once more through the live set before giving up (#40). The
+                # peer's own scheduler reports the drop if it cannot run it.
+                peer = _other_live_provider(self, skill_events=True)
+                if peer is not None:
+                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], _rerouted=True)
+                else:
+                    logger.warning(
+                        "on_skill_lifecycle: provider shutting down; dropping coalesced %s of '%s'",
+                        nxt[1], skill_name,
+                    )
+                    self._record_drop("lifecycle")
             return
 
     @staticmethod
@@ -5165,7 +5335,12 @@ class OracleMemoryProvider(MemoryProvider):
         current_hash = getattr(skill_info, "hash", None) or getattr(skill_info, "content_hash", "")
         own_binds = _sync.own_skill_rows_binds(host_id, name)
         if self._pool is None:
-            logger.info("on_skill_lifecycle: provider closed; skipping upsert of '%s'", name)
+            # The pool closed between scheduling and this writer running (#40):
+            # report the drop every time; never skip it at INFO.
+            logger.warning(
+                "on_skill_lifecycle: provider closed; dropping ingest of '%s' (no usable pool)", name
+            )
+            self._record_drop("lifecycle")
             return
         # Hash check, DELETE of this host's rows and INSERT share one
         # transaction: a failed insert rolls back and the previous rows stay.
@@ -5225,6 +5400,12 @@ class OracleMemoryProvider(MemoryProvider):
         _sync = _sync_skills_module()
         own_binds = _sync.own_skill_rows_binds(host_id, skill_name)
         if self._pool is None:
+            # The pool closed between scheduling and this writer running (#40):
+            # the stale copy stays until a prune, so report the drop.
+            logger.warning(
+                "on_skill_lifecycle: provider closed; dropping archive of '%s' (no usable pool)", skill_name
+            )
+            self._record_drop("lifecycle")
             return
         deleted = 0
         removed: list[str] = []
@@ -6468,3 +6649,13 @@ def register(ctx) -> None:
                 )
         except Exception as exc:
             logger.debug("Failed to register oracle-skill-corpus skill: %s", exc)
+        try:
+            skill_path = Path(__file__).parent / "skills" / "oracle-write-audit" / "SKILL.md"
+            if skill_path.exists():
+                ctx.register_skill(
+                    "oracle-write-audit",
+                    skill_path,
+                    "Audit local session state for Oracle memory writes that failed or were dropped, report gaps, and plan opt-in recovery",
+                )
+        except Exception as exc:
+            logger.debug("Failed to register oracle-write-audit skill: %s", exc)
