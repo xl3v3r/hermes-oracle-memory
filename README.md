@@ -68,6 +68,9 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_SEARCH_TIMEOUT_MS` | `30000` | Timeout in milliseconds for interactive recall queries (read-path fail-fast clamp) |
 | `HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS` | `20000` | Max wait for a pooled connection before the call fails with `DPY-4005` (never blocks forever) |
 | `HERMES_ORACLE_POOL_IDLE_TIMEOUT` | `300` | Seconds an idle pooled session above the pool minimum stays open |
+| `HERMES_ORACLE_POOL_MIN` | `2` | Minimum sessions the pool holds per provider instance; `0` lets it grow fully on demand (lower the fleet-wide floor when the database sessions cap is tight) |
+| `HERMES_ORACLE_POOL_MAX` | `6` | Maximum sessions per provider instance (1–64) |
+| `HERMES_ORACLE_POOL_INCREMENT` | `1` | Sessions added each time the pool grows (at most `HERMES_ORACLE_POOL_MAX`) |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
