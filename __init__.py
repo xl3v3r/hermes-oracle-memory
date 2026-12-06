@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import queue
+import random
 import re
 import sys
 import threading
@@ -482,6 +483,32 @@ _DATA_ERROR_MARKERS = (
     "ORA-40441",  # JSON syntax error
     "ORA-00060",  # deadlock detected: lock contention (e.g. bulk sync vs. lifecycle upsert)
 )
+
+
+# Write errors that are worth one more attempt of the WHOLE transaction (#41):
+# the database picked this session as the deadlock victim (ORA-00060: its
+# statement was rolled back and the other session proceeds), or the pool had
+# no free session within its wait (DPY-4005 / DPI-1040: nothing ran). Call
+# timeouts (DPY-4024 / DPI-1067 / ORA-01013) are deliberately absent: that
+# budget is already spent and a retry would multiply it. Every other error is
+# reported on its first occurrence.
+_TRANSIENT_WRITE_MARKERS = ("ORA-00060", "DPY-4005", "DPI-1040")
+
+
+def _is_transient_write_error(err: Any) -> bool:
+    """True when *err* is a lock or pool conflict that a later attempt of the
+    same transaction can win (see _TRANSIENT_WRITE_MARKERS)."""
+    s = str(err)
+    return any(m in s for m in _TRANSIENT_WRITE_MARKERS)
+
+
+def _jittered(delay: float) -> float:
+    """*delay* with equal jitter: a uniform draw from [delay / 2, delay]. The
+    nominal value stays the upper bound, so a ladder's documented worst-case
+    wait still holds; the spread keeps writers that failed together (both
+    sides of one lock conflict, or two processes on one host) from retrying
+    in step and colliding again."""
+    return delay * (0.5 + 0.5 * random.random())  # nosec B311 - timing spread, not security
 
 
 class _TxAborted(RuntimeError):
@@ -1469,6 +1496,18 @@ _BACKFILL_SCANNED_LOCK = threading.Lock()
 _BG_INSERT_ATTEMPTS = 3
 _BG_INSERT_RETRY_BASE_SECS = 1.0
 _BG_INSERT_RETRY_MAX_SECS = 4.0
+# Skill-corpus write transactions (#41): a lifecycle ingest/archive or one
+# skill of a bulk sync that fails with a transient lock or pool conflict
+# (_TRANSIENT_WRITE_MARKERS) is run again as a whole, at most
+# _SKILL_WRITE_ATTEMPTS times in total. The wait before attempt n+1 is
+# _SKILL_WRITE_RETRY_BASE_SECS * 2**(n-1), capped at
+# _SKILL_WRITE_RETRY_MAX_SECS, with equal jitter (_jittered): at most
+# 0.5 + 1 + 2 = 3.5 s of waiting per write, at least half of that. A write
+# that still fails is reported at WARNING with its identifiers and counted;
+# shutdown ends the ladder at once.
+_SKILL_WRITE_ATTEMPTS = 4
+_SKILL_WRITE_RETRY_BASE_SECS = 0.5
+_SKILL_WRITE_RETRY_MAX_SECS = 4.0
 # --- Timeouts (1.1.1.3) -------------------------------------------------------
 # Read-path budget for one recall query (oracle_search / prefetch / oracle_get).
 # HERMES_ORACLE_SEARCH_TIMEOUT_MS is the documented knob; before 1.1.1.3 the
@@ -2439,14 +2478,43 @@ class OracleMemoryProvider(MemoryProvider):
         with self._counter_lock:
             self._drop_counts[kind] = self._drop_counts.get(kind, 0) + 1
 
+    def _transient_write_retry(self, err: BaseException, attempt: int, what: str) -> bool:
+        """One rung of the bounded retry ladder for a skill-corpus write
+        transaction (#41). Call it after attempt number *attempt* (1-based) of
+        *what* raised *err* and the transaction was rolled back.
+
+        Returns True -- after waiting the jittered delay -- when the caller
+        should run the whole transaction again. Returns False when the error
+        is not transient, the ladder is exhausted or shutdown has begun: the
+        caller then reports the failure itself, with its identifiers, and
+        counts it. Every retry is logged at WARNING with the error text, so a
+        recovered conflict is still visible. See _SKILL_WRITE_ATTEMPTS for the
+        bounds."""
+        if (
+            not _is_transient_write_error(err)
+            or attempt >= _SKILL_WRITE_ATTEMPTS
+            or self._write_stop.is_set()
+        ):
+            return False
+        delay = _jittered(
+            min(_SKILL_WRITE_RETRY_BASE_SECS * (2 ** (attempt - 1)), _SKILL_WRITE_RETRY_MAX_SECS)
+        )
+        logger.warning(
+            "oracle skill write retry: %s failed on attempt %d/%d (%s); next attempt in %.2fs",
+            what, attempt, _SKILL_WRITE_ATTEMPTS, err, delay,
+        )
+        # An Event wait, not a sleep: shutdown ends the ladder at once.
+        return not self._write_stop.wait(delay)
+
     def health(self) -> dict[str, Any]:
         """Return health status of provider: pool, rows (capped), last_write,
         init_error, schema_warnings (missing indexes found at start-up),
         vector_index (HNSW, IVF, none or unknown), pool_holders (providers of
         this process sharing this provider's pool, #28), and the write-loss counts
         of #40/#42: write_drops (background inserts and skill lifecycle events
-        this provider could not deliver) and write_failures (queued rows whose
-        insert raised after the bounded retry ladder)."""
+        this provider could not deliver, including a lifecycle write that
+        still failed after its retry ladder, #41) and write_failures (queued
+        rows whose insert raised after the bounded retry ladder)."""
         rows_count = 0
         if self._pool:
             try:
@@ -3543,7 +3611,8 @@ class OracleMemoryProvider(MemoryProvider):
         """Embed queued NULL-embedding rows in batches.
 
         A failed batch is re-queued with exponential backoff
-        (_BACKFILL_BASE_DELAY_SECS doubling up to _BACKFILL_MAX_DELAY_SECS); a
+        (_BACKFILL_BASE_DELAY_SECS doubling up to _BACKFILL_MAX_DELAY_SECS, each
+        wait jittered down to no less than half of that, #41); a
         row that failed _BACKFILL_MAX_ATTEMPTS times leaves the in-memory queue
         (it keeps its NULL embedding and the next startup re-queues it). During
         an ONNX cooldown the worker waits for the cooldown to end instead of
@@ -3658,9 +3727,12 @@ class OracleMemoryProvider(MemoryProvider):
                 continue
             fails += 1
             if keep:
-                delay = min(_BACKFILL_BASE_DELAY_SECS * (2 ** (fails - 1)), _BACKFILL_MAX_DELAY_SECS)
+                # Jittered (#41): two processes whose batches failed on the same
+                # conflict must not come back in step. The nominal delay stays
+                # the upper bound.
+                delay = _jittered(min(_BACKFILL_BASE_DELAY_SECS * (2 ** (fails - 1)), _BACKFILL_MAX_DELAY_SECS))
                 logger.warning(
-                    "embed backfill: %d/%d rows still missing embeddings; retrying in %.0fs",
+                    "embed backfill: %d/%d rows still missing embeddings; retrying in %.1fs",
                     len(keep),
                     len(batch),
                     delay,
@@ -5697,13 +5769,7 @@ class OracleMemoryProvider(MemoryProvider):
         reached another provider is handed to that provider's own scheduler,
         so its shutdown tracks (joins) the thread that runs it."""
         while True:
-            try:
-                if op == "archive":
-                    self._skill_archive_once(skill_name, roots, host_id)
-                else:
-                    self._skill_ingest_once(skill_name, roots, host_id)
-            except Exception as e:
-                logger.warning("on_skill_lifecycle: %s of '%s' failed: %s", op, skill_name, e)
+            self._skill_lifecycle_write(skill_name, op, roots, host_id)
             with _LIFECYCLE_LOCK:
                 nxt = _LIFECYCLE_PENDING.pop(key, None)
                 again = nxt is not None and nxt[0] is self and not self._write_stop.is_set()
@@ -5727,6 +5793,44 @@ class OracleMemoryProvider(MemoryProvider):
                         nxt[1], skill_name,
                     )
                     self._record_drop("lifecycle")
+            return
+
+    def _skill_lifecycle_write(self, skill_name: str, op: str, roots: list[Path], host_id: str) -> None:
+        """Run one lifecycle write, retrying a transient lock or pool conflict
+        through the bounded, jittered ladder (#41: a deadlock-victim ingest
+        was logged and lost; the stored copy stayed stale until the next
+        event or sync).
+
+        Each attempt is the whole operation again -- it re-reads the SKILL.md,
+        re-checks the stored hash and replaces this host's rows under their
+        deterministic ids in one transaction -- so a retry can neither
+        duplicate rows nor write an older text over a newer one. A write that
+        fails with any other error, or still fails after the ladder, is
+        reported at WARNING with the skill, operation, host and attempt, and
+        counted in health(); it is never dropped silently."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                if op == "archive":
+                    self._skill_archive_once(skill_name, roots, host_id)
+                else:
+                    self._skill_ingest_once(skill_name, roots, host_id)
+            except Exception as e:
+                what = f"lifecycle {op} of '{skill_name}' (host {host_id})"
+                if self._transient_write_retry(e, attempt, what):
+                    continue
+                logger.warning(
+                    "on_skill_lifecycle: %s of '%s' failed: %s; host=%s attempt=%d/%d",
+                    op, skill_name, e, host_id, attempt, _SKILL_WRITE_ATTEMPTS,
+                )
+                self._record_drop("lifecycle")
+                return
+            if attempt > 1:
+                logger.info(
+                    "oracle skill write retry: lifecycle %s of '%s' (host %s) succeeded on attempt %d/%d",
+                    op, skill_name, host_id, attempt, _SKILL_WRITE_ATTEMPTS,
+                )
             return
 
     @staticmethod

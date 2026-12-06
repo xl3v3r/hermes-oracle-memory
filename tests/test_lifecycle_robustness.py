@@ -198,8 +198,10 @@ class TestBackfillWorker(unittest.TestCase):
         self.assertEqual([m for m, _ in self.p._embed_pending], ["a", "b"])
 
     def test_failed_batches_back_off_then_drop(self):
+        # Jitter pinned to its upper bound: the nominal doubling ladder.
         self.p._embed_pending.extend([("a", "x"), ("b", "y")])
         with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 4), \
+                patch.object(oracle_plugin.random, "random", return_value=1.0), \
                 patch.object(self.p, "_embed_many_tagged", side_effect=RuntimeError("ORA-03113")):
             self.p._embed_worker_loop()
         self.assertEqual(self.stop.waits, [2.0, 4.0, 8.0])
@@ -209,9 +211,33 @@ class TestBackfillWorker(unittest.TestCase):
     def test_backoff_is_capped(self):
         self.p._embed_pending.append(("a", "x"))
         with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 12), \
+                patch.object(oracle_plugin.random, "random", return_value=1.0), \
                 patch.object(self.p, "_embed_many_tagged", side_effect=RuntimeError("boom")):
             self.p._embed_worker_loop()
         self.assertEqual(max(self.stop.waits), oracle_plugin._BACKFILL_MAX_DELAY_SECS)
+
+    def test_backoff_is_jittered_within_its_nominal_bound(self):
+        # #41: every wait is drawn from [nominal / 2, nominal], so two
+        # processes that failed on one conflict do not come back in step and
+        # the documented worst case still holds.
+        nominal = [2.0, 4.0, 8.0]
+        for draw, expected in ((0.0, [1.0, 2.0, 4.0]), (0.5, [1.5, 3.0, 6.0])):
+            self.stop.waits.clear()
+            self.p._embed_pending.append(("a", "x"))
+            with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 4), \
+                    patch.object(oracle_plugin.random, "random", return_value=draw), \
+                    patch.object(self.p, "_embed_many_tagged", side_effect=RuntimeError("ORA-00060: deadlock detected")):
+                self.p._embed_worker_loop()
+            self.assertEqual(self.stop.waits, expected)
+        self.stop.waits.clear()
+        self.p._embed_pending.append(("a", "x"))
+        with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 4), \
+                patch.object(self.p, "_embed_many_tagged", side_effect=RuntimeError("ORA-00060: deadlock detected")):
+            self.p._embed_worker_loop()  # the real random source
+        self.assertEqual(len(self.stop.waits), 3)
+        for wait, top in zip(self.stop.waits, nominal):
+            self.assertGreaterEqual(wait, top / 2)
+            self.assertLessEqual(wait, top)
 
     def test_success_resets_and_updates(self):
         self.p._embed_pending.extend([("a", "x"), ("b", "y")])
