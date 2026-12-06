@@ -672,6 +672,218 @@ def _retire_pool(pool: Any, reason: str) -> None:
         _spawn_thread(_close_pool_when_idle, args=(pool,), name="oracle-pool-close").start()
 
 
+# --- Process-wide session pools (#28) -----------------------------------------
+# Hermes builds a provider per agent, and the API server keeps one per live
+# session. Each of them used to open its own pool (its floor of sessions held
+# for as long as the provider lived) and to repeat the schema bootstrap.
+# Providers of one process whose connection configuration is identical now
+# share ONE pool, reference-counted: the first holder builds it, the last one
+# to release it closes it.
+#
+# Locking: _POOL_REGISTRY_LOCK guards the two maps below and the fields of
+# their entries, and nothing else. It is a leaf lock: it is never held across
+# a database call, a pool build or close, a wait, a log call or the
+# acquisition of another lock, so it cannot be part of a lock cycle. A caller
+# may hold its own provider's _pool_lock when it takes this one (order:
+# provider._pool_lock -> _POOL_REGISTRY_LOCK); nothing takes them the other
+# way round. Waiting for another provider's build or bootstrap happens on an
+# Event, outside this lock, and always with a deadline.
+_POOL_REGISTRY: dict[str, "_SharedPool"] = {}
+_SCHEMA_BOOTSTRAPS: dict[tuple, "_SchemaBootstrap"] = {}
+_POOL_REGISTRY_LOCK = threading.Lock()
+# References whose provider was garbage-collected without shutdown(). The
+# weakref callback only appends here: it can run inside any allocation, so it
+# takes no lock and does no I/O. The next registry operation releases them.
+_ORPHANED_POOL_REFS: "deque[tuple[_SharedPool, object]]" = deque()
+# Mixes the credentials into the registry key; never leaves this process.
+_POOL_KEY_SALT = os.urandom(16)
+
+
+class _SharedPool:
+    """One session pool and the references held on it: *tokens* has one entry
+    per holding provider, *ready* is set once the build has ended (*pool* is
+    set, or *error* is), and *retired* says the registry no longer hands it
+    out (closed, or evicted while its remaining holders finish)."""
+
+    __slots__ = ("key", "pool", "tokens", "ready", "error", "retired")
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.pool: Any = None
+        self.tokens: set[object] = set()
+        self.ready = threading.Event()
+        self.error: BaseException | None = None
+        self.retired = False
+
+
+class _PoolRef:
+    """One provider's reference on a shared pool. *built* says this provider
+    built the pool in the call that took the reference."""
+
+    __slots__ = ("shared", "token", "built", "finalizer")
+
+    def __init__(self, shared: _SharedPool, token: object, built: bool, holder: Any) -> None:
+        self.shared = shared
+        self.token = token
+        self.built = built
+        # A provider dropped without shutdown() used to take its private pool
+        # with it. The shared pool outlives it, so hand the reference back
+        # when the provider is collected. Not at interpreter exit: process
+        # exit drops the sessions, as before.
+        self.finalizer = _weakref.finalize(holder, _ORPHANED_POOL_REFS.append, (shared, token))
+        self.finalizer.atexit = False
+
+
+class _SchemaBootstrap:
+    """One schema bootstrap of a pool configuration: in flight until *done* is
+    set, then *error*, or the result every provider of that configuration
+    reports in health()."""
+
+    __slots__ = ("done", "error", "warnings", "vector_index")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: BaseException | None = None
+        self.warnings: list[str] = []
+        self.vector_index = "unknown"
+
+
+class _SharedBootstrapFailed(RuntimeError):
+    """The pool build or schema bootstrap this provider waited for, in another
+    provider, failed or did not finish in time. The outcome is shared: the
+    waiting provider fails closed and does not repeat the work itself."""
+
+
+def _pool_registry_key(fingerprint: str, *credentials: Any) -> str:
+    """Registry key of a pool: the fingerprint (user, DSN, table, timeouts and
+    sizing) plus a keyed digest of the credentials. Two providers share a pool
+    only when they would authenticate identically as well, so a profile with
+    another password or wallet never borrows sessions it could not open."""
+    import hashlib
+
+    digest = hashlib.blake2b(
+        repr(credentials).encode("utf-8", "surrogatepass"), key=_POOL_KEY_SALT, digest_size=16
+    ).hexdigest()
+    return f"{fingerprint}#{digest}"
+
+
+def _acquire_shared_pool(key: str, build: Callable[[], Any], wait_secs: float, holder: Any) -> _PoolRef:
+    """Take one reference on the pool of *key* for *holder*. The first holder
+    builds the pool, outside the registry lock; callers that arrive while it
+    builds wait for it and share the outcome (the pool, or its error) instead
+    of building a second one."""
+    _release_orphaned_pool_refs()
+    token = object()
+    with _POOL_REGISTRY_LOCK:
+        shared = _POOL_REGISTRY.get(key)
+        builder = shared is None
+        if shared is None:
+            shared = _POOL_REGISTRY[key] = _SharedPool(key)
+        shared.tokens.add(token)
+    if builder:
+        try:
+            shared.pool = build()
+        except BaseException as e:
+            shared.error = e
+            _evict_shared_pool(shared)  # the next initialize() builds again
+            _release_shared_pool(shared, token, "failed build")
+            raise
+        finally:
+            shared.ready.set()
+        return _PoolRef(shared, token, True, holder)
+    if not shared.ready.wait(wait_secs):
+        _release_shared_pool(shared, token, "abandoned build")
+        raise _SharedBootstrapFailed("timed out waiting for the session pool another provider is building")
+    if shared.pool is None:
+        _release_shared_pool(shared, token, "failed build")
+        raise _SharedBootstrapFailed(f"session pool build failed in another provider: {shared.error}")
+    return _PoolRef(shared, token, False, holder)
+
+
+def _release_shared_pool(shared: _SharedPool, token: object, reason: str, *, force: bool = False) -> None:
+    """Give one reference back; a token is released at most once. The last
+    reference takes the pool out of the registry and closes it: like any
+    retired pool, or at once with *force* (a pool whose initialize() failed)."""
+    with _POOL_REGISTRY_LOCK:
+        if token not in shared.tokens:
+            return
+        shared.tokens.discard(token)
+        left = len(shared.tokens)
+        if not left:
+            shared.retired = True
+            if _POOL_REGISTRY.get(shared.key) is shared:
+                del _POOL_REGISTRY[shared.key]
+    pool = shared.pool
+    if left:
+        logger.debug("oracle: released a %s reference on the shared pool (%d left)", reason, left)
+    elif pool is None:
+        return
+    elif force:
+        try:
+            pool.close(force=True)
+        except Exception as e:
+            logger.debug("oracle pool close after failed init: %s", e)
+    else:
+        _retire_pool(pool, reason)
+
+
+def _evict_shared_pool(shared: _SharedPool) -> None:
+    """Stop handing *shared* out: its build failed, or it failed a liveness
+    probe. The providers that hold it keep it, and it closes when the last of
+    them releases; the next initialize() builds a fresh pool for the key."""
+    with _POOL_REGISTRY_LOCK:
+        shared.retired = True
+        if _POOL_REGISTRY.get(shared.key) is shared:
+            del _POOL_REGISTRY[shared.key]
+
+
+def _release_orphaned_pool_refs() -> None:
+    """Release the references of providers that were garbage-collected without
+    shutdown(), so a dropped agent cannot pin a pool nobody uses."""
+    while True:
+        try:
+            shared, token = _ORPHANED_POOL_REFS.popleft()
+        except IndexError:
+            return
+        logger.info("oracle: releasing the pool reference of a provider dropped without shutdown()")
+        _release_shared_pool(shared, token, "orphaned")
+
+
+def _release_pool_ref(pool: Any, ref: _PoolRef | None, reason: str, *, force: bool = False) -> None:
+    """Give up a provider's pool: hand back its reference when the pool is a
+    shared one, close it directly when it is not (a pool that never came from
+    the registry)."""
+    if ref is not None:
+        ref.finalizer.detach()
+        _release_shared_pool(ref.shared, ref.token, reason, force=force)
+        if pool is ref.shared.pool:
+            pool = None
+    if pool is not None:
+        _retire_pool(pool, reason)
+    _release_orphaned_pool_refs()
+
+
+def _pool_saturated(pool: Any) -> bool:
+    """Every session of *pool* is out. A wait timeout on it then says "busy",
+    not "dead": the borrowed sessions prove the pool connects."""
+    try:
+        busy, most = pool.busy, pool.max
+    except Exception:
+        return False
+    return isinstance(busy, int) and isinstance(most, int) and 0 < most <= busy
+
+
+def _reset_pool_registry() -> None:
+    """Forget every shared pool and bootstrap record, closing nothing, so tests
+    start from an empty registry (Hermes itself never calls this)."""
+    with _POOL_REGISTRY_LOCK:
+        for shared in _POOL_REGISTRY.values():
+            shared.retired = True
+        _POOL_REGISTRY.clear()
+        _SCHEMA_BOOTSTRAPS.clear()
+    _ORPHANED_POOL_REFS.clear()
+
+
 _RESERVED_SESSION_IDS = frozenset({"skills", "none", "null"})
 # oracle_delete(session_id=...) removes a whole session. A call deletes at most
 # this many rows unless it names a higher max_rows, and never more than the
@@ -2160,6 +2372,9 @@ class OracleMemoryProvider(MemoryProvider):
         self._agent_context = "primary"
         self._initialized = False
         self._pool_fingerprint = ""
+        # This provider's reference on the process-wide pool (#28). None for a
+        # provider without a pool, and for a pool that was set by hand.
+        self._pool_ref: _PoolRef | None = None
         self._last_write_at: str | None = None
         # Write-loss accounting (#40/#42): every background insert or skill
         # lifecycle event this provider could not deliver is counted here and
@@ -2227,7 +2442,8 @@ class OracleMemoryProvider(MemoryProvider):
     def health(self) -> dict[str, Any]:
         """Return health status of provider: pool, rows (capped), last_write,
         init_error, schema_warnings (missing indexes found at start-up),
-        vector_index (HNSW, IVF, none or unknown), and the write-loss counts
+        vector_index (HNSW, IVF, none or unknown), pool_holders (providers of
+        this process sharing this provider's pool, #28), and the write-loss counts
         of #40/#42: write_drops (background inserts and skill lifecycle events
         this provider could not deliver) and write_failures (queued rows whose
         insert raised after the bounded retry ladder)."""
@@ -2249,8 +2465,10 @@ class OracleMemoryProvider(MemoryProvider):
         with self._counter_lock:
             drops = dict(self._drop_counts)
             failures = self._write_failures
+        ref = self._pool_ref
         return {
             "pool": bool(self._pool is not None),
+            "pool_holders": len(ref.shared.tokens) if ref is not None else int(self._pool is not None),
             "rows": rows_count,
             "last_write": self._last_write_at or "none",
             "init_error": self._init_error or None,
@@ -2423,12 +2641,12 @@ class OracleMemoryProvider(MemoryProvider):
         logger.error("Oracle memory: %s", reason)
         with self._pool_lock:
             old_pool, self._pool = self._pool, None
+            old_ref, self._pool_ref = self._pool_ref, None
             self._initialized = False
             self._pool_fingerprint = ""
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
-        if old_pool is not None:
-            _retire_pool(old_pool, "scope")
+        _release_pool_ref(old_pool, old_ref, "scope")
 
     # -- scope ---------------------------------------------------------------
     def _user_scoped(self) -> bool:
@@ -2501,11 +2719,17 @@ class OracleMemoryProvider(MemoryProvider):
         self, password: str, current_fingerprint: str, pool_call_timeout: int, pool_wait_ms: int, pool_idle_s: int,
         pool_min: int, pool_max: int, pool_increment: int,
     ) -> None:
-        """Reuse, or (re)build, the session pool. Runs under _pool_lock so a
-        deferred teardown (_finish_shutdown_when_idle) cannot close a pool that
-        this call is re-arming, and a rebuild always retires the pool it replaces."""
+        """Reuse this provider's pool, or take a reference on the process-wide
+        pool of this configuration (building it when no provider holds one,
+        #28). Runs under _pool_lock so a deferred teardown
+        (_finish_shutdown_when_idle) cannot release a pool that this call is
+        re-arming, and a rebuild always gives up the pool it replaces."""
         # Idempotent initialization: reuse existing pool if configuration matches
-        if self._pool is not None and self._initialized and self._pool_fingerprint == current_fingerprint:
+        # (unless the registry evicted it: then take a reference on its successor).
+        if (
+            self._pool is not None and self._initialized and self._pool_fingerprint == current_fingerprint
+            and not (self._pool_ref is not None and self._pool_ref.shared.retired)
+        ):
             # Re-arm after a "busy" shutdown(), which returns early with the pool
             # still open but the writer stopped and the provider unregistered.
             self._write_stop.clear()
@@ -2514,9 +2738,11 @@ class OracleMemoryProvider(MemoryProvider):
             return
 
         # A changed fingerprint (credentials, DSN, table or timeouts) replaces the
-        # pool; the old one is closed below instead of being left open.
+        # pool; the old one is given up below instead of being left open.
         old_pool: Any = self._pool
+        old_ref = self._pool_ref
         new_pool: Any = None
+        new_ref: _PoolRef | None = None
         try:
             import oracledb
 
@@ -2588,19 +2814,52 @@ class OracleMemoryProvider(MemoryProvider):
 
             pool_kwargs["session_callback"] = _session_callback
 
-            new_pool = _CallTimeoutPool(oracledb.SessionPool(**pool_kwargs), pool_call_timeout)
-            self._pool = new_pool
-            self._initialized = True
-            self._pool_fingerprint = current_fingerprint
-            self._write_stop.clear()
-            self._ensure_schema()
+            def _build_pool() -> Any:
+                return _CallTimeoutPool(oracledb.SessionPool(**pool_kwargs), pool_call_timeout)
+
+            # One pool per process and configuration (#28). The key is the
+            # fingerprint, sizing segment included, plus the credentials.
+            registry_key = _pool_registry_key(
+                current_fingerprint, password, pool_kwargs.get("config_dir"), pool_kwargs.get("wallet_password")
+            )
+            # Longest wait for another provider's build or bootstrap: one call
+            # budget plus one pool wait, the same bound a deferred close uses.
+            join_wait = (pool_call_timeout + pool_wait_ms) / 1000.0 + 30.0
+            for second_try in (False, True):
+                new_ref = _acquire_shared_pool(registry_key, _build_pool, join_wait, self)
+                new_pool = new_ref.shared.pool
+                self._pool, self._pool_ref = new_pool, new_ref
+                self._initialized = True
+                self._pool_fingerprint = current_fingerprint
+                self._write_stop.clear()
+                try:
+                    self._bootstrap_schema(registry_key, join_wait)
+                    break
+                except Exception as e:
+                    # A pool another provider built cannot serve a session any
+                    # more (connection-level error): stop handing it out and
+                    # build a fresh one, once. Its holders keep it until they
+                    # release. Everything else fails closed, as before.
+                    if (
+                        second_try or new_ref.built or isinstance(e, _SharedBootstrapFailed)
+                        or not _is_session_error(e)
+                    ):
+                        raise
+                    reason = (str(e).strip().splitlines() or [type(e).__name__])[0]
+                    logger.warning(
+                        "Oracle memory: the shared session pool failed its liveness check (%s); building a new one",
+                        reason.replace(password, "******") if password else reason,
+                    )
+                    _evict_shared_pool(new_ref.shared)
+                    _release_pool_ref(None, new_ref, "stale")
+                    new_pool = new_ref = None
             # Register only once ready, so hooks never route to a half-built provider.
             _register_live_provider(self)
             self._init_error = ""
             logger.info("Oracle 26ai memory pool ready (session=%s)", self._session_id)
-            if old_pool is not None and old_pool is not new_pool:
-                _retire_pool(old_pool, "replaced")
-                old_pool = None
+            if old_pool is not None or old_ref is not None:
+                _release_pool_ref(old_pool if old_pool is not new_pool else None, old_ref, "replaced")
+                old_pool = old_ref = None
             self._start_backfill_scan()
         except Exception as e:
             err_msg = str(e)
@@ -2611,19 +2870,86 @@ class OracleMemoryProvider(MemoryProvider):
             # Not ready: never look initialized, never receive hook/handoff
             # writes, and do not leak the sessions of a pool built in this call.
             self._pool = None
+            self._pool_ref = None
             self._initialized = False
             self._pool_fingerprint = ""
             with _LIVE_PROVIDERS_LOCK:
                 _LIVE_PROVIDERS.discard(self)
-            if new_pool is not None:
-                try:
-                    new_pool.close(force=True)
-                except Exception as close_e:
-                    logger.debug("oracle pool close after failed init: %s", close_e)
-            if old_pool is not None and old_pool is not new_pool:
+            if new_ref is not None:
+                # Closed at once when this was its only holder; a pool other
+                # providers still hold stays open for them.
+                _release_pool_ref(None, new_ref, "failed init", force=True)
+            if old_pool is not None or old_ref is not None:
                 # The provider is unusable until the next successful initialize;
                 # never leak the previous configuration's sessions meanwhile.
-                _retire_pool(old_pool, "replaced")
+                _release_pool_ref(old_pool if old_pool is not new_pool else None, old_ref, "replaced")
+
+    def _bootstrap_schema(self, registry_key: str, wait_secs: float) -> None:
+        """Run the schema bootstrap once per process and pool configuration
+        (#28). The first provider runs _ensure_schema; providers that arrive
+        while it runs wait for it and share its outcome instead of repeating
+        it; later ones take the recorded result. The schema policy and whether
+        a scope is bound are part of the key: both change what the bootstrap
+        does. A failed bootstrap is not recorded, so the next initialize()
+        runs it again.
+
+        A provider that did not see the bootstrap succeed during this call
+        makes one round trip instead: an unreachable database or a dead pool
+        still fails its initialize(), as it did when every provider ran the
+        bootstrap itself."""
+        key = (registry_key, self._schema_policy or "", self._scope_id is not None)
+        with _POOL_REGISTRY_LOCK:
+            boot = _SCHEMA_BOOTSTRAPS.get(key)
+            owner = boot is None
+            if boot is None:
+                boot = _SCHEMA_BOOTSTRAPS[key] = _SchemaBootstrap()
+        if owner:
+            try:
+                self._ensure_schema()
+                boot.warnings, boot.vector_index = list(self._schema_warnings), self._vector_index_kind
+            except BaseException as e:
+                boot.error = e
+                with _POOL_REGISTRY_LOCK:
+                    if _SCHEMA_BOOTSTRAPS.get(key) is boot:
+                        del _SCHEMA_BOOTSTRAPS[key]
+                raise
+            finally:
+                boot.done.set()
+            return
+        in_flight = not boot.done.is_set()
+        if not boot.done.wait(wait_secs):
+            raise _SharedBootstrapFailed("timed out waiting for the schema bootstrap another provider is running")
+        if boot.error is not None:
+            raise _SharedBootstrapFailed(f"schema bootstrap failed in another provider: {boot.error}")
+        self._schema_warnings, self._vector_index_kind = list(boot.warnings), boot.vector_index
+        if not in_flight:
+            self._probe_pool()
+
+    def _probe_pool(self) -> None:
+        """One round trip on the pool, within the search budget. A stale
+        pooled session is dropped and the round trip made once more on another
+        one, as a search does. A pool-wait timeout while every session is
+        borrowed counts as alive: the pool is busy, not broken."""
+        pool = self._pool
+        for last_try in (False, True):
+            try:
+                with self._acquire_checked() as conn:
+                    try:
+                        conn.call_timeout = self._search_ms
+                    except Exception:
+                        pass
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM DUAL")
+                        cur.fetchone()
+                return
+            except Exception as e:
+                if _is_timeout_error(e):
+                    if any(m in str(e) for m in ("DPY-4005", "DPI-1040")) and _pool_saturated(pool):
+                        logger.debug("oracle: liveness check skipped, every pooled session is busy: %s", e)
+                        return
+                    raise  # the budget is spent: never retried
+                if last_try or not _is_session_error(e):
+                    raise
 
     def _ensure_schema(self) -> None:
         if not self._pool:
@@ -5169,9 +5495,11 @@ class OracleMemoryProvider(MemoryProvider):
         """Re-open this provider's pool after a shutdown, using the
         configuration it last initialized with (#40: a skill event must not be
         lost because the hook-bound instance was retired). Credentials are
-        re-read from secrets, never stored. Returns True when the pool is
-        usable afterwards; False when there is no last configuration to revive
-        or the database refuses the connection."""
+        re-read from secrets, never stored. The pool comes from the process-wide
+        registry (#28): a live pool of the same configuration is joined, never
+        duplicated. Returns True when the pool is usable afterwards; False when
+        there is no last configuration to revive or the database refuses the
+        connection."""
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:
@@ -6644,7 +6972,8 @@ class OracleMemoryProvider(MemoryProvider):
             return
         with self._pool_lock:
             pool, self._pool = self._pool, None
-        _retire_pool(pool, "shutdown")
+            ref, self._pool_ref = self._pool_ref, None
+        _release_pool_ref(pool, ref, "shutdown")
 
     def _finish_shutdown_when_idle(self, threads: list[threading.Thread], pool: Any) -> None:
         """Deferred end of a busy shutdown(): wait for the busy workers (bounded
@@ -6663,7 +6992,8 @@ class OracleMemoryProvider(MemoryProvider):
             if not self._write_stop.is_set() or pool is None or self._pool is not pool:
                 return  # re-armed by initialize(), or already replaced/closed
             self._pool = None
-        _retire_pool(pool, "shutdown")
+            ref, self._pool_ref = self._pool_ref, None
+        _release_pool_ref(pool, ref, "shutdown")
 
     def _start_sync_thread(self, thread: threading.Thread) -> bool:
         """Start a skill-lifecycle writer and record it so shutdown() waits for it.
