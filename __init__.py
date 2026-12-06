@@ -1272,6 +1272,36 @@ _DEFAULT_POOL_WAIT_TIMEOUT_MS = 20000
 # Idle seconds before sessions above `min` are closed (was 5 s, which forced a
 # fresh TLS handshake to ADB for most bursts).
 _DEFAULT_POOL_IDLE_TIMEOUT_SECS = 300
+# Pool sizing (#48): min/max/increment used to be hardcoded per provider
+# instance, so the fleet-wide floor (processes x min) could approach the
+# database's sessions cap with no way to lower it by configuration. Now
+# configurable per deployment; the defaults preserve the previous behaviour
+# exactly (min=2, max=6, increment=1).
+_DEFAULT_POOL_MIN = 2
+_DEFAULT_POOL_MAX = 6
+_DEFAULT_POOL_INCREMENT = 1
+# Ceiling for one process's pool: generous for any single deployment, while a
+# misconfigured process cannot claim an entire instance session cap by itself.
+_POOL_SIZE_CEILING = 64
+
+
+def _pool_sizes() -> tuple[int, int, int]:
+    """(min, max, increment) for SessionPool construction, read once so the
+    fingerprint and the actual pool can never disagree. Same policy as the
+    rest of the HERMES_ORACLE_POOL_* family: invalid or negative values fall
+    back to the default and out-of-range values clamp, both at WARNING. A min
+    above max clamps down to max -- the driver refuses min > max (DPY-2064),
+    and max is the operator's stated ceiling on sessions this process may
+    hold, so it wins."""
+    pmin = int(_env_number("HERMES_ORACLE_POOL_MIN", _DEFAULT_POOL_MIN, lo=0, hi=_POOL_SIZE_CEILING, allow_zero=True))
+    pmax = int(_env_number("HERMES_ORACLE_POOL_MAX", _DEFAULT_POOL_MAX, lo=1, hi=_POOL_SIZE_CEILING))
+    if pmin > pmax:
+        logging.getLogger(__name__).warning(
+            "HERMES_ORACLE_POOL_MIN=%d is above HERMES_ORACLE_POOL_MAX=%d; clamping min to max", pmin, pmax
+        )
+        pmin = pmax
+    pinc = int(_env_number("HERMES_ORACLE_POOL_INCREMENT", _DEFAULT_POOL_INCREMENT, lo=1, hi=pmax))
+    return pmin, pmax, pinc
 
 
 def _search_timeout_ms() -> int:
@@ -2368,18 +2398,23 @@ class OracleMemoryProvider(MemoryProvider):
         _INGEST_TIMEOUT_MS, _INGEST_TIMEOUT_SECS = ingest_timeout_ms, ingest_timeout_ms / 1000.0
         pool_wait_ms = _pool_wait_timeout_ms()
         pool_idle_s = _pool_idle_timeout_secs()
+        pool_min, pool_max, pool_increment = _pool_sizes()
         pool_call_timeout = max(search_timeout_ms, ingest_timeout_ms)
-        # Timeout config participates in the fingerprint: a long-lived app
-        # process must re-create its pool when these env vars change,
+        # Timeout and sizing config participate in the fingerprint: a long-lived
+        # app process must re-create its pool when these env vars change,
         # otherwise it silently keeps serving connections with the old
         # call_timeout budget (stale 13s clamp -> DPY-4024 on writes).
         current_fingerprint = (
             f"{self._user}@{self._dsn}:{self._table}"
             f":ct={pool_call_timeout}:wt={pool_wait_ms}:it={pool_idle_s}"
+            f":mn={pool_min}:mx={pool_max}:in={pool_increment}"
         )
 
         with self._pool_lock:
-            self._initialize_pool_locked(password, current_fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s)
+            self._initialize_pool_locked(
+                password, current_fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s,
+                pool_min, pool_max, pool_increment,
+            )
 
     def _fail_closed(self, reason: str) -> None:
         """No usable scope: this provider must not read or write. An earlier
@@ -2463,7 +2498,8 @@ class OracleMemoryProvider(MemoryProvider):
         return ""
 
     def _initialize_pool_locked(
-        self, password: str, current_fingerprint: str, pool_call_timeout: int, pool_wait_ms: int, pool_idle_s: int
+        self, password: str, current_fingerprint: str, pool_call_timeout: int, pool_wait_ms: int, pool_idle_s: int,
+        pool_min: int, pool_max: int, pool_increment: int,
     ) -> None:
         """Reuse, or (re)build, the session pool. Runs under _pool_lock so a
         deferred teardown (_finish_shutdown_when_idle) cannot close a pool that
@@ -2491,9 +2527,12 @@ class OracleMemoryProvider(MemoryProvider):
                 "user": self._user,
                 "password": password,
                 "dsn": self._dsn,
-                "min": 2,
-                "max": 6,
-                "increment": 1,
+                # Sizing comes from HERMES_ORACLE_POOL_MIN / _MAX / _INCREMENT
+                # (#48), read once by the caller so fingerprint and construction
+                # agree; defaults min=2/max=6/increment=1 preserve old behaviour.
+                "min": pool_min,
+                "max": pool_max,
+                "increment": pool_increment,
                 "threaded": True,
                 # TIMEDWAIT: acquire() raises DPY-4005 after wait_timeout (ms)
                 # instead of blocking forever when all sessions are busy.
@@ -5143,12 +5182,17 @@ class OracleMemoryProvider(MemoryProvider):
         pool_call_timeout = max(self._search_ms, self._ingest_ms)
         pool_wait_ms = _pool_wait_timeout_ms()
         pool_idle_s = _pool_idle_timeout_secs()
+        pool_min, pool_max, pool_increment = _pool_sizes()
         fingerprint = (
             f"{self._user}@{self._dsn}:{self._table}"
             f":ct={pool_call_timeout}:wt={pool_wait_ms}:it={pool_idle_s}"
+            f":mn={pool_min}:mx={pool_max}:in={pool_increment}"
         )
         with self._pool_lock:
-            self._initialize_pool_locked(password, fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s)
+            self._initialize_pool_locked(
+                password, fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s,
+                pool_min, pool_max, pool_increment,
+            )
         return self._pool is not None and not self._write_stop.is_set()
 
     def _on_skill_lifecycle_impl(
