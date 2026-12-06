@@ -95,6 +95,25 @@ _SCOPE_WRITE = "scope_id = :scope"
 # Platforms where the caller is the operator of this machine.
 _SCOPE_LOCAL_PLATFORMS = frozenset({"cli", "tui", "cron", "local", "curator"})
 _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
+# Per-user scope for API-server sessions (#43). On Hermes 0.23.3+ an API-server
+# session reaches initialize() with the session ROUTE as its gateway session
+# key ("agent:<agent>:api_server:dm:<session id>"), not the value of the
+# X-Hermes-Session-Key header, so the route carries the chat id and every chat
+# would get its own scope. HERMES_ORACLE_SCOPE_API_SESSION names a preset or a
+# custom pattern that extracts the end user from the session id instead. The
+# scope KEY stays the full route: a tool call's caller_gsk is the route, so a
+# key other than the route would fail _caller_refusal with a mismatch.
+_API_SESSION_SETTING = "HERMES_ORACLE_SCOPE_API_SESSION"
+_API_PATTERN_MAX_LEN = 200
+_API_ROUTE_RE = re.compile(r"^agent:[^:]+:api_server:dm:(.+)$")
+_UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+# Named presets: name -> (compiled pattern, scope prefix, lowercase the user).
+# The first capture group of each pattern is the user token; the scope is
+# "u:<prefix>:<user>". Add a preset here to support another frontend.
+_API_SESSION_PRESETS = {
+    # Open WebUI sends X-Hermes-Session-Id "owui-<user uuid>-<chat>-<task>".
+    "owui": (re.compile(rf"^owui-({_UUID_RE})(?:-|$)"), "owui", True),
+}
 _SCOPED_CHUNK_DESCRIPTION = (
     "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
     "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
@@ -193,13 +212,100 @@ def _is_fork(kwargs: dict[str, Any]) -> bool:
     return bool(kwargs.get("parent_session_id")) and isinstance(ctx, str) and ctx not in ("", "primary", "cron")
 
 
-def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Scope:
+def _parse_api_session_setting(value: str):
+    """Parse HERMES_ORACLE_SCOPE_API_SESSION: a named preset or 're:<pattern>'.
+
+    Returns ``(match_user, error)``. ``match_user(session_id)`` returns the user
+    string for the scope (or None when the session id names no user); on error
+    it is None and ``error`` explains. A custom pattern's first capture group —
+    or a group named ``user`` — is the user identity, scoped under ``api:``."""
+    value = (value or "").strip()
+    if not value:
+        return None, ""
+    if value.startswith("re:"):
+        pattern = value[3:].strip()
+        if not pattern:
+            return None, f"{_API_SESSION_SETTING}: 're:' needs a regular expression"
+        if len(pattern) > _API_PATTERN_MAX_LEN:
+            return None, f"{_API_SESSION_SETTING}: the pattern is longer than {_API_PATTERN_MAX_LEN} characters"
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            return None, f"{_API_SESSION_SETTING}: the pattern is not a valid regular expression ({exc})"
+        if "user" in compiled.groupindex:
+            group: Any = "user"
+        elif compiled.groups >= 1:
+            group = 1
+        else:
+            return None, f"{_API_SESSION_SETTING}: the pattern needs one capture group for the user"
+
+        def match_custom(session_id: str, _compiled=compiled, _group=group) -> str | None:
+            hit = _compiled.match(session_id)
+            if not hit:
+                return None
+            user = (hit.group(_group) or "").strip()
+            return f"api:{user}" if user else None
+
+        return match_custom, ""
+    preset = _API_SESSION_PRESETS.get(value)
+    if preset is None:
+        return None, (
+            f"{_API_SESSION_SETTING}={value!r} is neither a known preset "
+            f"({', '.join(sorted(_API_SESSION_PRESETS))}) nor a 're:<pattern>'"
+        )
+    compiled, prefix, lowercase = preset
+
+    def match_preset(session_id: str, _compiled=compiled, _prefix=prefix, _lower=lowercase) -> str | None:
+        hit = _compiled.match(session_id)
+        if not hit:
+            return None
+        user = (hit.group(1) or "").strip()
+        if not user:
+            return None
+        return f"{_prefix}:{user.lower() if _lower else user}"
+
+    return match_preset, ""
+
+
+def _api_server_scope(mode: str, key: str, api_session: str) -> "_Scope | None":
+    """Per-user memory scope for an API-server session (#43), or None to fall
+    through to the generic derivation below.
+
+    Applies only when HERMES_ORACLE_SCOPE_API_SESSION is set. The session id is
+    taken from the route's last segment; a matching user gives the scope
+    "u:<prefix>:<user>" while the KEY stays the full route, so _caller_refusal
+    keeps matching the caller's session key. With no match, required mode fails
+    closed and auto mode falls through to today's per-chat scope. An invalid
+    setting fails closed in every mode but off."""
+    value = (api_session or "").strip()
+    if not value:
+        return None  # not configured: today's per-chat behaviour
+    match_user, error = _parse_api_session_setting(value)
+    if error or match_user is None:
+        return _Scope(error=error or f"{_API_SESSION_SETTING}: no user pattern")
+    hit = _API_ROUTE_RE.match(key) if key else None
+    if not hit:
+        return None  # not an API-server route (or no key): fall through
+    user = match_user(hit.group(1))
+    if user:
+        return _Scope(_scope_name(user), key)
+    if mode == "required":
+        return _Scope(
+            error=f"HERMES_ORACLE_SCOPE_MODE=required: the API-server session id names no user "
+            f"({_API_SESSION_SETTING} is set but matched nothing), so no memory scope can be bound"
+        )
+    return None  # auto: fall through to the per-chat scope
+
+
+def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "") -> _Scope:
     """The memory scope of a session, from what Hermes passes to initialize()
     (never from tool arguments or the database user).
 
     session key -> "u:<key>"; else platform + user id -> "u:<platform>:<id>";
     else 'global' in auto mode and on local platforms, an error otherwise.
-    A fork takes the scope of its live *parent* provider or fails closed."""
+    A fork takes the scope of its live *parent* provider or fails closed.
+    On platform api_server with HERMES_ORACLE_SCOPE_API_SESSION set (*api_session*),
+    the end user is taken from the session id instead; see _api_server_scope."""
     mode = mode.strip().lower() if isinstance(mode, str) else ""
     if mode in ("", "off"):
         return _Scope()
@@ -213,11 +319,17 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Sco
             error=f"HERMES_ORACLE_SCOPE_MODE={mode}: this forked agent's parent session has no live memory "
             "provider in this process, so its memory scope is unknown"
         )
-    key = _scope_key(kwargs.get("gateway_session_key"))
-    if key:
-        return _Scope(_scope_name(key), key)
     platform = kwargs.get("platform")
     platform = platform.strip() if isinstance(platform, str) else ""
+    key = _scope_key(kwargs.get("gateway_session_key"))
+    if platform == "api_server":
+        scoped = _api_server_scope(mode, key, api_session)
+        if scoped is not None:
+            return scoped
+        # None: the setting is unset, the key is not an API-server route, or
+        # auto mode named no user. Fall through to today's behaviour below.
+    if key:
+        return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
     user_id = "" if user_id is None or isinstance(user_id, bool) else str(user_id).strip()
     if platform and user_id:
@@ -226,7 +338,7 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None) -> _Sco
         return _Scope(_SCOPE_GLOBAL)
     return _Scope(
         error=f"HERMES_ORACLE_SCOPE_MODE=required: no session key or user id on platform "
-        f"{platform or 'unknown'!r} (send X-Hermes-Session-Key), so no memory scope can be bound"
+        f"{platform or 'unknown'!r}, so no memory scope can be bound"
     )
 
 
@@ -734,7 +846,7 @@ _LIFECYCLE_LOCK = threading.Lock()
 _LOCAL_SKILLS_LOCK = threading.Lock()
 _LOCAL_SKILLS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
 _LIFECYCLE_IN_FLIGHT: set[tuple[str, str, str]] = set()
-_LIFECYCLE_PENDING: dict[tuple[str, str, str], tuple[Any, str, list[Path]]] = {}
+_LIFECYCLE_PENDING: dict[tuple[str, str, str], tuple[Any, str, list[Path], str]] = {}
 
 
 def _skill_md_matches(root: Path, skill_name: str) -> list[Path]:
@@ -1046,13 +1158,13 @@ _TEXT_STOP_WORDS = frozenset(
 
 
 def _parse_ranking(raw: Any) -> str:
-    """HERMES_ORACLE_RANKING: "weighted" (the default) or "rrf". Any other
+    """HERMES_ORACLE_RANKING: "rrf" (the default) or "weighted". Any other
     value keeps the default, with a warning."""
     text = raw.strip().lower() if isinstance(raw, str) else ""
     if not text or text in _RANKINGS:
-        return text or "weighted"
+        return text or "rrf"
     logger.warning("HERMES_ORACLE_RANKING: ignoring %r (known: %s)", text, ", ".join(_RANKINGS))
-    return "weighted"
+    return "rrf"
 
 
 def _longest_terms(tokens: list[str], limit: int) -> list[str]:
@@ -1071,14 +1183,15 @@ def _longest_terms(tokens: list[str], limit: int) -> list[str]:
     return [tok for _, tok in sorted(longest)]
 
 
-def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "weighted") -> list[dict[str, Any]]:
+def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[str, Any]]:
     """The rows of the vector leg and of the text leg (a text row has no
     "dist") as one row per memory_id, scored. The result does not depend on
     the order the rows arrive in: a UNION ALL guarantees none.
 
-    weighted: 0.7 x similarity + 0.3 x text score (_fetch_rows has weighted
-    the vector row already). rrf: reciprocal-rank fusion, scaled so that the
-    first row of both legs scores 1.0 and the first row of one leg 0.5.
+    rrf (the default): reciprocal-rank fusion, scaled so that the first row
+    of both legs scores 1.0 and the first row of one leg 0.5. weighted:
+    0.7 x similarity + 0.3 x text score (_fetch_rows has weighted the vector
+    row already).
 
     Returns copies without "dist": vector rows nearest first, then the rows
     only the text leg found, best first."""
@@ -1724,11 +1837,13 @@ def _extract_skill_description(content: str, skill_name: str = "") -> str:
     return desc
 
 
-def get_host_id() -> str:
-    """This host's identity in skill-corpus ids (skill:<host>:<name>:c<N>).
-    HERMES_HOST_ID when set; otherwise the short host name, lower-cased (a
-    shell's HOSTNAME may be the FQDN while a systemd service sees none, and
-    both must give the same id). Keep identical to scripts/sync_skills.py."""
+def _bare_host_id() -> str:
+    """The host id without a profile suffix: HERMES_HOST_ID when set; otherwise
+    the short host name, lower-cased (a shell's HOSTNAME may be the FQDN while
+    a systemd service sees none, and both must give the same id). Built-in
+    memory mirror rows keep this tag on every profile of the host (#14): a
+    mirror is matched by agent id and content, and relabelling them would
+    orphan the rows written before the change."""
     host_id = (os.environ.get("HERMES_HOST_ID") or "").strip()
     if not host_id:
         host_id = (os.environ.get("HOSTNAME") or "").strip()
@@ -1741,6 +1856,53 @@ def get_host_id() -> str:
                 host_id = ""
         host_id = host_id.split(".")[0].lower()
     return re.sub(r"[^a-zA-Z0-9._-]", "", host_id) or "hermes"
+
+
+def _active_profile_name() -> str:
+    """The active Hermes profile's name, or "" for the default profile — and
+    for a home whose profile cannot be identified, which never gets an invented
+    identity. Inside Hermes this honours the per-context profile override;
+    standalone it reads $HERMES_HOME, else ~/.hermes."""
+    home: Path | None = None
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore[import-not-found]
+
+        home = Path(get_hermes_home())
+    except Exception:
+        env = (os.environ.get("HERMES_HOME") or "").strip()
+        home = Path(os.path.expanduser(env)) if env else Path.home() / ".hermes"
+    try:
+        from hermes_constants import profile_name_for_home  # type: ignore[import-not-found]
+
+        name = profile_name_for_home(home)
+        return "" if not name or name == "default" else str(name)
+    except Exception:
+        pass
+    p = Path(home)
+    if p.parent.name == "profiles" and not p.name.startswith("."):
+        return p.name
+    return ""
+
+
+def _host_id_with_profile(host_id: str, profile: str) -> str:
+    """*host_id* suffixed with the sanitised profile name; an empty profile
+    leaves *host_id* unchanged. The corpus id grammar separates segments with
+    ':' and allows only [A-Za-z0-9._-] inside one, so the suffix can never
+    break own_skill_rows_binds()."""
+    suffix = re.sub(r"[^a-zA-Z0-9._-]", "", profile or "")
+    return f"{host_id}-{suffix}" if suffix else host_id
+
+
+def get_host_id() -> str:
+    """This host's identity in skill-corpus ids (skill:<host>:<name>:c<N>).
+    An explicit HERMES_HOST_ID is used verbatim and never re-keyed. Otherwise
+    the short host name, lower-cased, with -<profile> appended for a named
+    Hermes profile, so two profiles on one host do not share one row set (#14);
+    the default profile keeps the bare id. Keep identical to
+    scripts/sync_skills.py."""
+    if (os.environ.get("HERMES_HOST_ID") or "").strip():
+        return _bare_host_id()
+    return _host_id_with_profile(_bare_host_id(), _active_profile_name())
 
 def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
     """The memory rules of system_prompt_block(). A rule keeps its number
@@ -2131,7 +2293,10 @@ class OracleMemoryProvider(MemoryProvider):
         parent = None
         if _is_fork(kwargs):
             parent = _live_provider_of_session(kwargs.get("parent_session_id"), exclude=self)
-        derived = _derive_scope(_setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent)
+        derived = _derive_scope(
+            _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
+            api_session=_setting(_API_SESSION_SETTING),
+        )
         self._scope_id, self._scope_key, self._scope_inherited = derived.scope, derived.key, derived.inherited
         self._scope_ns = ""
         if derived.error:
@@ -3170,8 +3335,9 @@ class OracleMemoryProvider(MemoryProvider):
     def _contains_query(self, query: str) -> str:
         """The CONTAINS expression of the text leg, or "" when the query has
         no usable term: the caller then runs no text leg. Terms are words of
-        more than two characters: the first eight, or under ranking "rrf"
-        the eight longest once stop words are dropped (see _longest_terms)."""
+        more than two characters: under the default ranking "rrf" the eight
+        longest once stop words are dropped (see _longest_terms); under
+        "weighted" the first eight."""
         cleaned = _CONTAINS_CLEAN_RE.sub(" ", query or "")
         tokens = [t for t in cleaned.split() if len(t) > 2]
         if self._tune("ranking") == "rrf":
@@ -4664,7 +4830,10 @@ class OracleMemoryProvider(MemoryProvider):
         the new entry first, then deletes the mirror of the previous one; remove
         deletes it. The previous entry is identified only by
         metadata["previous_content"] (old_text alone is not authoritative), and
-        only this host's mirrors of the same target are touched."""
+        only this host's mirrors of the same target are touched. The mirror tag
+        is the bare host id, shared by every profile of the host (#14): a mirror
+        is matched by agent id and content, and relabelling it per profile would
+        orphan the rows written before the change."""
         if not self._pool or action not in ("add", "replace", "remove"):
             return
         meta = dict(metadata or {})
@@ -4679,7 +4848,7 @@ class OracleMemoryProvider(MemoryProvider):
                     role="fact",
                     content=content,
                     target=tgt,
-                    metadata={**meta, "kind": "builtin", "host": get_host_id()},
+                    metadata={**meta, "kind": "builtin", "host": _bare_host_id()},
                 )
             if action == "add":
                 return
@@ -4697,7 +4866,8 @@ class OracleMemoryProvider(MemoryProvider):
         mirrored before 1.1.1.4 carry no host and match by agent id alone. The
         host is read from the row itself (JSON_QUERY wrapper), not from the
         asynchronously synced JSON search index, so a mirror written a moment
-        ago is found."""
+        ago is found. The tag is the bare host id, shared by every profile of
+        the host (#14), matching what on_memory_write stores."""
         sql = f"""
             DELETE /*+ NO_PARALLEL */ FROM {self._table}
             WHERE memory_id LIKE 'md\\_%' ESCAPE '\\'
@@ -4705,7 +4875,7 @@ class OracleMemoryProvider(MemoryProvider):
               AND NVL(JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host'), :host) = :host
               AND DBMS_LOB.COMPARE(content, TO_CLOB(:c)) = 0
         """  # nosec B608
-        binds = {"aid": self._agent_id, "tgt": target, "host": get_host_id(), "c": content}
+        binds = {"aid": self._agent_id, "tgt": target, "host": _bare_host_id(), "c": content}
         if self._scope_id is not None:
             sql += f" AND {_SCOPE_WRITE}"
             binds["scope"] = self._scope_id
@@ -5006,22 +5176,29 @@ class OracleMemoryProvider(MemoryProvider):
                 return
             try:
                 # Resolved here: the Hermes home can be a context-local
-                # (per-profile) override that a new thread does not inherit.
+                # (per-profile) override that a new thread does not inherit,
+                # and the host id carries the profile name (#14).
                 roots = list(_sync_skills_module().resolve_skill_roots())
+                host_id = get_host_id()
             except Exception as e:
                 logger.debug("on_skill_lifecycle: cannot resolve skill roots: %s", e)
                 return
-            self._schedule_skill_lifecycle(skill_name, "archive" if action == "archived" else "ingest", roots)
+            self._schedule_skill_lifecycle(
+                skill_name, "archive" if action == "archived" else "ingest", roots, host_id
+            )
             return
 
     def _lifecycle_key(self, skill_name: str) -> tuple[str, str, str]:
         return (self._pool_fingerprint, self._table, skill_name)
 
-    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], _rerouted: bool = False) -> None:
+    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str, _rerouted: bool = False) -> None:
         """Run *op* for *skill_name* on a writer thread, one writer per skill
         and database table in this process (whichever provider instance the
         event reached). An event for a skill whose writer is still busy is
         coalesced, not dropped: the writer runs once more with the latest event.
+
+        *roots* and *host_id* are the scheduling session's: both carry the
+        profile context a new thread may not inherit.
 
         When the writer cannot start because this provider shut down between
         routing and scheduling (#40), the event is routed once more through the
@@ -5030,11 +5207,12 @@ class OracleMemoryProvider(MemoryProvider):
         key = self._lifecycle_key(skill_name)
         with _LIFECYCLE_LOCK:
             if key in _LIFECYCLE_IN_FLIGHT:
-                _LIFECYCLE_PENDING[key] = (self, op, roots)
+                _LIFECYCLE_PENDING[key] = (self, op, roots, host_id)
                 return
             _LIFECYCLE_IN_FLIGHT.add(key)
         thread = _spawn_thread(
-            self._run_skill_lifecycle, args=(key, skill_name, op, roots), name=f"oracle-lifecycle-{skill_name}"
+            self._run_skill_lifecycle, args=(key, skill_name, op, roots, host_id),
+            name=f"oracle-lifecycle-{skill_name}",
         )
         started = False
         try:
@@ -5047,12 +5225,12 @@ class OracleMemoryProvider(MemoryProvider):
             with _LIFECYCLE_LOCK:
                 pending = _LIFECYCLE_PENDING.pop(key, None)
                 _LIFECYCLE_IN_FLIGHT.discard(key)
-            reroute_op, reroute_roots = op, roots
+            reroute_op, reroute_roots, reroute_host = op, roots, host_id
             if pending is not None:
-                reroute_op, reroute_roots = pending[1], pending[2]
+                reroute_op, reroute_roots, reroute_host = pending[1], pending[2], pending[3]
             peer = None if _rerouted else _other_live_provider(self, skill_events=True)
             if peer is not None:
-                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, _rerouted=True)
+                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host, _rerouted=True)
                 return
             logger.warning(
                 "on_skill_lifecycle: dropping %s of '%s': provider shutting down and no live peer to route to",
@@ -5060,7 +5238,9 @@ class OracleMemoryProvider(MemoryProvider):
             )
             self._record_drop("lifecycle")
 
-    def _run_skill_lifecycle(self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path]) -> None:
+    def _run_skill_lifecycle(
+        self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path], host_id: str
+    ) -> None:
         """Writer loop for one skill. *key* is the one computed when the work
         was scheduled (the pool fingerprint can change before this thread
         runs). Coalesced events for this provider run here; an event that
@@ -5069,9 +5249,9 @@ class OracleMemoryProvider(MemoryProvider):
         while True:
             try:
                 if op == "archive":
-                    self._skill_archive_once(skill_name, roots)
+                    self._skill_archive_once(skill_name, roots, host_id)
                 else:
-                    self._skill_ingest_once(skill_name, roots)
+                    self._skill_ingest_once(skill_name, roots, host_id)
             except Exception as e:
                 logger.warning("on_skill_lifecycle: %s of '%s' failed: %s", op, skill_name, e)
             with _LIFECYCLE_LOCK:
@@ -5080,17 +5260,17 @@ class OracleMemoryProvider(MemoryProvider):
                 if not again:
                     _LIFECYCLE_IN_FLIGHT.discard(key)
             if again and nxt is not None:
-                _prov, op, roots = nxt
+                _prov, op, roots, host_id = nxt
                 continue
             if nxt is not None and nxt[0] is not self:
-                nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2])
+                nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3])
             elif nxt is not None:
                 # This provider stopped while the coalesced event waited: route
                 # it once more through the live set before giving up (#40). The
                 # peer's own scheduler reports the drop if it cannot run it.
                 peer = _other_live_provider(self, skill_events=True)
                 if peer is not None:
-                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], _rerouted=True)
+                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], _rerouted=True)
                 else:
                     logger.warning(
                         "on_skill_lifecycle: provider shutting down; dropping coalesced %s of '%s'",
@@ -5127,13 +5307,14 @@ class OracleMemoryProvider(MemoryProvider):
                         return sub
         return None
 
-    def _skill_ingest_once(self, skill_name: str, roots: list[Path]) -> None:
+    def _skill_ingest_once(self, skill_name: str, roots: list[Path], host_id: str) -> None:
         """Replace this host's copy of one skill (full mode) in one transaction;
         skip the write when the stored hash already matches the file.
 
         The identity is the parsed skill name (the frontmatter name, else the
         directory name), exactly as the bulk sync stores it; the event name only
-        locates the file."""
+        locates the file. *host_id* was resolved on the scheduling thread, where
+        the profile context is live (#14)."""
         skill_file = self._find_skill_file(roots, skill_name)
         if skill_file is None:
             logger.debug("on_skill_lifecycle: local SKILL.md not found for '%s'; skipping live ingest", skill_name)
@@ -5148,7 +5329,6 @@ class OracleMemoryProvider(MemoryProvider):
             return
         if name != skill_name:
             logger.debug("on_skill_lifecycle: '%s' is stored as '%s' (its frontmatter name)", skill_name, name)
-        host_id = get_host_id()
         payload_rows = _sync.format_skill_payload(skill_info, mode="full", host=host_id)
         if not payload_rows:
             return
@@ -5184,8 +5364,8 @@ class OracleMemoryProvider(MemoryProvider):
                     if _sync.live_elsewhere(stored_path, skill_file, roots):
                         logger.warning(
                             "on_skill_lifecycle: skill '%s' of host '%s' is stored from %s, which still exists "
-                            "outside this profile's skill dirs; not replacing it (set HERMES_HOST_ID per "
-                            "profile to keep separate copies)", name, host_id, stored_path,
+                            "outside this profile's skill dirs; not replacing it (the oracle_sync_skills "
+                            "tool's replace_foreign option replaces such copies)", name, host_id, stored_path,
                         )
                         return
                     cur.execute(f"DELETE FROM {self._table} WHERE {_sync.OWN_SKILL_ROWS_SQL}", own_binds)
@@ -5201,7 +5381,7 @@ class OracleMemoryProvider(MemoryProvider):
             self._queue_embed_backfill(mid, cnt)
         logger.info("on_skill_lifecycle: ingested skill '%s' (%d chunks)", name, len(payload_rows))
 
-    def _skill_archive_once(self, skill_name: str, roots: list[Path]) -> None:
+    def _skill_archive_once(self, skill_name: str, roots: list[Path], host_id: str) -> None:
         """Delete this host's copy of an archived skill, unless a SKILL.md for
         it is still live under the roots. The copy is found by its id
         (skill:<host>:<name>:c0) or by its stored path (.../<name>/SKILL.md,
@@ -5210,14 +5390,14 @@ class OracleMemoryProvider(MemoryProvider):
         ignored tree such as .archive/) is kept, wherever it lies (a live
         skill of this profile under another name, or another profile's copy),
         unless it is the target of the symlink this archive moved into
-        .archive/. Other hosts' copies and the host-less shared corpus are
-        never touched."""
+        .archive/. Other hosts' copies — including another profile's own-id
+        copies (#14) — and the host-less shared corpus are never touched.
+        *host_id* was resolved on the scheduling thread (#14)."""
         if not _SKILL_NAME_RE.match(skill_name or ""):
             return
         if self._find_skill_file(roots, skill_name) is not None:
             return
         _sync = _sync_skills_module()
-        host_id = get_host_id()
         own_binds = _sync.own_skill_rows_binds(host_id, skill_name)
         if self._pool is None:
             # The pool closed between scheduling and this writer running (#40):

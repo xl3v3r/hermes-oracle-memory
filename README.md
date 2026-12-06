@@ -55,7 +55,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `OCI_WALLET_LOCATION` | - | mTLS client wallet directory. When unset: `TNS_ADMIN`, then `~/.oci/wallet`, then `$HERMES_HOME/oracle_wallet` |
 | `OCI_WALLET_PASSWORD` | - | Password of the wallet, when it has one |
 | `TNS_ADMIN` | - | Wallet / `tnsnames.ora` directory, used when `OCI_WALLET_LOCATION` is unset |
-| `HERMES_HOST_ID` | short host name, lower case | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`) |
+| `HERMES_HOST_ID` | short host name, lower case; named profiles append `-<profile>` | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`). An explicit value is used verbatim and never re-keyed — see [Host identity](#storage-layout) |
 | `HERMES_ORACLE_TABLE` | `HERMES_AGENT_MEMORY` | Memory table name |
 | `HERMES_ORACLE_SCHEMA_POLICY` | - | `REQUIRE_EXISTING`: run no DDL at start-up, only check the schema — see [INSTALL.md](INSTALL.md#step-7-security--least-privilege-operation) |
 | `HERMES_ORACLE_ONNX_MODEL` | `BGE_BASE_EN_V1_5` | In-database ONNX model name |
@@ -70,7 +70,8 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_POOL_IDLE_TIMEOUT` | `300` | Seconds an idle pooled session above the pool minimum stays open |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
-| `HERMES_ORACLE_RANKING` | `weighted` | How a hybrid search merges its vector leg and its text leg: `weighted` or `rrf` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
+| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
 | `HERMES_ORACLE_RECENCY_FLOOR` | `0.85` | Score multiplier of a very old row (0–1). A new row has 1.0; `1` turns recency weighting off |
@@ -117,9 +118,10 @@ A hybrid search (the default mode of `oracle_search`, and recall) runs a vector 
 
 | Value | Score of a row | Words the text leg searches for |
 |---|---|---|
-| `weighted` (default) | `0.7 × similarity + 0.3 × text score` | the first eight words of more than two characters |
-| `rrf` | reciprocal-rank fusion: `1 / (60 + rank)` per leg, scaled so that the first row of both legs scores 1.0 and the first row of one leg 0.5 | stop words dropped, then the eight longest words |
+| `rrf` (default) | reciprocal-rank fusion: `1 / (60 + rank)` per leg, scaled so that the first row of both legs scores 1.0 and the first row of one leg 0.5 | stop words dropped, then the eight longest words |
+| `weighted` | `0.7 × similarity + 0.3 × text score` | the first eight words of more than two characters |
 
+- **Behaviour change:** `rrf` is now the default; `weighted` stays supported as an opt-out (`HERMES_ORACLE_RANKING=weighted`). Exact identifiers (an error code, a host name, a ticket id) now rank with the best semantic hits instead of below them. The trade-off: under `rrf` a row that shares one query word can outrank a closer paraphrase that only the vector leg found.
 - Under `weighted` a row that only the text leg found scores at most 0.3, and a row that only the vector leg found passes it at a similarity of 0.43. An exact identifier (an error code, a host name, a ticket id) therefore ranks below loosely related text. Under `rrf` the best keyword hit ranks with the best semantic hit.
 - Under `rrf` a score states where a row ranked in each leg, not how similar it is.
 - Both values then add 0.15 to a row whose text starts with the query, apply the role, recency and usage weights, and limit how many rows one source contributes.
@@ -137,7 +139,19 @@ By default (`off`) every session that uses the table reads and writes the same r
 | `auto` | the caller's own rows | the operator's rows (`global`) |
 | `required` | the caller's own rows | the operator's rows on `cli`, `tui` and `cron`; on any other platform the provider refuses to start |
 
-The identity is what Hermes passes to the provider: the gateway session key (for the API server, the `X-Hermes-Session-Key` header), or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
+The identity is what Hermes passes to the provider: the gateway session key, or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
+
+On Hermes 0.23.3 and later an API-server session reaches the provider with the session **route** as its gateway session key — `agent:<agent>:api_server:dm:<session id>` — not the value of the `X-Hermes-Session-Key` header. The route carries the frontend's session id, so without help every chat gets its own scope and one user's facts do not carry across their chats; sending `X-Hermes-Session-Key` alone does not change this on those versions. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. It takes a named preset or a custom pattern, and the first capture group is the user:
+
+| Value | Session id | Scope |
+|---|---|---|
+| `owui` | `owui-<user uuid>-<chat>-<task>` | `u:owui:<user uuid>`, lower case |
+| `re:^portal-(?P<user>[a-z0-9]+)-` | `portal-alice-771` | `u:api:alice` |
+
+- The preset `owui` matches the Open WebUI session id `owui-<user uuid>-…` and scopes the user under `owui:`. A custom pattern `re:<regular expression>` is matched from the start of the session id; its first capture group — or a group named `user` — is the user, scoped under `api:`. An unknown preset name, an invalid pattern, a pattern longer than 200 characters and a pattern with no capture group all fail closed.
+- The scope **key stays the full route**, so a tool call (whose caller key is the route) keeps matching; only the stored rows are grouped per user. Rows written earlier under per-chat scopes stay in the table under their old scope and are not moved.
+- With the setting unset, API-server sessions keep today's per-session (per-chat) scope. With it set, a session whose id names no user is refused in `required` mode — the chat runs, memory stays off, and every memory tool call returns the error — and falls back to the per-chat scope in `auto` mode.
+- Everything that is not an API-server route — other platforms, `cli`, `tui`, `cron`, and forks — is unaffected.
 
 In a scoped session:
 
@@ -250,7 +264,8 @@ Per ingested skill `S`:
 
 - **Metadata** (JSON): `category, chunk_index, hash (sha256 of source file), kind=skill_ingest, mtime, path, skill_name, total_chunks, version, host, target=memory`
 - **Reconstruction fidelity**: Chunks are 80 whole words joined by single spaces with 10-word overlap. Reassembled text is word-accurate and lossless at word level (line/markdown formatting flattened).
-- **Host identity**: `{host}` is `HERMES_HOST_ID`, or the short host name in lower case. A host only replaces or deletes rows under its own `skill:{host}:` prefix. Profiles on one host share the id and so share one copy per skill name. A copy whose SKILL.md is live outside the profile's skill dirs (its skills dir and `~/.agents/skills`, plus any `--dirs`) is not replaced: the bulk sync reports it as `skipped_foreign` with a hint, and `replace_foreign` (`--replace-foreign`) replaces it. Profiles are not fully isolated (#14), so set `HERMES_HOST_ID` per profile to keep them apart.
+- **Host identity**: `{host}` is `HERMES_HOST_ID`, or the short host name in lower case with `-<profile>` appended for a named Hermes profile (`work` on host `box` → `box-work`); the default profile keeps the bare id. A host only replaces or deletes rows under its own `skill:{host}:` prefix, so two profiles on one host each keep their own copy per skill name (#14). An explicit `HERMES_HOST_ID` is used verbatim and never re-keyed — set the same value in two profiles to keep them sharing one copy. A copy whose SKILL.md is live outside the profile's skill dirs (its skills dir and `~/.agents/skills`, plus any `--dirs`) is not replaced: the bulk sync reports it as `skipped_foreign` with a hint, and `replace_foreign` (`--replace-foreign`) replaces it.
+- **Per-profile copies of shared-root skills**: a skill that lives in the shared `~/.agents/skills` root belongs to every profile on the host, so each profile stores its own copy under its own id — rows and embeddings for each. `oracle_load_skill(fetch)` then answers `multiple_variants` for that skill until the caller picks a variant; search and list still return one entry per skill name. Profile names appear in the `host` field other hosts see in the shared corpus.
 - **Backward compatibility**: Legacy single-row skills (pre-c0 era, no `:cN` suffix) are treated as meta rows and return with status `"meta_only"`. Legacy rows without a host (`skill:{S}:cN`) form the shared corpus; no host prunes them.
 
 ### Using `oracle_load_skill`
@@ -302,7 +317,7 @@ If several copies exist (different hosts or paths), returns `status: "multiple_v
 
 In a shared multi-server table, deletions are host-scoped:
 - **Other hosts' rows and the host-less shared corpus are never touched.**
-- Pruning is opt-in. It removes this host's skills whose `SKILL.md` is gone from the scanned roots (the active profile's skills dir and `~/.agents/skills`, or `--dirs`):
+- Pruning is opt-in. It removes the acting profile's skills whose `SKILL.md` is gone from the scanned roots (the active profile's skills dir and `~/.agents/skills`, or `--dirs`):
   ```bash
   python3 scripts/sync_skills.py --prune --dry-run      # preview
   python3 scripts/sync_skills.py --prune --prune-limit 500
@@ -314,7 +329,7 @@ In a shared multi-server table, deletions are host-scoped:
 ### Live Lifecycle Syncing
 
 The `on_skill_lifecycle` hook synchronizes changes in real-time as skills are managed by the agent:
-- The hook only schedules work. One background writer per skill looks up the file under the active profile's skill roots, checks the content hash and writes; events that arrive while it runs are coalesced into one re-run with the latest event.
+- The hook only schedules work. One background writer per skill looks up the file under the active profile's skill roots, checks the content hash and writes; events that arrive while it runs are coalesced into one re-run with the latest event. The host id is resolved where the event is scheduled, so a writer never acts under another profile's identity.
 - Actions `created`, `edited`, `patched`, `installed`, `restored` replace this host's copy of the skill (skipped when the hash is unchanged).
 - Action `archived` deletes this host's copy only if no `SKILL.md` for the skill is left on disk.
 - The file lookup walks the skill roots at any depth, as the bulk sync does: hidden trees are skipped, each real directory is entered once (link loops end), and a `SKILL.md` that resolves into an ignored tree such as `.archive/` is not live.
@@ -334,6 +349,18 @@ python3 scripts/sync_skills.py --reverse-host-identity
 ```
 
 The migration runs in one transaction, checks the updated row count before committing, and keeps the old id in `metadata.legacy_id` for the reverse step.
+
+### Profile Relabel
+
+A named Hermes profile stores its skills under `<host>-<profile>` instead of the bare host id. Rows such a profile stored earlier under the bare id are orphaned unless they are moved — without this step its first sync re-indexes every skill under the new id. `--relabel-profile NAME` moves the rows whose stored `metadata.path` lies under that profile's own skills dir onto the profile's id (`memory_id`, `conv_ref`, `metadata.host`). Like the legacy migration it is a dry run unless `--apply`, runs in one transaction, and checks the updated row count before committing:
+
+```bash
+# preview (default); repeatable, one per profile
+python3 scripts/sync_skills.py --relabel-profile work
+python3 scripts/sync_skills.py --relabel-profile work --relabel-profile dev --apply
+```
+
+Attribution is lexical: a row moves only when its stored path lies under exactly one named profile's skills dir. Rows that stay behind are reported with a reason — `no_path`, `shared_root` (the skill lives in `~/.agents/skills`, which belongs to every profile), `outside_roots` (a stored path outside every profile dir, e.g. a legacy row naming another profile's real dir) — or as a collision (the target id already exists because the profile synced after the upgrade). A row under two profiles' roots at once is reported as ambiguous and never moved. Built-in memory mirror rows (`md_*`) keep the bare host id on every profile: a mirror is matched by agent id and content, and relabelling them would orphan the rows written before the change. The command refuses to run when `HERMES_HOST_ID` is set — an explicit host id is used verbatim, so there is nothing to relabel.
 
 ## Vector Index Maintenance & ORA-51815
 

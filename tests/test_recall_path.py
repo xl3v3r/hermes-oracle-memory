@@ -145,6 +145,9 @@ class TestRanking(unittest.TestCase):
 
     def test_cooldown_text_hits_use_hybrid_text_weight(self):
         p, _, _ = _provider()
+        # Weighted text weight on the cooldown path; the rrf score of a
+        # text-only row is covered in tests/test_fusion.py.
+        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
         p._onnx_failed_at = time.monotonic()
         cur = MagicMock()
         cur.fetchall.return_value = [_db_row("m1", txt=100.0, dist=None, content="unrelated words here")]
@@ -153,6 +156,7 @@ class TestRanking(unittest.TestCase):
 
     def test_degraded_text_hits_use_hybrid_text_weight(self):
         p, _, _ = _provider()
+        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
         snap = RuntimeError("ORA-51815: snapshot too old")
         text_rows = [{"memory_id": "m1", "score": 1.0, "content": "unrelated words", "dist": None}]
         with patch.object(oracle_plugin.time, "sleep"), \
