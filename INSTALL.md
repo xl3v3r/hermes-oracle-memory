@@ -274,6 +274,13 @@ either way.
   saves a toolset list without it.
 - **To disable**: `hermes tools disable oracle` (add `--platform <p>` for
   another platform). `hermes tools enable oracle` turns it back on.
+- **Never silent**: if the rules block is withheld and the `oracle_*` tools
+  cannot reach the session anyway — the `oracle` toolset is off too, or this
+  Hermes build exposes no `PluginContext.register_tool` — the first-turn rules
+  digest carries an explicit warning instead: it names the situation, gives the
+  command that fixes it, and tells the agent not to fall back to a side-process
+  import or to `MEMORY.md`. The same warning goes to `agent.log`, and a partial
+  registry failure is logged at load time naming the tools affected.
 
 Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and

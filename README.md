@@ -68,6 +68,9 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_SEARCH_TIMEOUT_MS` | `30000` | Timeout in milliseconds for interactive recall queries (read-path fail-fast clamp) |
 | `HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS` | `20000` | Max wait for a pooled connection before the call fails with `DPY-4005` (never blocks forever) |
 | `HERMES_ORACLE_POOL_IDLE_TIMEOUT` | `300` | Seconds an idle pooled session above the pool minimum stays open |
+| `HERMES_ORACLE_POOL_MIN` | `2` | Minimum sessions the pool holds; `0` lets it grow fully on demand (lower the fleet-wide floor when the database sessions cap is tight). One pool per Hermes process and connection configuration: every agent and API session of the process shares it |
+| `HERMES_ORACLE_POOL_MAX` | `6` | Maximum sessions of that pool (1–64). It is the ceiling for the whole process, so raise it where one process serves many sessions at once |
+| `HERMES_ORACLE_POOL_INCREMENT` | `1` | Sessions added each time the pool grows (at most `HERMES_ORACLE_POOL_MAX`) |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
@@ -202,6 +205,13 @@ either way.
   saves a toolset list without it.
 - **To disable**: `hermes tools disable oracle` (add `--platform <p>` for
   another platform). `hermes tools enable oracle` turns it back on.
+- **Never silent**: if the rules block is withheld and the `oracle_*` tools
+  cannot reach the session anyway — the `oracle` toolset is off too, or this
+  Hermes build exposes no `PluginContext.register_tool` — the first-turn rules
+  digest carries an explicit warning instead: it names the situation, gives the
+  command that fixes it, and tells the agent not to fall back to a side-process
+  import or to `MEMORY.md`. The same warning goes to `agent.log`, and a partial
+  registry failure is logged at load time naming the tools affected.
 
 Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and

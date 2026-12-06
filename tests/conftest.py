@@ -197,3 +197,20 @@ def _install_link_guard():
 
 
 _install_link_guard()
+
+
+# ---------------------------------------------------------------------------
+# Session pools are shared process-wide, keyed by configuration (#28), and most
+# tests initialize a provider on a mocked driver with the same few settings.
+# Every test starts from an empty registry, so a pool (or a recorded schema
+# bootstrap) left behind by one test is never handed to the next.
+# ---------------------------------------------------------------------------
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _empty_pool_registry():
+    reset = getattr(sys.modules.get("__init__"), "_reset_pool_registry", None)
+    if reset is not None:
+        reset()
+    yield
