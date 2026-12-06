@@ -611,5 +611,240 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(_provider(None)[0].health().get("scope"), "off")
 
 
+class TestApiServerPerUserScope(unittest.TestCase):
+    """#43: HERMES_ORACLE_SCOPE_API_SESSION maps an API-server session id to the
+    end user. The scope KEY stays the full route, so a tool call whose caller
+    key is the route keeps matching (_caller_refusal)."""
+
+    UUID_A = "11111111-1111-4111-8111-111111111111"
+    UUID_B = "22222222-2222-4222-8222-222222222222"
+
+    @staticmethod
+    def route(session_id, agent="main"):
+        return f"agent:{agent}:api_server:dm:{session_id}"
+
+    def derive(self, mode, session_id, api_session, platform="api_server", gsk=None, **extra):
+        kwargs = {
+            "platform": platform,
+            "gateway_session_key": self.route(session_id) if gsk is None else gsk,
+            "user_id": "api",
+            "chat_id": session_id,
+            "chat_type": "dm",
+        }
+        kwargs.update(extra)
+        return oracle_plugin._derive_scope(mode, kwargs, api_session=api_session)
+
+    # -- the owui preset -----------------------------------------------------
+    def test_owui_one_scope_for_two_chats_of_one_user(self):
+        a1 = self.derive("required", f"owui-{self.UUID_A}-chat1-chat", "owui")
+        a2 = self.derive("required", f"owui-{self.UUID_A}-chat2-chat", "owui")
+        self.assertEqual(a1.scope, f"u:owui:{self.UUID_A}")
+        self.assertEqual(a1.scope, a2.scope)
+        self.assertEqual(a1.error, "")
+
+    def test_owui_users_are_apart(self):
+        a = self.derive("required", f"owui-{self.UUID_A}-c-chat", "owui")
+        b = self.derive("required", f"owui-{self.UUID_B}-c-chat", "owui")
+        self.assertNotEqual(a.scope, b.scope)
+
+    def test_owui_key_stays_the_full_route(self):
+        sid = f"owui-{self.UUID_A}-chat1-chat"
+        d = self.derive("required", sid, "owui")
+        self.assertEqual(d.key, self.route(sid))
+
+    def test_owui_upper_case_uuid_is_lowered(self):
+        d = self.derive("required", f"owui-{self.UUID_A.upper()}-chat-chat", "owui")
+        self.assertEqual(d.scope, f"u:owui:{self.UUID_A}")
+
+    def test_owui_uuid_at_the_end_matches(self):
+        d = self.derive("required", f"owui-{self.UUID_A}", "owui")
+        self.assertEqual(d.scope, f"u:owui:{self.UUID_A}")
+
+    def test_owui_no_match_is_refused_in_required(self):
+        for sid in (f"owui-{self.UUID_A}x", "owui-", "api-0123456789abcdef",
+                    "owui-not-a-uuid-x", f"owui-{self.UUID_A[:-2]}-chat"):
+            d = self.derive("required", sid, "owui")
+            self.assertIsNone(d.scope, sid)
+            self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", d.error)
+            self.assertNotIn(sid, d.error)  # the session id is never echoed
+
+    def test_owui_no_match_falls_through_in_auto(self):
+        sid = "api-0123456789abcdef"
+        d = self.derive("auto", sid, "owui")
+        self.assertEqual((d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), ""))
+
+    # -- a custom pattern ----------------------------------------------------
+    def test_custom_pattern_named_group(self):
+        d = self.derive("required", "portal-alice-771", "re:^portal-(?P<user>[a-z0-9]+)-")
+        self.assertEqual((d.scope, d.key), ("u:api:alice", self.route("portal-alice-771")))
+
+    def test_custom_pattern_first_group_when_unnamed(self):
+        d = self.derive("required", "portal-alice-771", "re:^portal-([a-z0-9]+)-")
+        self.assertEqual(d.scope, "u:api:alice")
+
+    def test_custom_pattern_empty_capture_is_no_user(self):
+        d = self.derive("required", "portal--771", "re:^portal-([a-z0-9]*)-")
+        self.assertIsNone(d.scope)
+        self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", d.error)
+
+    def test_custom_pattern_no_match_falls_through_in_auto(self):
+        d = self.derive("auto", "other-thing", "re:^portal-([a-z0-9]+)-")
+        self.assertEqual(d.scope, f"u:{self.route('other-thing')}")
+
+    def test_session_id_with_colons_is_captured_whole(self):
+        sid = "app-alice:x:y"
+        d = self.derive("required", sid, "re:^app-(?P<user>[a-z0-9]+):")
+        self.assertEqual((d.scope, d.key), ("u:api:alice", self.route(sid)))
+
+    def test_route_shapes(self):
+        # a named profile / agent segment with a tilde still parses
+        d = oracle_plugin._derive_scope(
+            "required",
+            {"platform": "api_server", "user_id": "api",
+             "gateway_session_key": f"agent:asst~1:api_server:dm:owui-{self.UUID_A}-c-chat"},
+            api_session="owui")
+        self.assertEqual(d.scope, f"u:owui:{self.UUID_A}")
+
+    # -- an invalid setting fails closed ------------------------------------
+    def test_invalid_setting_fails_closed(self):
+        cases = {
+            "re:": "'re:' needs",
+            "re:(": "not a valid regular expression",
+            "re:^nomatch": "capture group",  # compiles, but has no group
+            "nosuchpreset": "neither a known preset",
+            "re:" + "a" * 300: "longer than",
+        }
+        for value, needle in cases.items():
+            for mode in ("auto", "required"):
+                d = self.derive(mode, f"owui-{self.UUID_A}-c-chat", value)
+                self.assertIsNone(d.scope, (mode, value))
+                self.assertIn(needle, d.error, (mode, value))
+
+    def test_off_mode_ignores_the_setting(self):
+        d = self.derive("off", f"owui-{self.UUID_A}-c-chat", "owui")
+        self.assertEqual((d.scope, d.error), (None, ""))
+
+    # -- fall-through: nothing else changes ---------------------------------
+    def test_setting_unset_keeps_per_chat_in_required(self):
+        sid = f"owui-{self.UUID_A}-chat1-chat"
+        d = self.derive("required", sid, "")  # the setting is unset
+        self.assertEqual((d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), ""))
+
+    def test_api_server_non_route_key_falls_through(self):
+        # A key that is not a route (e.g. a Hermes version passing the header
+        # value) keeps the existing per-key scope even with the setting set.
+        non_route = ":".join(("owui", "alice"))
+        d = self.derive("required", "ignored", "owui", gsk=non_route)
+        self.assertEqual(d.scope, "u:" + non_route)
+        self.assertEqual(d.key, non_route)
+
+    def test_setting_ignored_on_other_platforms(self):
+        d = oracle_plugin._derive_scope("required", {"platform": "telegram", "user_id": "42"}, api_session="owui")
+        self.assertEqual(d.scope, "u:telegram:42")
+
+    # -- the parser itself ---------------------------------------------------
+    def test_parse_setting_forms(self):
+        matcher, err = oracle_plugin._parse_api_session_setting("")
+        self.assertIsNone(matcher)
+        self.assertEqual(err, "")
+        matcher, err = oracle_plugin._parse_api_session_setting("owui")
+        self.assertEqual(err, "")
+        self.assertEqual(matcher(f"owui-{self.UUID_A}-c-chat"), f"owui:{self.UUID_A}")
+        self.assertIsNone(matcher("api-deadbeef"))
+        matcher, err = oracle_plugin._parse_api_session_setting("re:^x-([a-z]+)-")
+        self.assertEqual(err, "")
+        self.assertEqual(matcher("x-alice-1"), "api:alice")
+        for bad in ("bogus", "re:(", "re:^nogroup", "re:" + "a" * 300):
+            self.assertIsNotNone(oracle_plugin._parse_api_session_setting(bad)[1], bad)
+
+
+class TestApiServerInitialize(unittest.TestCase):
+    """initialize() binds the per-user scope and keeps the route as the key."""
+
+    UUID_A = "11111111-1111-4111-8111-111111111111"
+    UUID_B = "22222222-2222-4222-8222-222222222222"
+
+    @staticmethod
+    def route(session_id):
+        return f"agent:main:api_server:dm:{session_id}"
+
+    def _init(self, mode, api_session, session_id):
+        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM"}
+        if mode is not None:
+            secrets["HERMES_ORACLE_SCOPE_MODE"] = mode
+        if api_session is not None:
+            secrets["HERMES_ORACLE_SCOPE_API_SESSION"] = api_session
+        p = oracle_plugin.OracleMemoryProvider()
+        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
+                patch.object(p, "_initialize_pool_locked") as pool:
+            p.initialize("sess-9", platform="api_server", user_id="api",
+                         gateway_session_key=self.route(session_id), chat_id=session_id)
+        return p, pool
+
+    def test_binds_per_user_scope_and_route_key(self):
+        sid = f"owui-{self.UUID_A}-chat1-chat"
+        p, pool = self._init("required", "owui", sid)
+        self.assertEqual(p._scope_id, f"u:owui:{self.UUID_A}")
+        self.assertEqual(p._scope_key, self.route(sid))  # the key is the route
+        pool.assert_called_once()
+
+    def test_two_chats_of_one_user_share_scope_and_id_prefix(self):
+        p1, _ = self._init("required", "owui", f"owui-{self.UUID_A}-chat1-chat")
+        p2, _ = self._init("required", "owui", f"owui-{self.UUID_A}-chat2-chat")
+        self.assertEqual(p1._scope_id, p2._scope_id)
+        self.assertEqual(p1._id_prefix(), p2._id_prefix())
+        self.assertNotEqual(p1._scope_key, p2._scope_key)  # different chats, different keys
+
+    def test_required_no_user_never_opens_a_pool(self):
+        p, pool = self._init("required", "owui", "api-0123456789abcdef")
+        pool.assert_not_called()
+        self.assertIsNone(p._pool)
+        self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
+        self.assertIn("not initialized", p.handle_tool_call("oracle_search", {"query": "x"}))
+        self.assertEqual(p.prefetch("anything"), "")
+
+    def test_auto_no_user_keeps_per_chat_scope(self):
+        sid = "api-0123456789abcdef"
+        p, pool = self._init("auto", "owui", sid)
+        self.assertEqual(p._scope_id, f"u:{self.route(sid)}")
+        self.assertEqual(p._scope_key, self.route(sid))
+        pool.assert_called_once()
+
+    def test_profile_value_wins_over_environment(self):
+        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low",
+                   "HERMES_ORACLE_SCOPE_MODE": "required",
+                   "HERMES_ORACLE_SCOPE_API_SESSION": "owui"}
+        p = oracle_plugin.OracleMemoryProvider()
+        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
+                patch.object(p, "_initialize_pool_locked"), \
+                patch.dict(os.environ, {"HERMES_ORACLE_SCOPE_API_SESSION": "nosuchpreset"}):
+            p.initialize("sess-9", platform="api_server", user_id="api",
+                         gateway_session_key=self.route(f"owui-{self.UUID_A}-c-chat"))
+        self.assertEqual(p._scope_id, f"u:owui:{self.UUID_A}")
+
+
+class TestApiServerCallerKey(unittest.TestCase):
+    """The stored key is the route, so the caller's route matches and neither
+    another user's route nor the bare user value does."""
+
+    UUID_A = "11111111-1111-4111-8111-111111111111"
+    UUID_B = "22222222-2222-4222-8222-222222222222"
+
+    @staticmethod
+    def route(session_id):
+        return f"agent:main:api_server:dm:{session_id}"
+
+    def test_route_caller_allowed_user_value_refused(self):
+        sid = f"owui-{self.UUID_A}-chat1-chat"
+        p, _, _ = _provider(f"u:owui:{self.UUID_A}", self.route(sid))
+        p._search = MagicMock(return_value=[])
+        self.assertIn("No relevant", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk=self.route(sid)))
+        self.assertIn("error", p.handle_tool_call(
+            "oracle_search", {"query": "x"}, caller_gsk=self.route(f"owui-{self.UUID_B}-c-chat")))
+        # the user value instead of the route is the trap from the issue
+        self.assertIn("error", p.handle_tool_call(
+            "oracle_search", {"query": "x"}, caller_gsk=f"owui:{self.UUID_A}"))
+
+
 if __name__ == "__main__":
     unittest.main()
