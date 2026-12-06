@@ -1030,13 +1030,13 @@ _TEXT_STOP_WORDS = frozenset(
 
 
 def _parse_ranking(raw: Any) -> str:
-    """HERMES_ORACLE_RANKING: "weighted" (the default) or "rrf". Any other
+    """HERMES_ORACLE_RANKING: "rrf" (the default) or "weighted". Any other
     value keeps the default, with a warning."""
     text = raw.strip().lower() if isinstance(raw, str) else ""
     if not text or text in _RANKINGS:
-        return text or "weighted"
+        return text or "rrf"
     logger.warning("HERMES_ORACLE_RANKING: ignoring %r (known: %s)", text, ", ".join(_RANKINGS))
-    return "weighted"
+    return "rrf"
 
 
 def _longest_terms(tokens: list[str], limit: int) -> list[str]:
@@ -1055,14 +1055,15 @@ def _longest_terms(tokens: list[str], limit: int) -> list[str]:
     return [tok for _, tok in sorted(longest)]
 
 
-def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "weighted") -> list[dict[str, Any]]:
+def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[str, Any]]:
     """The rows of the vector leg and of the text leg (a text row has no
     "dist") as one row per memory_id, scored. The result does not depend on
     the order the rows arrive in: a UNION ALL guarantees none.
 
-    weighted: 0.7 x similarity + 0.3 x text score (_fetch_rows has weighted
-    the vector row already). rrf: reciprocal-rank fusion, scaled so that the
-    first row of both legs scores 1.0 and the first row of one leg 0.5.
+    rrf (the default): reciprocal-rank fusion, scaled so that the first row
+    of both legs scores 1.0 and the first row of one leg 0.5. weighted:
+    0.7 x similarity + 0.3 x text score (_fetch_rows has weighted the vector
+    row already).
 
     Returns copies without "dist": vector rows nearest first, then the rows
     only the text leg found, best first."""
@@ -3095,8 +3096,9 @@ class OracleMemoryProvider(MemoryProvider):
     def _contains_query(self, query: str) -> str:
         """The CONTAINS expression of the text leg, or "" when the query has
         no usable term: the caller then runs no text leg. Terms are words of
-        more than two characters: the first eight, or under ranking "rrf"
-        the eight longest once stop words are dropped (see _longest_terms)."""
+        more than two characters: under the default ranking "rrf" the eight
+        longest once stop words are dropped (see _longest_terms); under
+        "weighted" the first eight."""
         cleaned = _CONTAINS_CLEAN_RE.sub(" ", query or "")
         tokens = [t for t in cleaned.split() if len(t) > 2]
         if self._tune("ranking") == "rrf":

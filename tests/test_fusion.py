@@ -1,8 +1,9 @@
 """#29 retrieval: the two search legs are merged the same way whatever order
-their rows arrive in; HERMES_ORACLE_RANKING=rrf replaces the weighted sum
-with reciprocal-rank fusion and picks the text leg's terms by length; a
-query with no usable term has no text leg; ids such as "testing-1" are no
-longer hidden. Fully mocked; no database."""
+their rows arrive in; HERMES_ORACLE_RANKING selects the merge — the default
+"rrf" fuses by reciprocal rank and picks the text leg's terms by length,
+"weighted" keeps the 1.1.2 sum and its first-eight words; a query with no
+usable term has no text leg; ids such as "testing-1" are no longer hidden.
+Fully mocked; no database."""
 
 import os
 import sys
@@ -121,7 +122,7 @@ class TestRrf(unittest.TestCase):
 
 
 class TestHybridSearch(unittest.TestCase):
-    def _run(self, rows, ranking="weighted", contains_q="{alpha}"):
+    def _run(self, rows, ranking, contains_q="{alpha}"):
         p, cur = _provider(ranking=ranking)
         p._fetch_rows_attempt = MagicMock(return_value=rows)
         out = p._execute_hybrid_search(cur, "alpha", contains_q, 50)
@@ -129,8 +130,8 @@ class TestHybridSearch(unittest.TestCase):
 
     def test_text_rows_first_give_the_same_result(self):
         rows = [vec("both", 0.8), vec("vec-only", 0.6), txt("both", 0.5), txt("text-only", 0.9)]
-        _, a = self._run(rows)
-        _, b = self._run(list(reversed(rows)))
+        _, a = self._run(rows, "weighted")
+        _, b = self._run(list(reversed(rows)), "weighted")
         self.assertEqual([(r["memory_id"], r["score"]) for r in a], [("both", 0.71), ("vec-only", 0.42), ("text-only", 0.27)])
         self.assertEqual([(r["memory_id"], r["score"]) for r in b], [(r["memory_id"], r["score"]) for r in a])
 
@@ -143,11 +144,11 @@ class TestHybridSearch(unittest.TestCase):
 
     def test_prefix_boost_still_applies(self):
         rows = [dict(vec("a", 0.5), content="alpha is first"), dict(vec("b", 0.6), content="something else")]
-        _, out = self._run(rows)
+        _, out = self._run(rows, "weighted")
         self.assertEqual([(r["memory_id"], r["score"]) for r in out], [("a", 0.5), ("b", 0.42)])
 
     def test_no_usable_term_runs_the_vector_leg_alone(self):
-        p, out = self._run([vec("a", 0.8)], contains_q="")
+        p, out = self._run([vec("a", 0.8)], "weighted", contains_q="")
         sql, binds = p._fetch_rows_attempt.call_args[0][1], p._fetch_rows_attempt.call_args[0][2]
         self.assertNotIn("CONTAINS", sql)
         self.assertNotIn("q", binds)
@@ -173,12 +174,13 @@ class TestTextLegTerms(unittest.TestCase):
     LONG = "please tell me what the status of the printer ticket 90417 is after the firmware rollback on gateway-07"
 
     def test_no_usable_term_means_no_text_leg(self):
-        p, _ = _provider()
-        for query in (None, "", "   \n\t ", "?!.,;:()", "a to is", "or"):
-            self.assertEqual(p._contains_query(query), "", query)
+        for ranking in ("weighted", "rrf"):
+            p, _ = _provider(ranking=ranking)
+            for query in (None, "", "   \n\t ", "?!.,;:()", "a to is", "or"):
+                self.assertEqual(p._contains_query(query), "", (ranking, query))
 
     def test_weighted_keeps_the_first_eight_words(self):
-        p, _ = _provider()
+        p, _ = _provider(ranking="weighted")
         self.assertEqual(
             p._contains_query(self.LONG),
             "{please} ACCUM {tell} ACCUM {what} ACCUM {the} ACCUM {status} ACCUM {the} ACCUM {printer} ACCUM {ticket}",
@@ -218,21 +220,31 @@ class TestJunkFilter(unittest.TestCase):
 class TestSetting(unittest.TestCase):
     def test_values(self):
         parse = oracle_plugin._parse_ranking
-        for raw, want in ((None, "weighted"), ("", "weighted"), ("weighted", "weighted"), ("RRF", "rrf"), (" rrf ", "rrf")):
+        for raw, want in ((None, "rrf"), ("", "rrf"), ("rrf", "rrf"), ("RRF", "rrf"), (" rrf ", "rrf"), ("weighted", "weighted")):
             self.assertEqual(parse(raw), want, raw)
 
     def test_an_unknown_value_keeps_the_default(self):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
-            self.assertEqual(oracle_plugin._parse_ranking("rff"), "weighted")
+            self.assertEqual(oracle_plugin._parse_ranking("rff"), "rrf")
         self.assertIn(NAME, logs.output[0])
 
     def test_read_per_profile(self):
-        for value, want in ((None, "weighted"), ("rrf", "rrf")):
+        for value, want in ((None, "rrf"), ("rrf", "rrf"), ("weighted", "weighted")):
             env = {} if value is None else {NAME: value}
             with patch.object(oracle_plugin, "get_secret", return_value=None), patch.dict(os.environ, env):
                 if value is None:
                     os.environ.pop(NAME, None)
                 self.assertEqual(oracle_plugin._read_tuning()["ranking"], want, value)
+
+    def test_a_fresh_session_with_no_setting_resolves_to_rrf(self):
+        # The owner decision of 2026-12-05: rrf is the default. A provider a
+        # fresh session builds before initialize() reads its profile, and a
+        # live read of an unset setting, both resolve to it.
+        with patch.object(oracle_plugin, "get_secret", return_value=None), patch.dict(os.environ, {}):
+            os.environ.pop(NAME, None)
+            provider = oracle_plugin.OracleMemoryProvider()
+            self.assertEqual(provider._tune("ranking"), "rrf")
+            self.assertEqual(oracle_plugin._read_tuning()["ranking"], "rrf")
 
 
 if __name__ == "__main__":
