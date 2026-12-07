@@ -64,6 +64,22 @@ class TestQueuePrefetch(unittest.TestCase):
             self.assertIsNone(p.queue_prefetch(query, session_id=""))
         p._search.assert_not_called()
 
+    def test_changes_no_recall_state(self):
+        # Whatever this turn's prefetch left behind (the query, its result,
+        # the row count, the thread) is exactly what the call finds and leaves.
+        p = _provider()
+        p.on_turn_start(1, ANSWERED)
+        p._prefetch_thread.join(2)
+        names = ("_prefetch_query", "_prefetch_result", "_prefetch_done", "_prefetch_count", "_prefetch_thread")
+        before = {n: getattr(p, n) for n in names}
+        self.assertEqual(before["_prefetch_query"], ANSWERED)
+        self.assertTrue(before["_prefetch_done"])
+        p.queue_prefetch(ANSWERED, session_id="s1")
+        p.queue_prefetch(NEXT, session_id="s1")
+        self.assertEqual({n: getattr(p, n) for n in names}, before)
+        self.assertEqual(p._search.call_count, 1)
+        p._pool.acquire.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
