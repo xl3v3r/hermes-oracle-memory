@@ -11,6 +11,7 @@ connects to a database. Every test deletes the rows it writes.
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -211,7 +212,8 @@ class TestProviderLive(unittest.TestCase):
 
                 with provider._pool.acquire() as conn, conn.cursor() as cur:
                     cur.execute(plugin._COLUMN_WIDTH_SQL, [provider._table])
-                    listed = {str(name): int(width) for name, width in cur.fetchall()}
+                    # Every column is listed; one that is not VARCHAR2 has no width (0).
+                    listed = {str(name): int(width) for name, width in cur.fetchall() if width}
                     with patch.object(plugin, "_COLUMN_WIDTH_SQL", plugin._COLUMN_WIDTH_SQL + " AND 1 = 0"):
                         described = provider._read_column_widths(cur)
                 if listed:  # the table is this user's own: the dictionary was the source
@@ -528,6 +530,196 @@ class TestProviderLive(unittest.TestCase):
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
                     provider.shutdown()
+                    self.assertEqual(left, [])
+
+
+    @contextlib.contextmanager
+    def _recorded_bootstrap(self, plugin):
+        """Makes the next initialize() run the schema bootstrap itself and
+        records it. A provider takes the result of the bootstrap an earlier
+        provider of this process ran; those results are forgotten here (and
+        again afterwards), so the start is that of the first provider of a
+        new process.
+
+        Yields sent (one (statement, answer) for every bootstrap statement
+        handed to _run_ddl; the answer is "" when it ran or its object was
+        already there, else the first line of the error), columns and indexes
+        (what each read of the data dictionary listed, in order)."""
+        provider_class = plugin.OracleMemoryProvider
+        run_ddl, read_columns, index_rows = (
+            provider_class._run_ddl, provider_class._read_columns, provider_class._index_rows)
+        seen = types.SimpleNamespace(sent=[], columns=[], indexes=[])
+
+        def recording_run_ddl(cur, sql):
+            answer = run_ddl(cur, sql)
+            seen.sent.append((sql, answer))
+            return answer
+
+        def recording_read_columns(provider, cur):
+            listed = read_columns(provider, cur)
+            seen.columns.append(dict(listed))
+            return listed
+
+        def recording_index_rows(provider, cur):
+            listed = index_rows(provider, cur)
+            seen.indexes.append(list(listed))
+            return listed
+
+        def forget():
+            with plugin._POOL_REGISTRY_LOCK:
+                plugin._SCHEMA_BOOTSTRAPS.clear()
+
+        forget()
+        try:
+            with patch.object(provider_class, "_run_ddl", staticmethod(recording_run_ddl)), \
+                 patch.object(provider_class, "_read_columns", recording_read_columns), \
+                 patch.object(provider_class, "_index_rows", recording_index_rows):
+                yield seen
+        finally:
+            forget()
+
+    @staticmethod
+    def _index_statements_for(plugin, table, rows):
+        """The index statements of the bootstrap whose index is not in *rows*,
+        the table's index rows as the data dictionary listed them."""
+        missing = []
+        if not any(r[1] == "DOMAIN" and str(r[5]).upper() == "CONTENT" for r in rows):
+            missing.append(plugin.TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table))
+        if not any(r[1] == "VECTOR" for r in rows):
+            missing.append(plugin.VECTOR_INDEX_DDL.format(index_name=f"{table}_VEC_IDX", table_name=table))
+        return missing
+
+    def _assert_sent(self, plugin, sent, expected):
+        """The bootstrap sent exactly the statements *expected*, in that
+        order. One goes out a second time only after it lost a lock or DDL
+        race (the one retry). Returns the answers that were such a race."""
+        statements = [sql for sql, _ in sent]
+        races = [answer for _, answer in sent if any(code in answer for code in plugin._DDL_RACE_CODES)]
+        self.assertEqual(list(dict.fromkeys(statements)), expected, sent)
+        self.assertLessEqual(len(statements) - len(expected), len(races), sent)
+        return races
+
+    def _stores_and_finds(self, provider, session_id, fact):
+        """The provider stores *fact* and reads it back by id and by a vector search."""
+        added = json.loads(provider.handle_tool_call("oracle_add", {"content": fact}))
+        memory_id = added.get("memory_id")
+        self.assertTrue(memory_id, added)
+        got = json.loads(provider.handle_tool_call("oracle_get", {"memory_id": memory_id}))
+        self.assertEqual([r.get("content") for r in got.get("results") or []], [fact], got)
+        found = self._search_reply(provider, fact, "vector", session_id)
+        self.assertEqual(self._reply_ids(found), [memory_id], found)
+        self.assertEqual(self._session_rows(provider, session_id), [memory_id])
+
+    def test_start_on_a_bootstrapped_schema_sends_only_what_is_missing(self):
+        """#76 on a real database. The schema is bootstrapped already, so a
+        start that runs the bootstrap itself finds every column of the DDL in
+        the data dictionary and sends no CREATE TABLE and no ALTER TABLE:
+        before, it sent the whole sequence of thirteen statements. The only
+        statements left are those for an index the dictionary does not list.
+        On a database without a vector pool that is the vector index, which
+        is refused on every start, as before; with every index in place the
+        start sends nothing. The provider stores and finds a row afterwards."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-noddl-{marker}"
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret), self._recorded_bootstrap(plugin) as seen:
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                self.assertTrue(seen.columns, "this initialize() did not run the schema bootstrap")
+                table = provider._table.upper()
+                declared = {name.upper() for name in re.findall(r"(?m)^\s+(\w+)\s", plugin.TABLE_DDL)}
+                self.assertEqual(len(declared), 16)
+                self.assertEqual(sorted(declared - set(seen.columns[0])), [], "the dictionary does not list the table")
+
+                expected = []
+                if provider._schema_policy != "REQUIRE_EXISTING":
+                    expected = self._index_statements_for(plugin, table, seen.indexes[0])
+                self._assert_sent(plugin, seen.sent, expected)
+                self.assertEqual(
+                    [sql for sql, _ in seen.sent if re.match(r"\s*(CREATE\s+TABLE|ALTER|DROP)\b", sql, re.I)], [], seen.sent)
+                # A statement is sent for a missing index only, and health() names that index.
+                reported = provider.health()["schema_warnings"]
+                for statement in expected:
+                    kind = "vector index" if "VECTOR INDEX" in statement else "Oracle Text index"
+                    if not any(sql == statement and not answer for sql, answer in seen.sent):  # not created now either
+                        self.assertTrue(any(f"no {kind} on {table}." in w for w in reported), (statement, reported))
+                self.assertFalse([w for w in reported if w.startswith("creating the ")], reported)
+
+                self._stores_and_finds(provider, session_id, f"The harbor relay {marker} needed no schema statement.")
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
+    def test_table_the_dictionary_does_not_list_gets_the_whole_sequence(self):
+        """#76, the other case, on a real database: when the data dictionary
+        lists no column for the table, the start sends the whole bootstrap
+        sequence, as every start did before, and the database answers
+        "already there" for all that exists. The column query is made to
+        return no row here, which is what a table of another schema behind a
+        synonym gives. health() and the column widths come out as on a start
+        that read the dictionary, and the provider stores and finds a row.
+        The thirteen statements change nothing on a bootstrapped table; all
+        the same this runs on a database of this machine only."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "smoke_db"))
+        import prepare_database
+
+        from scripts import _common as common
+
+        if not prepare_database.is_local_dsn(os.environ.get("OCI_DB_DSN", "")):
+            self.skipTest("sends the whole bootstrap sequence at the table: runs on a database of this machine only")
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-unlisted-{marker}"
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            looked, unlisted = plugin.OracleMemoryProvider(), plugin.OracleMemoryProvider()
+            try:
+                with self._recorded_bootstrap(plugin) as first:
+                    looked.initialize(session_id)
+                self.assertIsNotNone(looked._pool, looked._init_error)
+                if looked._schema_policy == "REQUIRE_EXISTING" or looked._scope_id is not None:
+                    self.skipTest("counts the statements of a start that may run DDL and binds no scope")
+                table = looked._table.upper()
+                missing = self._index_statements_for(plugin, table, first.indexes[0])
+                races = self._assert_sent(plugin, first.sent, missing)
+
+                with self._recorded_bootstrap(plugin) as second, \
+                     patch.object(plugin, "_COLUMN_WIDTH_SQL", plugin._COLUMN_WIDTH_SQL + " AND 1 = 0"):
+                    unlisted.initialize(session_id)
+                self.assertIsNotNone(unlisted._pool, unlisted._init_error)
+                self.assertEqual(second.columns[0], {})
+                whole = [
+                    plugin.TABLE_DDL.format(table_name=table),
+                    plugin.TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table),
+                    plugin.VECTOR_INDEX_DDL.format(index_name=f"{table}_VEC_IDX", table_name=table),
+                ] + [f"ALTER TABLE {table} ADD ({column} {definition})" for column, definition in plugin._UPGRADE_COLUMNS]
+                self.assertEqual(len(whole), 13)
+                races += self._assert_sent(plugin, second.sent, whole)
+                # What exists is answered "already there"; only a missing index can be refused.
+                refused = [(sql, answer) for sql, answer in second.sent if answer and answer not in races]
+                self.assertEqual([sql for sql, _ in refused if sql not in missing], [], refused)
+
+                if not races:  # a lost race is reported by the start it happened in
+                    self.assertEqual(unlisted.health()["schema_warnings"], looked.health()["schema_warnings"])
+                self.assertEqual(unlisted.health()["vector_index"], looked.health()["vector_index"])
+                declared = looked._ddl_widths()
+                self.assertEqual(
+                    {c: unlisted._column_widths.get(c) for c in declared}, {c: looked._column_widths.get(c) for c in declared})
+
+                self._stores_and_finds(unlisted, session_id, f"The harbor relay {marker} answered every statement.")
+            finally:
+                left = None
+                for provider in (unlisted, looked):
+                    if provider._pool is not None:
+                        if left is None:
+                            left = self._session_rows(provider, session_id, delete=True)
+                        provider.shutdown()
+                if left is not None:
                     self.assertEqual(left, [])
 
 

@@ -35,8 +35,15 @@ def _widths(**changed):
     return {**DDL, **{name.upper(): width for name, width in changed.items()}}
 
 
+# The columns of the DDL that are not VARCHAR2: the dictionary lists them with
+# the others (#76), at width 0.
+OTHER_COLUMNS = {
+    name.upper(): 0 for name in re.findall(r"(?m)^\s+(\w+)\s", oracle_plugin.TABLE_DDL) if name.upper() not in DDL
+}
+
+
 class FakeCursor:
-    """Records statements. *widths* answers the column-width query of the data
+    """Records statements. *widths* answers the column query of the data
     dictionary (None: no row for the table); *description* is what an empty
     query on the table describes; *errors* maps a pattern to the error the
     first matching statement raises."""
@@ -82,7 +89,7 @@ class FakeCursor:
         if "USER_INDEXES" in last:
             return list(INDEXES)
         if "USER_TAB_COLUMNS" in last:
-            return sorted((self.widths or {}).items())
+            return sorted({**OTHER_COLUMNS, **self.widths}.items()) if self.widths else []
         return []
 
     def matching(self, pattern):
