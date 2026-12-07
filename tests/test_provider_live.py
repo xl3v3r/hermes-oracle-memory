@@ -126,6 +126,10 @@ class TestProviderLive(unittest.TestCase):
                 self.assertEqual(provider.health().get("write_failures"), 0)
 
                 by_design = common.unembedded_by_design_sql()
+                left_for_nulls_mode = (
+                    "(m.embedding IS NULL OR m.embedding_model IS NULL) AND m.content IS NOT NULL "
+                    f"AND NOT {common.unembedded_by_design_sql('m')}"
+                )
                 with provider._pool.acquire() as conn, conn.cursor() as cur:
                     cur.execute(
                         f"SELECT memory_id, CASE WHEN embedding IS NULL THEN 0 ELSE 1 END, embedding_model "  # nosec B608
@@ -137,8 +141,7 @@ class TestProviderLive(unittest.TestCase):
                     for name, cond in (
                         ("by design", by_design),
                         ("the rest", f"NOT {by_design}"),
-                        ("for --mode nulls", "(m.embedding IS NULL OR m.embedding_model IS NULL) AND m.content IS NOT NULL "
-                                             f"AND NOT {common.unembedded_by_design_sql('m')}"),
+                        ("for --mode nulls", left_for_nulls_mode),
                     ):
                         cur.execute(f"SELECT COUNT(*) FROM {table} m WHERE m.session_id = :sid AND {cond}", {"sid": session_id})  # nosec B608
                         counts[name] = cur.fetchone()[0]

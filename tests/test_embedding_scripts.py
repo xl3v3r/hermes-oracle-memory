@@ -111,7 +111,7 @@ class TestReembedLeavesThemAlone(unittest.TestCase):
         cur.fetchall.return_value = [("mid1",), ("mid2",)]
         with patch("reembed_embeddings.connect", return_value=conn):
             reembed_embeddings.partition_bounds("TEST_TABLE", 2, nulls_only=True)
-        sql = [c[0][0] for c in cur.execute.call_args_list if "NTILE" in c[0][0]][0]
+        sql = next(c[0][0] for c in cur.execute.call_args_list if "NTILE" in c[0][0])
         self.assertIn(f"WHERE (embedding IS NULL OR embedding_model IS NULL) AND NOT {SKIP}", sql)
 
     def test_a_blind_rewrite_does_not_fill_them_either(self):
