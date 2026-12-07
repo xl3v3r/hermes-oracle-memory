@@ -130,6 +130,23 @@ A hybrid search (the default mode of `oracle_search`, and recall) runs a vector 
 - Both values then add 0.15 to a row whose text starts with the query, apply the role, recency and usage weights, and limit how many rows one source contributes.
 - A query without a usable word has no text leg: a hybrid search runs its vector leg alone, and a `text` search returns nothing. Up to 1.1.2 such a query searched for the word `memory`.
 
+### Search and recall when the embedding is unavailable
+
+The vector leg embeds the query in the database. When the database cannot do that, the Oracle Text leg still can answer, so a hybrid search (`oracle_search` in its default mode, the `search` action of `oracle_load_skill`, and recall) is answered by the text leg alone, and the tool reply says so in a `degraded` field:
+
+| Situation | What a hybrid search does | `degraded.reason` |
+|---|---|---|
+| The database fails the embedding in this call (`ORA-04036`, the PGA limit; a missing model; any server error that is not about the session, the statement or Oracle Text) | runs the text leg in the same call | `embedding_error`, with the `code` |
+| ONNX cooldown: the 60 seconds after such a failure (`ORA-54401`, input too long, starts none) | skips the vector leg and runs the text leg | `cooldown` |
+| `ORA-51815` on all three attempts | runs the text leg | `index_snapshot`, with the `code` |
+
+- **`degraded`** is present only when a hybrid request was answered without its vector leg, for example `{"not_run": "vector", "reason": "embedding_error", "code": "ORA-04036", "answered_by": "text"}`. `code` is the ORA code, never the error text. `answered_by` is `text`, or `none` when the text leg did not run either (during the cooldown, a query without a usable word). The other keys of the reply are unchanged.
+- **What it means:** the rows are keyword matches only. A paraphrase that only the vector leg would find is missing, so "No relevant memories found" in such a reply does not mean that nothing is stored; the message says that the vector leg did not run.
+- **No retry of the fused statement.** After an embedding failure the text leg runs at once. The database is short of memory at that moment, and a second embedding attempt would cost time and memory for little.
+- **What still returns an error:** an embedding failure when the query has no usable word or the text leg fails too, and `mode="vector"` during the cooldown (it has no other leg; the refusal does not cost a pooled session). A broken session (one retry on a fresh connection), a timeout (an empty reply with `timed_out`) and an Oracle Text error (the vector leg alone) are handled as before.
+- **Recall** uses the same fallback. A turn whose recall ran without the vector leg, or failed, logs one line at WARNING.
+- **Writes:** `ORA-04036` on the embedding of an `oracle_add` or `oracle_update` is treated like `ORA-04031`: the row is stored with a NULL embedding (text search finds it at once) and embedded later in the background. The write itself starts no cooldown; the background embedding does when the database refuses it again.
+
 ### Per-user scope
 
 By default (`off`) every session that uses the table reads and writes the same rows: recall is global. That suits one operator. It does not suit a frontend that serves several people (Open WebUI and the like), where one user's facts would be recalled into another user's chat.
@@ -378,7 +395,7 @@ Under heavy write or bulk ingest workloads, queries against in-memory HNSW vecto
 ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.
 ```
 - **Transient & Self-Healing**: `ORA-51815` is a transient concurrency condition while the in-memory neighbor graph refreshes its snapshot. It needs **waiting or retrying**, NOT rebuilding.
-- **Automatic Read Retry & Degradation**: Hybrid search and vector search automatically retry queries encountering `ORA-51815` with exponential backoff (3 attempts, 0.5s backoff). On exhausted retries, hybrid search gracefully degrades to Oracle Text search rather than failing.
+- **Automatic Read Retry & Degradation**: Hybrid search and vector search automatically retry queries encountering `ORA-51815` with exponential backoff (3 attempts, 0.5s backoff). On exhausted retries, hybrid search gracefully degrades to Oracle Text search rather than failing, and the reply says so (see [Search and recall when the embedding is unavailable](#search-and-recall-when-the-embedding-is-unavailable)).
 - **Index Rebuild Helper (`scripts/rebuild_index.py`)**: Rebuilding a vector index is a last resort. Use the canonical helper:
   ```bash
   python3 scripts/rebuild_index.py --table HERMES_AGENT_MEMORY
