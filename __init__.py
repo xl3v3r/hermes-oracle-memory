@@ -545,6 +545,13 @@ def _jittered(delay: float) -> float:
     return delay * (0.5 + 0.5 * random.random())  # nosec B311 - timing spread, not security
 
 
+def _error_line(err: BaseException, limit: int = 300) -> str:
+    """The first line of *err* for a log line that reports a lost write (#64),
+    cut to *limit* characters: enough to name the error, never a long text."""
+    first = (str(err).strip().splitlines() or [type(err).__name__])[0]
+    return first if len(first) <= limit else first[:limit] + "..."
+
+
 class _TxAborted(RuntimeError):
     """The caller's transaction (``tx_conn``) can no longer be used: the session
     broke, or ROLLBACK TO SAVEPOINT itself failed. Never retried on that
@@ -2500,9 +2507,14 @@ class OracleMemoryProvider(MemoryProvider):
         # lifecycle event this provider could not deliver is counted here and
         # surfaced in health(); _write_failures counts rows whose insert raised
         # after the bounded retry ladder. Reported at WARNING by their callers.
+        # #64: a built-in memory mirror write counts too (without a pool as a
+        # "background" drop, a failed attempt as a write failure), and the
+        # counts are stated once when a session ends or the provider shuts
+        # down (_log_loss_summary); _loss_reported holds the counts last stated.
         self._counter_lock = threading.Lock()
         self._drop_counts = {"background": 0, "lifecycle": 0}
         self._write_failures = 0
+        self._loss_reported: tuple[Any, ...] | None = None
         # Memory scope, bound in initialize(). None = HERMES_ORACLE_SCOPE_MODE=off.
         self._scope_id: str | None = None
         self._scope_key = ""  # the caller's session key the scope came from
@@ -2563,6 +2575,29 @@ class OracleMemoryProvider(MemoryProvider):
         with self._counter_lock:
             self._drop_counts[kind] = self._drop_counts.get(kind, 0) + 1
 
+    def _log_loss_summary(self, when: str) -> None:
+        """State the write-loss counts of this provider once, at WARNING (#64):
+        nothing else reads them, so a session could lose rows and end without
+        a word. Called when a session ends and when the provider shuts down
+        (*when* names which). Nothing is logged while every count is zero, and
+        nothing for counts that were already stated, so the two hooks running
+        one after the other report once. The counts are this provider's totals
+        since it was created; the line carries no row content."""
+        with self._counter_lock:
+            drops = dict(self._drop_counts)
+            failures = self._write_failures
+            state = (tuple(sorted(drops.items())), failures)
+            total = sum(drops.values()) + failures
+            if not total or state == self._loss_reported:
+                return
+            self._loss_reported = state
+        logger.warning(
+            "oracle write loss at %s: %d write(s) dropped or failed since this provider started "
+            "(write_drops: %s; write_failures=%d); session=%s",
+            when, total, " ".join(f"{k}={n}" for k, n in sorted(drops.items())), failures,
+            self._session_id or "-",
+        )
+
     def _transient_write_retry(self, err: BaseException, attempt: int, what: str) -> bool:
         """One rung of the bounded retry ladder for a skill-corpus write
         transaction (#41). Call it after attempt number *attempt* (1-based) of
@@ -2600,7 +2635,11 @@ class OracleMemoryProvider(MemoryProvider):
         of #40/#42: write_drops (background inserts and skill lifecycle events
         this provider could not deliver, including a lifecycle write that
         still failed after its retry ladder, #41) and write_failures (queued
-        rows whose insert raised after the bounded retry ladder)."""
+        rows whose insert raised after the bounded retry ladder). Since #64
+        a built-in memory mirror write counts as well: under
+        write_drops["background"] without a pool, under write_failures when
+        its one attempt raised. _log_loss_summary states both keys in the log
+        when a session ends or the provider shuts down."""
         rows_count = 0
         if self._pool:
             try:
@@ -5579,7 +5618,11 @@ class OracleMemoryProvider(MemoryProvider):
         session_id: str = "",
         messages: list[dict[str, Any]] | None = None,
     ) -> None:
-        if not self._pool or self._agent_context not in ("primary", ""):
+        # No test of the pool here (#64): without one (start-up failed, or the
+        # provider shut down) _queue_background_insert hands the row to a live
+        # provider of this scope, or reports and counts it. Returning first
+        # lost the row without a word.
+        if self._agent_context not in ("primary", ""):
             return
         if "turn" not in self._tune("capture"):
             return
@@ -5616,12 +5659,31 @@ class OracleMemoryProvider(MemoryProvider):
         is the bare host id, shared by every profile of the host (#14): a mirror
         is matched by agent id and content, and relabelling it per profile would
         orphan the rows written before the change."""
-        if not self._pool or action not in ("add", "replace", "remove"):
+        if action not in ("add", "replace", "remove"):
             return
         meta = dict(metadata or {})
         previous = meta.pop("previous_content", None)
         meta.pop("old_text", None)
         tgt = target if target in ("memory", "user") else "memory"
+        if not self._pool:
+            # Start-up failed, or shut down: report and count what a pool
+            # would have written, as _queue_background_insert does (#64).
+            stores = action != "remove" and isinstance(content, str) and bool(content)
+            deletes = (
+                action != "add" and isinstance(previous, str) and bool(previous)
+                and not (action == "replace" and previous == content)
+            )
+            if stores or deletes:
+                logger.warning(
+                    "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s session=%s",
+                    "provider shut down" if self._initialized else "provider not initialized",
+                    action, tgt, self._session_id or "-",
+                )
+                self._record_drop("background")
+            return
+        # One attempt, on the caller's thread: no background writer, no retry
+        # ladder. A failure is reported with the row kind and counted (#64).
+        step = "insert"
         try:
             if action in ("add", "replace") and isinstance(content, str) and content:
                 self._insert(
@@ -5639,9 +5701,15 @@ class OracleMemoryProvider(MemoryProvider):
                 return
             if action == "replace" and previous == content:
                 return
+            step = "delete"
             self._delete_memory_mirror(tgt, previous)
         except Exception as e:
-            logger.debug("oracle on_memory_write %s failed: %s", action, e)
+            logger.warning(
+                "oracle memory mirror failed: %s; kind=builtin action=%s step=%s target=%s session=%s",
+                _error_line(e), action, step, tgt, self._session_id or "-",
+            )
+            with self._counter_lock:
+                self._write_failures += 1
 
     def _delete_memory_mirror(self, target: str, content: str) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
@@ -5669,7 +5737,17 @@ class OracleMemoryProvider(MemoryProvider):
         return n
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
-        if not self._pool or not isinstance(messages, list) or not messages:
+        """Queue the session's closing note, then state what this provider
+        could not store, if anything (#64)."""
+        try:
+            self._queue_session_note(messages)
+        finally:
+            self._log_loss_summary("session end")
+
+    def _queue_session_note(self, messages: list[dict[str, Any]]) -> None:
+        # No test of the pool, as in sync_turn (#64): without one the note is
+        # handed over, or reported and counted, by _queue_background_insert.
+        if not isinstance(messages, list) or not messages:
             return
         if "session" not in self._tune("capture") or self._user_scoped():  # see sync_turn
             return
@@ -5694,7 +5772,14 @@ class OracleMemoryProvider(MemoryProvider):
                 embed=False,
             )
         except Exception as e:
-            logger.debug("oracle on_session_end failed: %s", e)
+            # A note that could not be built or queued is lost like any other
+            # row: report and count it, never DEBUG (#64).
+            logger.warning(
+                "oracle background insert dropped: session note not built (%s); "
+                "kind=session_end memory_id=- session=%s",
+                _error_line(e), self._session_id or "-",
+            )
+            self._record_drop("background")
 
     def on_session_switch(
         self,
@@ -5983,7 +6068,14 @@ class OracleMemoryProvider(MemoryProvider):
                     embed=False,
                 )
             except Exception as exc:
-                logger.debug("oracle on_skill_lifecycle usage log failed: %s", exc)
+                # The row was not built or not queued: report and count the
+                # event, never DEBUG (#64). A row that was queued and then
+                # dropped is reported by _queue_background_insert instead.
+                logger.warning(
+                    "on_skill_lifecycle: dropping %s event for skill '%s': usage row not built: %s",
+                    action, skill_name, _error_line(exc),
+                )
+                self._record_drop("lifecycle")
             return
 
         # Content actions ingest the skill; "archived" retires this host's copy.
@@ -6000,7 +6092,13 @@ class OracleMemoryProvider(MemoryProvider):
                 roots = list(_sync_skills_module().resolve_skill_roots())
                 host_id = get_host_id()
             except Exception as e:
-                logger.debug("on_skill_lifecycle: cannot resolve skill roots: %s", e)
+                # No writer can be scheduled without the roots: the stored
+                # copy stays as it is. Report and count it, never DEBUG (#64).
+                logger.warning(
+                    "on_skill_lifecycle: dropping %s event for skill '%s': cannot resolve skill roots: %s",
+                    action, skill_name, _error_line(e),
+                )
+                self._record_drop("lifecycle")
                 return
             self._schedule_skill_lifecycle(
                 skill_name, "archive" if action == "archived" else "ingest", roots, host_id
@@ -7397,6 +7495,10 @@ class OracleMemoryProvider(MemoryProvider):
         for rt in (self._prefetch_thread, self._backfill_scan_thread):
             if rt and rt.is_alive():
                 rt.join(timeout=3.0)
+        # After the drain: the rows the writers failed on their way out are in
+        # the counts this states (#64). Silent at zero, and for counts the end
+        # of the session already stated.
+        self._log_loss_summary("shutdown")
         if busy:
             # A writer still holds a pooled connection (an ingest call may run
             # for the whole write budget). Closing the pool under it raised
@@ -7424,6 +7526,8 @@ class OracleMemoryProvider(MemoryProvider):
         deadline = time.monotonic() + budget
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))
+        # What the busy writers lost after shutdown() stated the counts (#64).
+        self._log_loss_summary("shutdown")
         if any(t.is_alive() for t in threads):
             # Still holding a connection past every call budget: never close
             # the pool under it; process exit releases it.

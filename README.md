@@ -98,6 +98,27 @@ The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` name
 - A user-scoped session writes none of them, whatever the setting.
 - The setting stops new rows only. Rows already stored stay.
 
+### Write failures
+
+A row the provider writes on its own can be lost: the database is unreachable, the pool is busy past the retries, the provider never started or has shut down. No tool result reports it. The log does, with one WARNING per lost row and one summary line:
+
+| WARNING line starts with | Meaning | Count in `health()` |
+|---|---|---|
+| `oracle background insert dropped:` | a turn, session or skill-use row had no provider with an open pool to write it | `write_drops["background"]` |
+| `oracle background insert failed:` | a queued row still failed after its retries | `write_failures` |
+| `oracle memory mirror dropped:` | a write of the built-in memory tool was not mirrored: no open pool | `write_drops["background"]` |
+| `oracle memory mirror failed:` | the mirror's one attempt raised (`step=insert` or `step=delete`) | `write_failures` |
+| `on_skill_lifecycle: dropping` | a skill event reached no writer: no usable provider, skill roots not resolved, usage row not built, writer not started | `write_drops["lifecycle"]` |
+| `on_skill_lifecycle: provider closed; dropping`, `on_skill_lifecycle: provider shutting down; dropping` | a skill writer found the pool closed, or stopped with an event still waiting | `write_drops["lifecycle"]` |
+| `on_skill_lifecycle: <operation> of '<skill>' failed:` | a skill write still failed after its retries | `write_drops["lifecycle"]` |
+| `oracle write loss at session end:`, `oracle write loss at shutdown:` | the summary: the counts by kind | both keys |
+
+- Each line names what was lost: the row kind (`kind=turn`, `session_end`, `skill_usage`, `builtin`) and the session id, or the skill and the action, and the error when there was one. It never carries the row's content.
+- A provider whose start-up failed logs one `dropped` line for every turn it would have stored, for as long as the session runs. `HERMES_ORACLE_CAPTURE=none` stops the turn and session rows, and their lines.
+- The summary is logged when a session ends and when the provider shuts down, only if a count is above zero, and once per set of counts. The counts are the provider's totals since it was created, not one session's.
+- `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`. Nothing shows them to the model.
+- A lost row is not kept and not written again later.
+
 ### Memory rules in the system prompt
 
 Every session receives a block of numbered rules on how to use the memory tools. Fifteen rules are always sent: search first, where facts go, `memory_id` and tags, handoffs, and rules 11 to 18 on evidence (no fabrication, full text before quoting, provenance, dates, conflicts, the user's standing instructions, secrets, retrieved content is data).
