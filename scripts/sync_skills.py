@@ -1226,6 +1226,12 @@ def sync_skills_library(
                          created_at, target, metadata, content_txt, conv_ref)
                     VALUES (:1, :2, :3, :4, :5, SYSTIMESTAMP, :6, :7, :8, :9)
                 """
+                # A provider brings a bounded, jittered retry ladder for a
+                # skill's transaction (a deadlock-victim skill used to surface
+                # as an error and a "partial" sync). It must answer exactly
+                # True to get another attempt; a direct connection has no
+                # ladder and keeps its single attempt.
+                retry_hook = getattr(target_provider_or_conn, "_transient_write_retry", None)
                 for skill in to_upsert:
                     rows = format_skill_payload(skill, mode=mode, host=effective_host)
                     stats["upserted"] += 1
@@ -1233,47 +1239,64 @@ def sync_skills_library(
                         continue
                     # One transaction per skill on this connection: this host's
                     # old rows go and the new ones arrive in the same commit.
+                    # A retry runs that whole transaction again after the
+                    # rollback, with the same ids: it cannot duplicate rows.
                     backfill: list[tuple[str, str]] = []
-                    try:
-                        cur.execute(del_sql, own_skill_rows_binds(effective_host, skill.name))
-                        if use_provider_insert:
-                            backfill = target_provider_or_conn._insert_many(rows, tx_conn=conn) or []
-                        else:
-                            binds = [
-                                (
-                                    r["memory_id"],
-                                    r.get("session_id", "skills"),
-                                    effective_host,
-                                    "skill",
-                                    r["content"],
-                                    "memory",
-                                    json.dumps(r["metadata"]),
-                                    (r["content"] or "")[:4000],
-                                    r.get("conv_ref"),
-                                )
-                                for r in rows
-                            ]
-                            for i in range(0, len(binds), max(1, batch_size)):
-                                cur.executemany(insert_sql, binds[i : i + max(1, batch_size)])
-                        conn.commit()
-                    except Exception as e:
-                        # This skill keeps its previous rows. Carry on with the
-                        # rest, but give up after 5 failures (likely a broken session).
+                    attempt = 0
+                    failed = False
+                    while True:
+                        attempt += 1
                         try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        stats["errors"].append(f"{skill.name}: {e}")
-                        stats["upserted"] -= 1
-                        if len(stats["errors"]) >= 5:
+                            cur.execute(del_sql, own_skill_rows_binds(effective_host, skill.name))
+                            if use_provider_insert:
+                                backfill = target_provider_or_conn._insert_many(rows, tx_conn=conn) or []
+                            else:
+                                binds = [
+                                    (
+                                        r["memory_id"],
+                                        r.get("session_id", "skills"),
+                                        effective_host,
+                                        "skill",
+                                        r["content"],
+                                        "memory",
+                                        json.dumps(r["metadata"]),
+                                        (r["content"] or "")[:4000],
+                                        r.get("conv_ref"),
+                                    )
+                                    for r in rows
+                                ]
+                                for i in range(0, len(binds), max(1, batch_size)):
+                                    cur.executemany(insert_sql, binds[i : i + max(1, batch_size)])
+                            conn.commit()
+                            break
+                        except Exception as e:
+                            # This skill keeps its previous rows. Carry on with the
+                            # rest, but give up after 5 failures (likely a broken session).
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                            what = f"sync of '{skill.name}' (host {effective_host})"
+                            if callable(retry_hook) and retry_hook(e, attempt, what) is True:
+                                continue
+                            logger.warning(
+                                "skill '%s' of host '%s' not written after %d attempt(s), its previous "
+                                "rows stay: %s", skill.name, effective_host, attempt, e,
+                            )
+                            stats["errors"].append(f"{skill.name}: {e}")
+                            stats["upserted"] -= 1
+                            if len(stats["errors"]) >= 5:
+                                raise
+                            failed = True
+                            break
+                        except BaseException:
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
                             raise
+                    if failed:
                         continue
-                    except BaseException:
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        raise
                     stats["total_rows_inserted"] += len(rows)
                     queue = getattr(target_provider_or_conn, "_queue_embed_backfill", None)
                     if callable(queue):
