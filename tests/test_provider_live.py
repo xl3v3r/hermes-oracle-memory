@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -75,6 +76,100 @@ class TestProviderLive(unittest.TestCase):
             finally:
                 if provider._pool is None:
                     provider.initialize(session_id)
+                if provider._pool is not None:
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        conn.commit()
+                        cur.execute(f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        left = cur.fetchone()[0]
+                    provider.shutdown()
+                    self.assertEqual(left, 0)
+
+    def test_capture_rows_are_stored_without_an_embedding(self):
+        """#28: the turn, session and skill-use rows are written with a NULL
+        embedding; oracle_get reads them, no search returns them, and the
+        embedding scripts tell them from a row that lost its embedding."""
+        from scripts import _common as common
+        from scripts import audit_embeddings
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-capture-{marker}"
+        turn = f"What is the state of the harbor relay {marker}?"
+        fact = f"The harbor relay {marker} was restarted on the first of March."
+        settings = dict(os.environ, HERMES_ORACLE_CAPTURE="all")
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                table = provider._table
+
+                provider.sync_turn(turn, f"The relay {marker} answers on both ports.")
+                provider.on_session_end([{"role": "user", "content": f"Notes about the harbor relay {marker} and its ports."}])
+                provider.on_skill_lifecycle(action="used", skill_name=f"relay-{marker}", session_id=session_id)
+
+                def tool(name, **args):
+                    raw = provider.handle_tool_call(name, args)
+                    try:
+                        return json.loads(raw)
+                    except ValueError:
+                        self.fail(f"{name}: {raw}")
+
+                added = tool("oracle_add", content=fact)
+                self.assertTrue(added.get("memory_id"), added)
+
+                deadline = time.monotonic() + 60
+                while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
+                self.assertEqual(provider.health().get("write_failures"), 0)
+
+                by_design = common.unembedded_by_design_sql()
+                left_for_nulls_mode = (
+                    "(m.embedding IS NULL OR m.embedding_model IS NULL) AND m.content IS NOT NULL "
+                    f"AND NOT {common.unembedded_by_design_sql('m')}"
+                )
+                with provider._pool.acquire() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT memory_id, CASE WHEN embedding IS NULL THEN 0 ELSE 1 END, embedding_model "  # nosec B608
+                        f"FROM {table} WHERE session_id = :sid",
+                        {"sid": session_id},
+                    )
+                    stored = {str(mid).split("_")[0]: (has_vec, model) for mid, has_vec, model in cur.fetchall()}
+                    counts = {}
+                    for name, cond in (
+                        ("by design", by_design),
+                        ("the rest", f"NOT {by_design}"),
+                        ("for --mode nulls", left_for_nulls_mode),
+                    ):
+                        cur.execute(f"SELECT COUNT(*) FROM {table} m WHERE m.session_id = :sid AND {cond}", {"sid": session_id})  # nosec B608
+                        counts[name] = cur.fetchone()[0]
+                    models, unembedded = audit_embeddings.model_distribution(cur, table)
+                    unstamped = audit_embeddings.recent_unstamped(cur, table)
+                # One row per kind; only the fact stored with a tool call is embedded.
+                self.assertEqual(stored, {
+                    "turn": (0, None), "sess": (0, None), "skill": (0, None), "fact": (1, provider._onnx_model),
+                })
+                self.assertEqual(counts, {"by design": 3, "the rest": 1, "for --mode nulls": 0})
+                # The audit's two statements run, and count these rows apart.
+                self.assertGreaterEqual(unembedded, 3)
+                self.assertGreaterEqual(dict(models).get(provider._onnx_model, 0), 1)
+                self.assertNotIn(audit_embeddings._BY_DESIGN, dict(models))
+                self.assertIsInstance(unstamped, int)
+
+                got = tool("oracle_get", session_id=session_id)
+                self.assertEqual(sorted(str(r.get("memory_id")).split("_")[0] for r in got.get("results") or []),
+                                 ["fact", "sess", "skill", "turn"], got)
+                for query in (turn, fact):
+                    for mode in ("vector", "hybrid", "text"):
+                        found = tool("oracle_search", query=query, mode=mode, top_k=8, session_id=session_id)
+                        self.assertNotIn("error", found, mode)
+                        ids = [str(r.get("memory_id")) for r in found.get("results") or []]
+                        self.assertFalse([i for i in ids if i != added["memory_id"]], (mode, found))
+                        if query == fact and mode != "text":  # the text index syncs in the background
+                            self.assertIn(added["memory_id"], ids, (mode, found))
+            finally:
                 if provider._pool is not None:
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
                         cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
