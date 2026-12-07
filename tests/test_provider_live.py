@@ -179,6 +179,133 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, 0)
 
+    def _session_rows(self, provider, session_id, delete=False):
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            if delete:
+                cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                conn.commit()
+            cur.execute(f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+            return sorted(str(r[0]) for r in cur.fetchall())
+
+    def test_column_widths_are_read_from_the_table(self):
+        """#77: the bootstrap reads the widths the table has, the dictionary
+        and the table's own description agree on them, a column narrower than
+        the DDL is in health(), and an id past the MEMORY_ID width is refused
+        before the INSERT. Holds on a table of any width; nothing is changed."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-widths-{marker}"
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                widths, declared = dict(provider._column_widths), provider._ddl_widths()
+                self.assertEqual(sorted(set(declared) - set(widths)), [], widths)
+
+                with provider._pool.acquire() as conn, conn.cursor() as cur:
+                    cur.execute(plugin._COLUMN_WIDTH_SQL, [provider._table])
+                    listed = {str(name): int(width) for name, width in cur.fetchall()}
+                    with patch.object(plugin, "_COLUMN_WIDTH_SQL", plugin._COLUMN_WIDTH_SQL + " AND 1 = 0"):
+                        described = provider._read_column_widths(cur)
+                if listed:  # the table is this user's own: the dictionary was the source
+                    self.assertEqual(widths, listed)
+                self.assertEqual({c: described.get(c) for c in declared}, {c: widths[c] for c in declared})
+
+                narrow = sorted(c for c, want in declared.items() if widths[c] < want)
+                reported = provider.health()["schema_warnings"]
+                self.assertEqual(sorted(c for c in declared if any(f".{c} holds " in w for w in reported)), narrow)
+
+                width = provider._id_width()
+                self.assertEqual(width, widths["MEMORY_ID"])
+                with self.assertRaises(plugin._IdTooLong) as refused:
+                    provider._insert(memory_id="w" * (width + 1), session_id=session_id, role="fact",
+                                     content=f"width probe {marker}", target="memory")
+                self.assertIn(f"holds {width}", str(refused.exception))
+                self.assertEqual(self._session_rows(provider, session_id), [])
+
+                if width >= 68:  # the id of #77 is stored where the column has room for it
+                    mid = f"verify-widths-{marker}-".ljust(68, "x")
+                    added = json.loads(provider.handle_tool_call(
+                        "oracle_add", {"content": f"The harbor relay {marker} keeps a long id.", "memory_id": mid}))
+                    self.assertEqual(added.get("memory_id"), mid, added)
+                    self.assertEqual(self._session_rows(provider, session_id), [mid])
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
+    def test_table_created_narrower_than_the_ddl(self):
+        """#77 on the table of the report: MEMORY_ID 64 and ROLE 32 where the
+        DDL declares 128 and 64. Both columns are reported at start-up, a
+        68-character id is refused before the INSERT with the limit in the
+        error, and an id of 64 is stored. The table is a scratch table this
+        test creates and drops, so it runs on a database of this machine only."""
+        import oracledb
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "smoke_db"))
+        import prepare_database
+
+        from scripts import _common as common
+
+        dsn = os.environ.get("OCI_DB_DSN", "")
+        if not prepare_database.is_local_dsn(dsn):
+            self.skipTest("creates and drops a scratch table: runs on a database of this machine only")
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-narrow-{marker}"
+        table = f"HERMES_W77_{marker}".upper()
+        plugin = common.load_plugin()
+        ddl = plugin.TABLE_DDL.format(table_name=table)
+        narrow_ddl = ddl.replace("memory_id VARCHAR2(128)", "memory_id VARCHAR2(64)").replace(
+            "role VARCHAR2(64)", "role VARCHAR2(32)")
+        self.assertIn("memory_id VARCHAR2(64) ", narrow_ddl)
+        self.assertIn("role VARCHAR2(32),", narrow_ddl)
+        settings = dict(os.environ, HERMES_ORACLE_TABLE=table)
+        admin = oracledb.connect(user=os.environ["OCI_DB_USER"], password=os.environ["OCI_DB_PASSWORD"], dsn=dsn)
+        provider, created = None, False
+        try:
+            with admin.cursor() as cur:
+                cur.execute(narrow_ddl)
+            created = True
+            with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+                provider = plugin.OracleMemoryProvider()
+                with self.assertLogs(plugin.logger, level="WARNING") as logs:
+                    provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                self.assertEqual(provider._table.upper(), table)
+                self.assertEqual((provider._column_widths["MEMORY_ID"], provider._column_widths["ROLE"]), (64, 32))
+                self.assertEqual(provider._id_width(), 64)
+                for column, have, want in (("MEMORY_ID", 64, 128), ("ROLE", 32, 64)):
+                    expected = f"column {table}.{column} holds {have} characters, narrower than the {want} "
+                    self.assertTrue(any(expected in line for line in logs.output), (column, logs.output))
+                    self.assertTrue(any(expected in w for w in provider.health()["schema_warnings"]), column)
+
+                long_id = f"verify-narrow-{marker}-".ljust(68, "x")
+                refused = provider.handle_tool_call("oracle_add", {"content": f"Relay {marker}.", "memory_id": long_id})
+                self.assertIn("memory_id must be at most 64 characters", refused)
+                self.assertIn(f"{table}.MEMORY_ID", refused)
+                self.assertNotIn("ORA-12899", refused)
+                self.assertEqual(self._session_rows(provider, session_id), [])
+
+                fits = long_id[:64]
+                added = json.loads(provider.handle_tool_call(
+                    "oracle_add", {"content": f"The harbor relay {marker} keeps a short id.", "memory_id": fits}))
+                self.assertEqual(added.get("memory_id"), fits, added)
+                self.assertEqual(self._session_rows(provider, session_id), [fits])
+                with admin.cursor() as cur:  # the column is as narrow as it was created
+                    cur.execute(plugin._COLUMN_WIDTH_SQL, [table])
+                    self.assertEqual(dict(cur.fetchall())["MEMORY_ID"], 64)
+        finally:
+            if provider is not None and provider._pool is not None:
+                provider.shutdown()
+            if created:
+                with admin.cursor() as cur:
+                    cur.execute(f"DROP TABLE {table} PURGE")
+            admin.close()
+
 
 if __name__ == "__main__":
     unittest.main()

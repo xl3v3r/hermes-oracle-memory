@@ -307,10 +307,11 @@ In enterprise environments where the database schema is managed via CI/CD migrat
 HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING
 ```
 
-When set, the provider runs no DDL at start-up. It checks that the table can be queried and looks up its indexes (`_verify_schema()`):
+When set, the provider runs no DDL at start-up. It checks that the table can be queried and looks up its indexes and column widths (`_verify_schema()`):
 
 - A text index in the `FAILED` state stops the provider with an error, because such an index rejects every write (`ORA-29861`).
 - A missing text or vector index is logged as a warning and listed under `schema_warnings` in `health()`. Search keeps working within the limits the warning names.
+- A `VARCHAR2` column narrower than the statements below declare is logged as a warning and listed under `schema_warnings` too. The provider never changes the width of a column. It keeps running, and refuses a `memory_id` longer than the table's `MEMORY_ID` column before the INSERT, with the limit in the error.
 - With `HERMES_ORACLE_SCOPE_MODE=auto` or `required`, a table without the `scope_id` column stops the provider with an error that names the `ALTER TABLE` statement to run (see "Per-user scope" in the README).
 
 Create the schema with the statements the bootstrap runs. Replace `HERMES_AGENT_MEMORY` if `HERMES_ORACLE_TABLE` names another table:
