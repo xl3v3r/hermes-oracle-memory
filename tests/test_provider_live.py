@@ -8,11 +8,13 @@ connects to a database. Every test deletes the rows it writes.
     HERMES_ORACLE_LIVE_TESTS=1 python -m pytest -q tests/test_provider_live.py
 """
 
+import contextlib
 import json
 import os
 import sys
 import tempfile
 import time
+import types
 import unittest
 import uuid
 from pathlib import Path
@@ -27,6 +29,8 @@ _SKIP = (
     "set HERMES_ORACLE_LIVE_TESTS=1 (with OCI_DB_USER, OCI_DB_PASSWORD and OCI_DB_DSN) "
     "to run against a database"
 )
+# How long a new row may take to appear in the text index (it syncs in the background).
+_TEXT_INDEX_WAIT = 60.0
 
 
 def _env_secret(key, default=None):
@@ -305,6 +309,163 @@ class TestProviderLive(unittest.TestCase):
                 with admin.cursor() as cur:
                     cur.execute(f"DROP TABLE {table} PURGE")
             admin.close()
+
+    def _search_reply(self, provider, query, mode, session_id):
+        """One oracle_search call as its JSON object; a tool error fails the test."""
+        raw = provider.handle_tool_call(
+            "oracle_search", {"query": query, "mode": mode, "top_k": 8, "session_id": session_id})
+        try:
+            return json.loads(raw)
+        except ValueError:
+            self.fail(f"oracle_search ({mode}): {raw}")
+
+    @staticmethod
+    def _reply_ids(reply):
+        return [str(r.get("memory_id")) for r in reply.get("results") or []]
+
+    @contextlib.contextmanager
+    def _row_behind_a_missing_model(self):
+        """The scene of #70 on a real database, with nothing in it changed.
+
+        A first provider, configured as the run is, stores one row under a
+        session id of its own, waits until the text index has it, and finds
+        it with a hybrid search that carries no flag. The row is stored by
+        this correctly configured provider because one with a wrong model
+        name cannot store it: its INSERT embeds in the database and is
+        refused. A second provider is then started on the same database with
+        a model name that names no model, so the server refuses every
+        statement of its that embeds.
+
+        Yields reader (the second provider), session_id, memory_id, query,
+        model (the missing name), sent (one entry per statement a search of
+        the reader sends: its cursor, its SQL, whether it embeds, and the
+        error or the row count it ended with) and drops (the connections
+        taken out of the pool meanwhile). Deletes the row afterwards.
+        """
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-fallback-{marker}"
+        model = f"HERMES_NO_MODEL_{marker}".upper()
+        query = f"harbor relay {marker}"
+        settings = dict(os.environ, HERMES_ORACLE_ONNX_MODEL=model)
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            writer, reader = plugin.OracleMemoryProvider(), plugin.OracleMemoryProvider()
+            try:
+                writer.initialize(session_id)
+                self.assertIsNotNone(writer._pool, writer._init_error)
+                added = json.loads(writer.handle_tool_call(
+                    "oracle_add", {"content": f"The harbor relay {marker} answers on both ports."}))
+                memory_id = added.get("memory_id")
+                self.assertTrue(memory_id, added)
+
+                deadline = time.monotonic() + _TEXT_INDEX_WAIT
+                while True:  # the text index syncs in the background
+                    indexed = memory_id in self._reply_ids(self._search_reply(writer, marker, "text", session_id))
+                    if indexed or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.5)
+                self.assertTrue(indexed, f"the text index did not show the row within {_TEXT_INDEX_WAIT:.0f}s")
+                # The same request with the model in place: both legs run, no flag.
+                healthy = self._search_reply(writer, query, "hybrid", session_id)
+                self.assertEqual(self._reply_ids(healthy), [memory_id], healthy)
+                self.assertNotIn("degraded", healthy)
+
+                with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+                    reader.initialize(session_id)
+                self.assertIsNotNone(reader._pool, reader._init_error)
+                self.assertEqual(reader._onnx_model, model)
+                # The start-up scan for rows without an embedding ran once for this
+                # pool, through the first provider: the reader's missing model is
+                # never asked to embed a stored row.
+                self.assertIsNone(reader._backfill_scan_thread)
+                self.assertFalse(reader._onnx_in_cooldown())
+
+                sent, drops = [], []
+                fetch_rows, pool = reader._fetch_rows, reader._pool
+                drop = pool.drop
+
+                def recording_fetch(cur, sql, binds, max_rows=None):
+                    entry = {"cursor": cur, "sql": sql, "embeds": "VECTOR_EMBEDDING(" in sql}
+                    sent.append(entry)
+                    try:
+                        rows = fetch_rows(cur, sql, binds, max_rows=max_rows)
+                    except Exception as e:
+                        entry["error"] = str(e)
+                        raise
+                    entry["rows"] = len(rows)
+                    return rows
+
+                def recording_drop(conn, *args, **kwargs):
+                    drops.append(conn)
+                    return drop(conn, *args, **kwargs)
+
+                with patch.object(reader, "_fetch_rows", recording_fetch), patch.object(pool, "drop", recording_drop):
+                    yield types.SimpleNamespace(
+                        reader=reader, session_id=session_id, memory_id=memory_id, query=query, model=model,
+                        sent=sent, drops=drops,
+                    )
+            finally:
+                if reader._pool is not None:
+                    reader.shutdown()
+                if writer._pool is not None:
+                    left = self._session_rows(writer, session_id, delete=True)
+                    writer.shutdown()
+                    self.assertEqual(left, [])
+
+    def test_refused_embedding_is_answered_by_the_text_leg_in_the_same_call(self):
+        """#70 against a real server: the fused statement of a hybrid search
+        is refused (the model it names does not exist, ORA-40284), and the
+        text-only statement then runs on the same cursor and returns the row,
+        flagged. The fused statement is sent once, no pooled connection is
+        dropped, and the cooldown starts. The row is stored by a second,
+        correctly configured provider (see _row_behind_a_missing_model)."""
+        with self._row_behind_a_missing_model() as scene:
+            reply = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
+            self.assertEqual(self._reply_ids(reply), [scene.memory_id], reply)
+            self.assertEqual(reply.get("count"), 1, reply)
+            self.assertEqual(
+                reply.get("degraded"),
+                {"not_run": "vector", "reason": "embedding_error", "code": "ORA-40284", "answered_by": "text"},
+                reply,
+            )
+            outcomes = [(e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent]
+            self.assertEqual(len(scene.sent), 2, outcomes)
+            fused, text = scene.sent
+            # The fused statement: both legs, refused by the server.
+            self.assertIn(f"VECTOR_EMBEDDING({scene.model} USING :qv AS DATA)", fused["sql"])
+            self.assertIn("CONTAINS(content, :q, 1) > 0", fused["sql"])
+            self.assertIn("ORA-40284", fused.get("error", ""), outcomes)
+            # The text leg alone, on the cursor the refusal came back on.
+            self.assertFalse(text["embeds"], outcomes)
+            self.assertIn("CONTAINS(content, :q, 1) > 0", text["sql"])
+            self.assertIs(text["cursor"], fused["cursor"])
+            self.assertEqual(text.get("rows"), 1, outcomes)
+            self.assertEqual(scene.drops, [])
+            self.assertTrue(scene.reader._onnx_in_cooldown())
+
+    def test_search_after_a_refused_embedding_is_flagged_as_cooldown(self):
+        """#70, the call after the refusal: inside the cooldown a hybrid
+        search on the same provider sends the text-only statement and nothing
+        that embeds, and returns the row flagged with the reason "cooldown".
+        The row is stored by a second, correctly configured provider (see
+        _row_behind_a_missing_model)."""
+        with self._row_behind_a_missing_model() as scene:
+            refused = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
+            self.assertEqual((refused.get("degraded") or {}).get("reason"), "embedding_error", refused)
+            self.assertTrue(scene.reader._onnx_in_cooldown())
+            del scene.sent[:]
+
+            reply = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
+            self.assertEqual(self._reply_ids(reply), [scene.memory_id], reply)
+            self.assertEqual(reply.get("count"), 1, reply)
+            self.assertEqual(reply.get("degraded"), {"not_run": "vector", "reason": "cooldown", "answered_by": "text"}, reply)
+            outcomes = [(e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent]
+            self.assertEqual(outcomes, [(False, 1)])
+            self.assertIn("CONTAINS(content, :q, 1) > 0", scene.sent[0]["sql"])
+            self.assertEqual(scene.drops, [])
+            self.assertTrue(scene.reader._onnx_in_cooldown())
 
 
 if __name__ == "__main__":
