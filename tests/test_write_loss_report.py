@@ -5,7 +5,8 @@ Follow-up to #40/#42. Three paths failed with no WARNING and no count:
 1. a turn row or a session-end note on a provider without a pool (start-up
    failed, or already shut down);
 2. the built-in memory mirror (one attempt on the caller's thread, logged at
-   DEBUG; a silent return without a pool);
+   DEBUG; a silent return without a pool). It is queued for the background
+   writer now and reported after that writer's retries;
 3. a skill event whose skill roots cannot be resolved, and a skill-usage row
    that fails to build.
 
@@ -18,6 +19,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -71,6 +73,16 @@ def _drain(p):
     worker = p._write_worker
     if worker is not None:
         worker.join(10)
+
+
+def _settle(p):
+    """Wait until the background writer has finished its queue, then stop
+    it. Unlike _drain alone, the stop is not set while a retry ladder runs."""
+    deadline = time.monotonic() + 10
+    while p._write_queue.unfinished_tasks and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert not p._write_queue.unfinished_tasks, "the background writer did not finish its queue"
+    _drain(p)
 
 
 def _messages(cm):
@@ -209,8 +221,9 @@ class TestCaptureWithoutPool(unittest.TestCase):
 
 
 class TestMemoryMirrorLoss(unittest.TestCase):
-    """Path 2: the built-in memory mirror. Still one attempt on the caller's
-    thread; a failure is a WARNING with the row kind and is counted."""
+    """Path 2: the built-in memory mirror. It runs on the background writer
+    with that writer's retry ladder; a write that still fails is a WARNING
+    with the row kind and is counted."""
 
     def test_failed_insert_is_a_warning_with_the_row_kind_and_is_counted(self):
         p = _pooled()
@@ -221,8 +234,10 @@ class TestMemoryMirrorLoss(unittest.TestCase):
             raise RuntimeError("DPY-4005: timed out waiting for the connection pool\nHelp: see the manual")
 
         with patch.object(p, "_insert", side_effect=fail), \
+                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
                 self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.on_memory_write("add", "memory", "user prefers metric units")
+            _settle(p)
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1)
         self.assertIn("oracle memory mirror failed", msgs[0])
@@ -234,7 +249,10 @@ class TestMemoryMirrorLoss(unittest.TestCase):
         self.assertIn("session=sess-1", msgs[0])
         self.assertNotIn("Help:", msgs[0])  # the error's first line only
         self.assertNotIn("metric units", msgs[0])  # never the row content
-        self.assertEqual(threads, [threading.get_ident()])  # one attempt, caller's thread
+        # Every attempt of the ladder, none of them on the caller's thread.
+        self.assertEqual(len(threads), oracle_plugin._BG_INSERT_ATTEMPTS)
+        self.assertEqual(len(set(threads)), 1)
+        self.assertNotIn(threading.get_ident(), threads)
         h = p.health()
         self.assertEqual(h["write_failures"], 1)
         self.assertEqual(h["write_drops"], ZERO)
@@ -242,10 +260,13 @@ class TestMemoryMirrorLoss(unittest.TestCase):
     def test_failed_delete_of_the_previous_mirror_is_reported_and_counted(self):
         p = _pooled()
         with patch.object(p, "_insert") as ins, \
-                patch.object(p, "_delete_memory_mirror", side_effect=RuntimeError("ORA-03113: end-of-file")), \
+                patch.object(p, "_delete_memory_mirror", side_effect=RuntimeError("ORA-03113: end-of-file")) as dele, \
+                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
                 self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.on_memory_write("replace", "user", "likes green tea", {"previous_content": "likes black tea"})
-        ins.assert_called_once()  # the new entry was mirrored; the old one stays
+            _settle(p)
+        ins.assert_called_once()  # the new entry was mirrored, once; the old one stays
+        self.assertEqual(dele.call_count, oracle_plugin._BG_INSERT_ATTEMPTS)
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1)
         self.assertIn("oracle memory mirror failed", msgs[0])
@@ -259,9 +280,11 @@ class TestMemoryMirrorLoss(unittest.TestCase):
     def test_every_failed_mirror_write_warns_and_is_counted(self):
         p = _pooled()
         with patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")), \
+                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
                 self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.on_memory_write("add", "memory", "first entry")
             p.on_memory_write("add", "memory", "second entry")
+            _settle(p)
         self.assertEqual(len(cm.records), 2)
         self.assertEqual(p.health()["write_failures"], 2)
 
@@ -314,6 +337,7 @@ class TestMemoryMirrorLoss(unittest.TestCase):
             p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
             p.on_memory_write("remove", "user", "", {"previous_content": "gone"})
             p.on_memory_write("remove", "memory", "", {"old_text": "gone"})  # old mirror kept, by design
+            _settle(p)
         self.assertEqual(ins.call_count, 2)
         h = p.health()
         self.assertEqual(h["write_failures"], 0)

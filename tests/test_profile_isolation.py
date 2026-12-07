@@ -289,6 +289,10 @@ class TestMirrorKeepsBareHostId(unittest.TestCase):
                     patch.dict(sys.modules, {"hermes_constants": None}), \
                     patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True):
                 p.on_memory_write("add", "memory", "likes tea", {"tool_name": "memory"})
+        # Written by the background writer (#64), outside the profile's
+        # environment: the host id is the one read when the hook was called.
+        p._write_queue.join()
+        p._write_stop.set()
         kw = p._insert.call_args.kwargs
         self.assertEqual(kw["metadata"]["kind"], "builtin")
         self.assertEqual(kw["metadata"]["host"], "testhost")  # bare, not testhost-work

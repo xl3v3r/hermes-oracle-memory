@@ -6,6 +6,7 @@ case-insensitive tag matching. Fully mocked; no database."""
 import json
 import os
 import sys
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -154,8 +155,18 @@ class TestMemoryMirror(unittest.TestCase):
         self.p, self.conn, self.cur = _provider()
         self.p._insert = MagicMock()
 
+    def _written(self):
+        """The mirror is written by the background writer (#64): wait until
+        it has finished its queue, then tell it to stop."""
+        deadline = time.monotonic() + 10
+        while self.p._write_queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(self.p._write_queue.unfinished_tasks, 0)
+        self.p._write_stop.set()
+
     def test_add(self):
         self.p.on_memory_write("add", "user", "likes tea", {"tool_name": "memory"})
+        self._written()
         kw = self.p._insert.call_args.kwargs
         self.assertEqual(kw["content"], "likes tea")
         self.assertEqual(kw["target"], "user")
@@ -168,6 +179,7 @@ class TestMemoryMirror(unittest.TestCase):
         self.p._insert.side_effect = lambda **kw: order.append("insert")
         self.cur.execute.side_effect = lambda *a, **k: order.append("delete")
         self.p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
+        self._written()
         self.assertEqual(order, ["insert", "delete"])
         self.assertNotIn("previous_content", self.p._insert.call_args.kwargs["metadata"])
         sql, binds = self.cur.execute.call_args[0]
@@ -179,19 +191,28 @@ class TestMemoryMirror(unittest.TestCase):
 
     def test_remove_deletes_only(self):
         self.p.on_memory_write("remove", "user", "", {"previous_content": "gone"})
+        self._written()
         self.p._insert.assert_not_called()
         self.assertEqual(self.cur.execute.call_args[0][1]["c"], "gone")
 
     def test_without_previous_content_nothing_is_deleted(self):
         self.p.on_memory_write("remove", "memory", "", {"old_text": "gone"})
         self.p.on_memory_write("replace", "memory", "new", {})
+        self._written()
         self.cur.execute.assert_not_called()
         self.p._insert.assert_called_once()  # the replacement itself is still mirrored
 
     def test_failed_insert_keeps_previous_mirror(self):
         self.p._insert.side_effect = RuntimeError("ORA-03113")
-        self.p.on_memory_write("replace", "memory", "new", {"previous_content": "old"})
-        self.cur.execute.assert_not_called()
+        self.cur.fetchone.return_value = None  # the new row is not in the table
+        with patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            self.p.on_memory_write("replace", "memory", "new", {"previous_content": "old"})
+            self._written()
+        self.assertEqual(self.p._insert.call_count, oracle_plugin._BG_INSERT_ATTEMPTS)
+        statements = [c[0][0] for c in self.cur.execute.call_args_list]
+        self.assertEqual([s for s in statements if "DELETE" in s], [])  # the previous mirror is kept
+        self.conn.commit.assert_not_called()
 
 
 if __name__ == "__main__":

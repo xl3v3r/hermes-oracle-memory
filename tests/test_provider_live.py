@@ -467,6 +467,69 @@ class TestProviderLive(unittest.TestCase):
             self.assertEqual(scene.drops, [])
             self.assertTrue(scene.reader._onnx_in_cooldown())
 
+    def test_memory_mirror_is_written_by_the_background_writer_in_order(self):
+        """#64 on a real database: a write of the built-in memory tool is
+        mirrored by the background writer. An add stores one embedded md_ row
+        under the session; an add followed at once by its remove ends with
+        the row gone; a replace leaves the new entry and removes the previous
+        one; a remove empties the mirror. Nothing is counted as lost, and a
+        tool reply carries no write-loss note. Every row is written under
+        this test's own session id and its own text."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-mirror-{marker}"
+        first = f"The harbor relay {marker} keeps its log for thirty days."
+        second = f"The harbor relay {marker} keeps its log for ninety days."
+        brief = f"The harbor relay {marker} is restarted on Mondays."
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+
+                def mirrored():
+                    """The session's rows once the writer has finished its
+                    queue: text -> (id prefix, role, target, has embedding)."""
+                    deadline = time.monotonic() + 60
+                    while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT content_txt, memory_id, role, target, CASE WHEN embedding IS NULL THEN 0 ELSE 1 END "  # nosec B608
+                            f"FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )
+                        return {str(text): (str(mid)[:3], role, target, has_vec) for text, mid, role, target, has_vec in cur.fetchall()}
+
+                row = ("md_", "fact", "memory", 1)
+                provider.on_memory_write("add", "memory", first, {"tool_name": "memory"})
+                self.assertEqual(mirrored(), {first: row})
+
+                # Queued one behind the other, with no wait in between.
+                provider.on_memory_write("add", "memory", brief)
+                provider.on_memory_write("remove", "memory", "", {"previous_content": brief})
+                self.assertEqual(mirrored(), {first: row})
+
+                provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                self.assertEqual(mirrored(), {second: row})
+
+                provider.on_memory_write("remove", "memory", "", {"previous_content": second})
+                self.assertEqual(mirrored(), {})
+
+                health = provider.health()
+                self.assertEqual(health.get("write_failures"), 0)
+                self.assertEqual(health.get("write_drops"), {"background": 0, "lifecycle": 0})
+                reply = json.loads(provider.handle_tool_call("oracle_get", {"session_id": session_id}))
+                self.assertNotIn("write_loss", reply)
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
 
 if __name__ == "__main__":
     unittest.main()
