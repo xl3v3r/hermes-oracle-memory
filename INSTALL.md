@@ -248,6 +248,7 @@ python3 scripts/reembed_embeddings.py --mode reembed    # rewrite every row (aft
 (Export the `OCI_*` settings first, or add `--env-file <path to the env file>`; no script reads the Hermes env file on its own.)
 
 - The provider embeds rows as it writes them and backfills the rare row it had to store without an embedding, so `--mode nulls` is needed only after an import that bypassed the provider, or after a long model outage.
+- The turn, session and skill-use rows the provider writes without a tool call (`HERMES_ORACLE_CAPTURE`) have no embedding on purpose, since no search reads them. `--mode nulls` and `--mode reembed` leave them as they are, and the audit counts them apart.
 - `--workers` sets the number of database sessions (default 3). `--mode nulls` always runs on one.
 - `--checkpoint <file> --resume` makes a long run resumable.
 - `scripts/audit_embeddings.py` is a quick read-only check for cron: one line when everything is on the expected model.

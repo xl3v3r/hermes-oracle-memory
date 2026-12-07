@@ -1568,7 +1568,9 @@ _WEIGHT_TELEMETRY = _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, 
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
 # The rows the provider writes on its own, without a tool call: one per turn,
 # one per ended session, one per skill use. No search returns them (_JUNK);
-# oracle_get reads them by id, session or tag.
+# oracle_get reads them by id, session or tag. They are stored without an
+# embedding (#28): one that no search reads would cost an in-database
+# inference and a vector-index entry per row.
 _CAPTURE_KINDS = ("turn", "session", "skill_usage")
 _CAPTURE_DEFAULT = frozenset({"turn", "session"})
 
@@ -3382,12 +3384,15 @@ class OracleMemoryProvider(MemoryProvider):
         content: str,
         target: str,
         metadata: dict[str, Any],
+        embed: bool = True,
     ) -> None:
         """Enqueue a write for the single background writer thread.
 
         Replaces the previous thread-per-write approach, which spawned a new
         daemon thread (and a new pooled connection) for every turn and
         contended on a small session pool.
+
+        embed=False stores the row without an embedding (see _insert).
         """
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
@@ -3405,6 +3410,7 @@ class OracleMemoryProvider(MemoryProvider):
                     content=content,
                     target=target,
                     metadata=metadata,
+                    embed=embed,
                 )
                 return
             reason = "provider shut down" if self._initialized else "provider not initialized"
@@ -3423,6 +3429,7 @@ class OracleMemoryProvider(MemoryProvider):
                 "content": content,
                 "target": target,
                 "metadata": metadata,
+                "embed": embed,
             }
         )
         self._ensure_write_worker()
@@ -3928,9 +3935,18 @@ class OracleMemoryProvider(MemoryProvider):
         content: str,
         target: str,
         metadata: dict | None = None,
+        embed: bool = True,
     ) -> None:
         """Insert one row and commit. A duplicate memory_id raises the
-        database error (ORA-00001) unchanged."""
+        database error (ORA-00001) unchanged.
+
+        embed=False stores the row with a NULL embedding and leaves it that
+        way: no in-database inference, no vector-index entry, no backfill. It
+        is for the rows no search reads (#28: the turn, session and skill-use
+        rows the provider writes on its own); oracle_get reads them by id,
+        session or tag. The model is not consulted, so the ONNX cooldown and
+        its fallbacks do not apply, and an error is raised to the caller as
+        it is."""
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
 
@@ -3946,6 +3962,12 @@ class OracleMemoryProvider(MemoryProvider):
             "memory_id": memory_id, "session_id": session_id, "role": role,
             "content": content, "target": target, "metadata": metadata,
         }
+        if not embed:
+            run(
+                self._insert_sql(embed=False, row_columns=False),
+                [self._insert_binds(row, embed_chars=None, row_columns=False)],
+            )
+            return
         pending = self._insert_rows([row], run, what="insert", row_columns=False, raise_duplicate=True)
         for mid, text in pending:
             self._queue_embed_backfill(mid, text)
@@ -5232,6 +5254,7 @@ class OracleMemoryProvider(MemoryProvider):
             content=blob,
             target="memory",
             metadata={"kind": "turn"},
+            embed=False,
         )
 
     def on_memory_write(
@@ -5324,6 +5347,7 @@ class OracleMemoryProvider(MemoryProvider):
                 content=f"Session close notes: {sample[:1500]}",
                 target="memory",
                 metadata={"kind": "session_end"},
+                embed=False,
             )
         except Exception as e:
             logger.debug("oracle on_session_end failed: %s", e)
@@ -5612,6 +5636,7 @@ class OracleMemoryProvider(MemoryProvider):
                         "skill": skill_name,
                         "action": action,
                     },
+                    embed=False,
                 )
             except Exception as exc:
                 logger.debug("oracle on_skill_lifecycle usage log failed: %s", exc)

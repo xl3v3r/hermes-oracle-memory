@@ -94,7 +94,7 @@ The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` name
 
 - The value is a list (`turn,session`), `all` or `none`. A name that is not a kind is ignored with a warning in the log.
 - No search and no recall returns these rows. `oracle_get` reads them by `memory_id`, `session_id` or tag.
-- Each row is embedded like any other, so each costs one in-database inference.
+- These rows are stored without an embedding: no search reads them, so they cost no in-database inference and no vector-index entry. `scripts/audit_embeddings.py` counts them apart and `scripts/reembed_embeddings.py` leaves them as they are.
 - A user-scoped session writes none of them, whatever the setting.
 - The setting stops new rows only. Rows already stored stay.
 
