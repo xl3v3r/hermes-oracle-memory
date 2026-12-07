@@ -1,6 +1,6 @@
 # Hermes Agent — Oracle 26ai Memory Provider
 
-![Version](https://img.shields.io/badge/version-1.1.301-blue.svg)
+![Version](https://img.shields.io/badge/version-1.1.302-blue.svg)
 ![License](https://img.shields.io/badge/license-BUSL--1.1-orange.svg)
 
 A high-performance external memory provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), backed by **Oracle Autonomous AI Database 26ai**. It gives the agent durable, cross-session memory with fused **vector + full-text hybrid recall**, in-database ONNX embeddings, background persistence, and a **shared fleet-wide skill corpus**.
@@ -217,8 +217,7 @@ Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and
 `write_file` / `patch` writes to `MEMORY.md` and `USER.md`, and a `pre_llm_call`
 hook injects the memory rules on the first turn when the block was withheld.
-See [RELEASE_NOTES_1.1.301.md](RELEASE_NOTES_1.1.301.md) and
-[POSTMORTEM.md](POSTMORTEM.md).
+See [POSTMORTEM.md](POSTMORTEM.md).
 
 ### Duplicates on `oracle_add`
 
@@ -392,7 +391,7 @@ ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.
 
 ## Release history
 
-The current release is v1.1.301. [CHANGELOG.md](CHANGELOG.md) lists the changes of every release; [RELEASE_NOTES_1.1.301.md](RELEASE_NOTES_1.1.301.md) has the upgrade notes for the current one.
+The current release is v1.1.302. [CHANGELOG.md](CHANGELOG.md) lists the changes of every release; [RELEASE_NOTES_1.1.302.md](RELEASE_NOTES_1.1.302.md) has the upgrade notes for the current one.
 
 ## Contributing
 

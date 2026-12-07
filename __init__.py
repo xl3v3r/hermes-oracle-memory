@@ -39,7 +39,7 @@ except ImportError:  # older Hermes
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.1.301"
+__version__ = "1.1.302"
 
 VECTOR_INDEX_DDL = (
     "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
