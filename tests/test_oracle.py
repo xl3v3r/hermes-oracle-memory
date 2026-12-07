@@ -2433,12 +2433,13 @@ class TestOraclePlugin(unittest.TestCase):
             # read-only: a test must never delete files from the checkout
             self.assertFalse((repo_dir / old_name).exists(), old_name)
 
-        # 8. Git tag v1.1.301 points to master commit if tag file exists
-        tag_file = repo_dir / ".git" / "refs" / "tags" / "v1.1.301"
-        if tag_file.is_file():
-            master_file = repo_dir / ".git" / "refs" / "heads" / "master"
-            if master_file.is_file():
-                self.assertEqual(tag_file.read_text(encoding="utf-8").strip(), master_file.read_text(encoding="utf-8").strip())
+        # 8. Git tag v1.1.301, where this clone has it, lies on master's line.
+        # Right after the release the two are one commit; later merges move
+        # master on, which is no drift. git resolves both (packed refs, linked
+        # worktrees), and only a tag off master's line fails (#51).
+        self.assertNotEqual(
+            tests.conftest.release_tag_state(repo_dir, "v1.1.301"), "diverged",
+            "tag v1.1.301 is not on the local master's line")
 
         # 9. Plugin install-metadata revision matches the published tag.
         # Hermes records a fresh install's revision as the 40-char commit SHA, and

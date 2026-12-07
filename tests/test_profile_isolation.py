@@ -162,7 +162,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
             cur.rowcount = 0
             with patch("pathlib.Path.home", return_value=home), \
                     patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(beta))), \
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(beta)), clear=True), \
                     patch.object(p, "_insert_many", return_value=[]) as ins:
                 p.on_skill_lifecycle("edited", "dual")
                 for t in list(p._sync_threads):
@@ -185,7 +185,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
             cur.fetchone.return_value = None
             with patch("pathlib.Path.home", return_value=home), \
                     patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost")), \
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost"), clear=True), \
                     patch.object(p, "_insert_many", return_value=[]) as ins:
                 p.on_skill_lifecycle("created", "dual")
                 for t in list(p._sync_threads):
@@ -208,7 +208,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
             env["HERMES_HOME"] = str(hermes_home)
         with patch("pathlib.Path.home", return_value=home), \
                 patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.dict(os.environ, env):
+                patch.dict(os.environ, env, clear=True):
             p.on_skill_lifecycle("archived", "dual")
             for t in list(p._sync_threads):
                 t.join(5)
@@ -245,7 +245,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
             prof.mkdir(parents=True)
             with patch("pathlib.Path.home", return_value=root), \
                     patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof))), \
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True), \
                     patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]), \
                     patch.object(p, "_skill_ingest_once", side_effect=lambda n, r, h: seen.append(h)):
                 p.on_skill_lifecycle("edited", "sk")
@@ -287,7 +287,7 @@ class TestMirrorKeepsBareHostId(unittest.TestCase):
             prof.mkdir(parents=True)
             with patch("pathlib.Path.home", return_value=root), \
                     patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof))):
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True):
                 p.on_memory_write("add", "memory", "likes tea", {"tool_name": "memory"})
         kw = p._insert.call_args.kwargs
         self.assertEqual(kw["metadata"]["kind"], "builtin")
@@ -301,7 +301,7 @@ class TestMirrorKeepsBareHostId(unittest.TestCase):
             prof.mkdir(parents=True)
             with patch("pathlib.Path.home", return_value=root), \
                     patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof))):
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True):
                 n = p._delete_memory_mirror("memory", "old entry")
         sql, binds = cur.execute.call_args[0]
         self.assertIn("md\\_%", sql)
@@ -320,7 +320,7 @@ class TestRelabelPlans(unittest.TestCase):
             root = self._root(td, names=("work",))
             prof = root / "profiles" / "work"
             with patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof))), \
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True), \
                     patch("pathlib.Path.home", return_value=root):
                 plans = ss.build_relabel_plans(["work"])
                 self.assertEqual(plans[0]["new_host"], oracle_plugin.get_host_id())
@@ -331,7 +331,7 @@ class TestRelabelPlans(unittest.TestCase):
     def test_explicit_host_id_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = self._root(td, names=("work",))
-            with patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOST_ID="Box-1")):
+            with patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOST_ID="Box-1"), clear=True):
                 with self.assertRaises(RuntimeError):
                     ss.build_relabel_plans(["work"])
 
@@ -339,7 +339,7 @@ class TestRelabelPlans(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = self._root(td, names=("work",))
             with patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root))):
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root)), clear=True):
                 with self.assertRaises(RuntimeError):
                     ss.build_relabel_plans(["work", "work"])
 
@@ -347,7 +347,7 @@ class TestRelabelPlans(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = self._root(td, names=("work",))
             with patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root))):
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root)), clear=True):
                 with self.assertRaises(ValueError):
                     ss.profile_own_roots("Work")  # uppercase is not a Hermes profile id
                 with self.assertRaises(ValueError):
@@ -366,7 +366,7 @@ class TestRelabelPlans(unittest.TestCase):
             beta.mkdir(parents=True)
             _link_in_tmp(beta / "skills", real)
             with patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root))):
+                    patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(root)), clear=True):
                 roots = ss.profile_own_roots("beta")
             self.assertEqual(roots, [beta / "skills"])  # lexical, not resolved to <real>
             self.assertTrue(roots[0].is_symlink())

@@ -106,6 +106,49 @@ _INHERITED_HERMES_HOME = getattr(_run_state, "inherited_hermes_home")
 
 
 # ---------------------------------------------------------------------------
+# The suite runs in the same environment on every host (#51). A configured
+# Hermes host exports its deployment's settings (HERMES_HOST_ID,
+# HERMES_ORACLE_OPTIONAL_RULES, ...) and often cloud CLI credentials (OCI_*);
+# the provider reads the first kind, and a test that asserts a default would
+# see the deployment's value instead. So every HERMES_* and OCI_* variable,
+# and the two other names the provider reads (TNS_ADMIN, HOSTNAME), is dropped:
+#
+# - once here, before the plugin is imported, because it reads some settings
+#   at import time (HERMES_ORACLE_OPTIONAL_RULES, HERMES_ORACLE_RANKING, ...);
+# - again around each test (the autouse fixture at the end of this file), so
+#   a variable one test leaves behind is never handed to the next.
+#
+# A test that needs one of them sets it itself, after the fixture has run.
+# The switches of the test run are kept, and the opt-in live run keeps its
+# whole environment: it is started on purpose, with the settings it needs.
+# ---------------------------------------------------------------------------
+_AMBIENT_PREFIXES = ("HERMES_", "OCI_")
+_AMBIENT_NAMES = ("TNS_ADMIN", "HOSTNAME")
+_RUN_SWITCHES = ("HERMES_ORACLE_LIVE_TESTS", "HERMES_ORACLE_DRIFT_DIR")
+
+
+def is_ambient_setting(name):
+    """True for a variable the suite must not inherit from the calling shell."""
+    if name in _RUN_SWITCHES:
+        return False
+    return name.startswith(_AMBIENT_PREFIXES) or name in _AMBIENT_NAMES
+
+
+def strip_ambient_env():
+    """Remove the ambient settings from os.environ and return what was removed
+    (name -> value), so the caller can put it back. Nothing on a live run."""
+    if _LIVE_TESTS:
+        return {}
+    removed = {name: value for name, value in _os.environ.items() if is_ambient_setting(name)}
+    for name in removed:
+        del _os.environ[name]
+    return removed
+
+
+strip_ambient_env()
+
+
+# ---------------------------------------------------------------------------
 # Runtime link guard: while the suite runs, os.symlink and os.link (and so
 # Path.symlink_to / Path.hardlink_to, which call them) refuse a link whose
 # location or target lies outside the temp dir. No test can link into the
@@ -200,6 +243,62 @@ _install_link_guard()
 
 
 # ---------------------------------------------------------------------------
+# Where a release tag stands relative to the local master, asked of git (#51).
+# Reading .git/refs/... files misses packed refs and linked worktrees, and a
+# master that moved on after the release is no defect of the release.
+# ---------------------------------------------------------------------------
+import subprocess as _subprocess
+
+
+def release_tag_state(repo_dir, tag, branch="master"):
+    """One of:
+
+    - ``"unknown"``: the clone lacks the tag or the branch, is not a git
+      checkout, or git is missing; or the commits differ in a shallow clone,
+      whose history cannot show which came first.
+    - ``"same"``: the tag is the branch's commit (a clone made right after the
+      release).
+    - ``"branch-ahead"``: the branch has moved on from the tag (later merges).
+    - ``"branch-behind"``: the local branch is older than the tag (not pulled).
+    - ``"diverged"``: the tag is not on the branch's line at all.
+    """
+    env = {k: v for k, v in _os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        try:
+            return _subprocess.run(
+                ["git", "-C", str(repo_dir), *args],
+                capture_output=True, text=True, timeout=60, check=False, env=env,
+            )
+        except (OSError, _subprocess.SubprocessError):
+            return None
+
+    def commit(ref):
+        proc = git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        out = proc.stdout.strip() if proc is not None and proc.returncode == 0 else ""
+        return out if len(out) >= 40 else ""
+
+    def is_ancestor(older, newer):
+        proc = git("merge-base", "--is-ancestor", older, newer)
+        return None if proc is None or proc.returncode not in (0, 1) else proc.returncode == 0
+
+    tag_commit, branch_commit = commit(f"refs/tags/{tag}"), commit(f"refs/heads/{branch}")
+    if not tag_commit or not branch_commit:
+        return "unknown"
+    if tag_commit == branch_commit:
+        return "same"
+    shallow = git("rev-parse", "--is-shallow-repository")
+    if shallow is None or shallow.stdout.strip() != "false":
+        return "unknown"
+    ahead, behind = is_ancestor(tag_commit, branch_commit), is_ancestor(branch_commit, tag_commit)
+    if ahead is None or behind is None:
+        return "unknown"
+    if ahead:
+        return "branch-ahead"
+    return "branch-behind" if behind else "diverged"
+
+
+# ---------------------------------------------------------------------------
 # Session pools are shared process-wide, keyed by configuration (#28), and most
 # tests initialize a provider on a mocked driver with the same few settings.
 # Every test starts from an empty registry, so a pool (or a recorded schema
@@ -214,3 +313,17 @@ def _empty_pool_registry():
     if reset is not None:
         reset()
     yield
+
+
+# ---------------------------------------------------------------------------
+# No test inherits an ambient setting (#51; see strip_ambient_env above). What
+# is in os.environ when a test starts was put there by an earlier test, a
+# module at import or a setUpClass: it is taken out for the test and put back
+# afterwards, and what the test itself left behind is dropped.
+# ---------------------------------------------------------------------------
+@_pytest.fixture(autouse=True)
+def _no_ambient_env():
+    removed = strip_ambient_env()
+    yield
+    strip_ambient_env()
+    _os.environ.update(removed)
