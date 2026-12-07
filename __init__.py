@@ -458,6 +458,7 @@ _ONNX_RETRY_AFTER_SECS = 60.0
 _ONNX_TRANSIENT_PREFIXES = (
     "ORA-01013",  # user specified cancel / statement canceled
     "ORA-04031",  # insufficient PGA memory
+    "ORA-04036",  # PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT
     "ORA-10859",  # connection load too high
     "ORA-12801",  # parallel server: not enough memory
     "ORA-12826",  # slave: out of memory area
@@ -1327,10 +1328,36 @@ _SKILL_ROW_READONLY = (
 )
 
 
-def _search_tool_payload(rows: list[dict[str, Any]]) -> dict[str, Any]:
+class _SearchRows(list):
+    """The rows of one search. ``degraded`` is None, or says why a hybrid
+    request was answered without its vector leg (see _degraded_note); the
+    tool reply and the recall log pass it on (#70)."""
+
+    def __init__(self, rows: Any = (), degraded: dict[str, Any] | None = None) -> None:
+        super().__init__(rows)
+        self.degraded = degraded
+
+
+def _degraded_note(reason: str, err: Any = None, *, text_leg_ran: bool = True) -> dict[str, Any]:
+    """The ``degraded`` field of a search reply: a hybrid request whose
+    vector leg did not run. *reason* is the class: "embedding_error" (the
+    database failed the embedding in this call), "cooldown" (an earlier
+    failure paused embedding) or "index_snapshot" (the ORA-51815 retries are
+    used up). Of *err* only the ORA code is kept: the reply goes to the
+    model, and an error text can name hosts, users and services."""
+    note: dict[str, Any] = {"not_run": "vector", "reason": reason}
+    code = _ORA_CODE_RE.search(str(err)) if err is not None else None
+    if code:
+        note["code"] = code.group(0)
+    note["answered_by"] = "text" if text_leg_ran else "none"
+    return note
+
+
+def _search_tool_payload(rows: list[dict[str, Any]], degraded: dict[str, Any] | None = None) -> dict[str, Any]:
     """oracle_search result: each row's content is cut to
     _SEARCH_CONTENT_MAX_CHARS (flagged, with its full length) and internal
-    ranking fields are dropped."""
+    ranking fields are dropped. *degraded* (see _degraded_note) is passed on
+    when the rows are the text leg's alone."""
     out_rows = []
     cut = False
     for r in rows:
@@ -1347,6 +1374,8 @@ def _search_tool_payload(rows: list[dict[str, Any]]) -> dict[str, Any]:
     payload: dict[str, Any] = {"results": out_rows, "count": len(out_rows)}
     if cut:
         payload["note"] = "Some contents were cut; oracle_get(memory_id=...) returns the full text."
+    if degraded:
+        payload["degraded"] = degraded
     return payload
 
 
@@ -4846,10 +4875,16 @@ class OracleMemoryProvider(MemoryProvider):
             # optional rerank after them.
             return sorted(fused, key=lambda x: x["score"], reverse=True)
 
+        def text_only(rows: list, reason: str, err: Any = None, *, ran: bool = True) -> _SearchRows:
+            """A hybrid request answered without its vector leg (#70): the
+            text leg's rows with the reason attached, so the reply says so.
+            ran=False: the text leg did not run either."""
+            return _SearchRows(rows, _degraded_note(reason, err, text_leg_ran=ran))
+
         legs: list = []
         if self._onnx_in_cooldown():
             if not contains_q:
-                return []
+                return text_only([], "cooldown", ran=False)
             logger.info("ONNX model is in cooldown; executing text search for hybrid query")
             try:
                 sql, binds = self._build_text_search_sql(
@@ -4870,7 +4905,7 @@ class OracleMemoryProvider(MemoryProvider):
                         f"oracle_search hybrid text query timed out after {timeout_s:.0f}s: {e}"
                     ) from e
                 raise
-            return ranked(legs)
+            return text_only(ranked(legs), "cooldown")
 
         if not self._onnx_model:
             raise RuntimeError(
@@ -4891,6 +4926,7 @@ class OracleMemoryProvider(MemoryProvider):
             max_rows = fetch_k
 
         degraded_to_text = False
+        embed_err: Exception | None = None  # set when an embedding-side error sent the call to the text leg
         for attempt in range(_51815_RETRIES):
             try:
                 legs = self._fetch_rows_attempt(cur, fused_sql, fused_binds, attempt, max_rows=max_rows)
@@ -4968,6 +5004,19 @@ class OracleMemoryProvider(MemoryProvider):
                             ) from vec_err
                     if vec_fallback_done or degraded_to_text:
                         break
+                elif contains_q and _is_onnx_model_failure(e):
+                    # #70: the database failed the embedding, not the session
+                    # or the statement. The text leg needs no embedding, so it
+                    # answers this call. The fused statement is not tried a
+                    # second time: a database short of memory would pay for
+                    # another embedding and most likely refuse it again.
+                    logger.warning(
+                        "In-database ONNX hybrid search failed (%s); answering this call from the text leg alone",
+                        e,
+                    )
+                    embed_err = e
+                    degraded_to_text = True
+                    break
                 else:
                     logger.warning(
                         "In-database ONNX hybrid search failed (%s); external fallback is disabled",
@@ -4982,8 +5031,10 @@ class OracleMemoryProvider(MemoryProvider):
 
         if degraded_to_text:
             legs = []
+            reason, cause = ("embedding_error", embed_err) if embed_err is not None else ("index_snapshot", "ORA-51815")
             if not contains_q:
-                return []
+                return text_only([], reason, cause, ran=False)
+            text_ran = True
             try:
                 sql, binds = self._build_text_search_sql(
                     contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
@@ -5002,8 +5053,19 @@ class OracleMemoryProvider(MemoryProvider):
                     raise TimeoutError(
                         f"oracle_search hybrid degraded text query timed out after {timeout_s:.0f}s: {e}"
                     ) from e
+                if embed_err is not None:
+                    # Neither leg could answer. A broken session keeps its own
+                    # handling; anything else is reported as the embedding
+                    # failure, as it was before the text leg was tried.
+                    if _is_session_error(e):
+                        raise
+                    logger.warning("Oracle hybrid text search after the embedding failure failed too: %s", e)
+                    raise RuntimeError(
+                        f"In-database ONNX hybrid search failed ({embed_err}); external fallback is disabled"
+                    ) from embed_err
                 logger.warning("Oracle hybrid degraded text search encountered error: %s", e)
-            return ranked(legs)
+                text_ran = False
+            return text_only(ranked(legs), reason, cause, ran=text_ran)
 
         return ranked(legs)
 
@@ -5117,6 +5179,8 @@ class OracleMemoryProvider(MemoryProvider):
         except Exception as e:
             if _is_timeout_error(e):
                 raise
+            if isinstance(e, _PolicyError):
+                raise  # the plugin's own refusal: no session to replace, nothing to retry
             if not (_is_session_error(e) or not _ORA_CODE_RE.search(str(e))):
                 raise
             logger.warning("oracle search hit a session-level error (%s); retrying once on a fresh connection", e)
@@ -5233,7 +5297,9 @@ class OracleMemoryProvider(MemoryProvider):
                 elif mode == "vector":
                     rows = []
                     if self._onnx_in_cooldown():
-                        raise RuntimeError(
+                        # The plugin's own refusal: the session is healthy and
+                        # goes back to the pool, and _search does not retry.
+                        raise _PolicyError(
                             "In-database ONNX embedding model is in cooldown; external fallback is disabled"
                         )
                     try:
@@ -5277,10 +5343,13 @@ class OracleMemoryProvider(MemoryProvider):
                         cur, query, contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id,
                         tags=tags, tag_match=tag_match, timeout_s=query_timeout_s, skill_rows=skill_rows,
                     )
+                # Set when the hybrid request was answered without its vector
+                # leg; weighting, rerank and the cut below build new lists.
+                degraded = getattr(rows, "degraded", None)
                 rows = self._apply_weights(rows, cur)
                 if mode == "hybrid" and rerank and len(rows) > 1:
                     rows = self._rerank(query, rows, top_k, cur=cur)
-        return rows[:top_k]
+        return _SearchRows(rows[:top_k], degraded)
 
     def _rerank(self, query: str, rows: list, top_k: int, cur=None) -> list:
         """Best-effort DBMS_VECTOR.RERANK; identity if the call is unavailable."""
@@ -5431,8 +5500,19 @@ class OracleMemoryProvider(MemoryProvider):
                 memories, skills = self._recall_rows(rows)
                 body = self._render_recall(memories, skills)
                 shown = len(memories) + len(skills)
+                degraded = getattr(rows, "degraded", None)
+                if degraded:
+                    # One line per turn (#70): this turn's recall has no
+                    # semantic matches, only what the text leg found.
+                    logger.warning(
+                        "oracle recall for this turn ran without the vector leg (%s%s): %s, %d row(s) recalled",
+                        degraded.get("reason"),
+                        f", {degraded['code']}" if degraded.get("code") else "",
+                        "text leg only" if degraded.get("answered_by") == "text" else "no leg ran",
+                        shown,
+                    )
             except Exception as e:
-                logger.debug("oracle prefetch failed: %s", e)
+                logger.warning("oracle recall failed for this turn, nothing is recalled: %s", e)
                 body, shown = "", 0
             with self._lock:
                 if self._prefetch_query == query:
@@ -6467,7 +6547,11 @@ class OracleMemoryProvider(MemoryProvider):
             })
             if len(skills) >= _SKILL_SEARCH_MAX:
                 break
-        return json.dumps({"count": len(skills), "skills": skills}, default=_json_default)
+        found: dict[str, Any] = {"count": len(skills), "skills": skills}
+        degraded = getattr(rows, "degraded", None)
+        if degraded:
+            found["degraded"] = degraded  # this hybrid search ran without its vector leg (#70)
+        return json.dumps(found, default=_json_default)
 
     def _load_skill_list(self, filter_str: str = "", offset: int = 0) -> str:
         """List skills from the shared Oracle skill corpus with substring filtering and pagination."""
@@ -6664,11 +6748,23 @@ class OracleMemoryProvider(MemoryProvider):
                 tags=search_tags or None,
                 tag_match=str(args.get("tag_match") or "all"),
             )
+            # Set when a hybrid request was answered without its vector leg (#70).
+            degraded = getattr(rows, "degraded", None)
             if not rows:
+                if degraded:
+                    # Not "nothing is stored": only the text leg looked, or no leg did.
+                    how = (
+                        "text search only: the vector leg did not run"
+                        if degraded.get("answered_by") == "text"
+                        else "neither search leg ran"
+                    )
+                    return json.dumps(
+                        {"result": f"No relevant memories found ({how}).", "count": 0, "degraded": degraded}
+                    )
                 return json.dumps(
                     {"result": "No relevant memories found.", "count": 0}
                 )
-            return json.dumps(_search_tool_payload(self._show_rows(rows)), default=_json_default)
+            return json.dumps(_search_tool_payload(self._show_rows(rows), degraded), default=_json_default)
         except Exception as e:
             is_timeout = _is_timeout_error(e) or "TimeoutError" in str(e)
             if is_timeout:
