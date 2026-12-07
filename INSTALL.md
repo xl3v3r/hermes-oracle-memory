@@ -314,6 +314,8 @@ When set, the provider runs no DDL at start-up. It checks that the table can be 
 - A `VARCHAR2` column narrower than the statements below declare is logged as a warning and listed under `schema_warnings` too. The provider never changes the width of a column. It keeps running, and refuses a `memory_id` longer than the table's `MEMORY_ID` column before the INSERT, with the limit in the error.
 - With `HERMES_ORACLE_SCOPE_MODE=auto` or `required`, a table without the `scope_id` column stops the provider with an error that names the `ALTER TABLE` statement to run (see "Per-user scope" in the README).
 
+Without the setting, the provider reads the data dictionary at start-up and sends only the statements for a table, column or index that is missing: a start on a table at the current schema sends no DDL. A table the dictionary does not list (it belongs to another schema and is reached through a synonym) gets the whole sequence on every start, and the database answers "already there". A statement that loses a lock or DDL race with another session (`ORA-00054`, `ORA-14411`) is judged by what the dictionary shows afterwards and sent once more if its object is still missing; only an object missing after that is a warning. A host that runs several processes on one table can set `REQUIRE_EXISTING` once the table is bootstrapped, so that no start sends DDL; the statement of a later schema change is then run by hand.
+
 Create the schema with the statements the bootstrap runs. Replace `HERMES_AGENT_MEMORY` if `HERMES_ORACLE_TABLE` names another table:
 
 ```sql
