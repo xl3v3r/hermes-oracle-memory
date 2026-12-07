@@ -115,6 +115,8 @@ class TestWhatIsWritten(unittest.TestCase):
         p = _provider(())
         p._insert = MagicMock()
         p.on_memory_write("add", "memory", "The export runs nightly")
+        p._write_queue.join()  # the mirror is written by the background writer (#64)
+        p._write_stop.set()
         p._insert.assert_called_once()
 
 

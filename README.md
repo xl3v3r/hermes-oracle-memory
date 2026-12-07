@@ -100,14 +100,14 @@ The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` name
 
 ### Write failures
 
-A row the provider writes on its own can be lost: the database is unreachable, the pool is busy past the retries, the provider never started or has shut down. No tool result reports it. The log does, with one WARNING per lost row and one summary line:
+A row the provider writes on its own can be lost: the database is unreachable, the pool is busy past the retries, the provider never started or has shut down. The log reports it, with one WARNING per lost row and one summary line, and the session is told in its tool results (see below):
 
 | WARNING line starts with | Meaning | Count in `health()` |
 |---|---|---|
 | `oracle background insert dropped:` | a turn, session or skill-use row had no provider with an open pool to write it | `write_drops["background"]` |
 | `oracle background insert failed:` | a queued row still failed after its retries | `write_failures` |
-| `oracle memory mirror dropped:` | a write of the built-in memory tool was not mirrored: no open pool | `write_drops["background"]` |
-| `oracle memory mirror failed:` | the mirror's one attempt raised (`step=insert` or `step=delete`) | `write_failures` |
+| `oracle memory mirror dropped:` | a write of the built-in memory tool was not mirrored: no provider with an open pool to write it, or it could not be queued (`not queued`) | `write_drops["background"]` |
+| `oracle memory mirror failed:` | a queued mirror write still failed after its retries (`step=insert` or `step=delete` names the statement) | `write_failures` |
 | `on_skill_lifecycle: dropping` | a skill event reached no writer: no usable provider, skill roots not resolved, usage row not built, writer not started | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: provider closed; dropping`, `on_skill_lifecycle: provider shutting down; dropping` | a skill writer found the pool closed, or stopped with an event still waiting | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: <operation> of '<skill>' failed:` | a skill write still failed after its retries | `write_drops["lifecycle"]` |
@@ -116,7 +116,9 @@ A row the provider writes on its own can be lost: the database is unreachable, t
 - Each line names what was lost: the row kind (`kind=turn`, `session_end`, `skill_usage`, `builtin`) and the session id, or the skill and the action, and the error when there was one. It never carries the row's content.
 - A provider whose start-up failed logs one `dropped` line for every turn it would have stored, for as long as the session runs. `HERMES_ORACLE_CAPTURE=none` stops the turn and session rows, and their lines.
 - The summary is logged when a session ends and when the provider shuts down, only if a count is above zero, and once per set of counts. The counts are the provider's totals since it was created, not one session's.
-- `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`. Nothing shows them to the model.
+- `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`.
+- While a count of a provider is above zero, every `oracle_*` tool reply that provider answers carries one more key, `write_loss`, on success and error replies alike: `"write_loss": "Rows this session's memory provider writes in the background could not be stored. Counters since it started (not this call): write_drops background=2 lifecycle=0; write_failures=1."` It holds the counts and fixed words only, and the counts are the provider's totals, as in the summary. A reply has no such key while every count is zero, and nothing is added to the prompt, a tool schema or a tool description.
+- A write of the built-in memory tool is mirrored by the background writer, after the tool has answered: the row appears a moment later, and a failed attempt is retried like a turn row's (three attempts in all). Mirror writes are applied in the order they were made. `oracle memory mirror: writer not started` means the write is queued and waits for the writer thread; it is not counted.
 - A lost row is not kept and not written again later.
 
 ### Memory rules in the system prompt

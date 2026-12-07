@@ -104,6 +104,8 @@ class TestCaptureRowsAskForNoEmbedding(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         p.on_memory_write("add", "memory", "The export runs nightly")
+        p._write_queue.join()  # the mirror is written by the background writer (#64)
+        p._write_stop.set()
         p.handle_tool_call("oracle_add", {"content": "The invoice backfill job is owned by billing"})
         self.assertEqual(p._insert.call_count, 2)
         for c in p._insert.call_args_list:

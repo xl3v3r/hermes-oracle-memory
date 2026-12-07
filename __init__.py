@@ -1582,6 +1582,9 @@ _BACKFILL_SCANNED_LOCK = threading.Lock()
 _BG_INSERT_ATTEMPTS = 3
 _BG_INSERT_RETRY_BASE_SECS = 1.0
 _BG_INSERT_RETRY_MAX_SECS = 4.0
+# The key a tool reply gains while its provider's write-loss counts are above
+# zero (#64, see _with_write_loss). Replies only: no schema, no prompt.
+_WRITE_LOSS_KEY = "write_loss"
 # Skill-corpus write transactions (#41): a lifecycle ingest/archive or one
 # skill of a bulk sync that fails with a transient lock or pool conflict
 # (_TRANSIENT_WRITE_MARKERS) is run again as a whole, at most
@@ -2508,9 +2511,11 @@ class OracleMemoryProvider(MemoryProvider):
         # surfaced in health(); _write_failures counts rows whose insert raised
         # after the bounded retry ladder. Reported at WARNING by their callers.
         # #64: a built-in memory mirror write counts too (without a pool as a
-        # "background" drop, a failed attempt as a write failure), and the
-        # counts are stated once when a session ends or the provider shuts
-        # down (_log_loss_summary); _loss_reported holds the counts last stated.
+        # "background" drop, one that still fails after its retries as a
+        # write failure), the counts are stated once when a session ends or
+        # the provider shuts down (_log_loss_summary; _loss_reported holds the
+        # counts last stated), and a tool reply carries them while one is
+        # above zero (_with_write_loss).
         self._counter_lock = threading.Lock()
         self._drop_counts = {"background": 0, "lifecycle": 0}
         self._write_failures = 0
@@ -2638,8 +2643,10 @@ class OracleMemoryProvider(MemoryProvider):
         rows whose insert raised after the bounded retry ladder). Since #64
         a built-in memory mirror write counts as well: under
         write_drops["background"] without a pool, under write_failures when
-        its one attempt raised. _log_loss_summary states both keys in the log
-        when a session ends or the provider shuts down."""
+        it still failed after the background writer's retries.
+        _log_loss_summary states both keys in the log when a session ends or
+        the provider shuts down, and _with_write_loss adds them to a tool
+        reply while one is above zero."""
         rows_count = 0
         if self._pool:
             try:
@@ -3787,24 +3794,109 @@ class OracleMemoryProvider(MemoryProvider):
         (memory_id, session, row kind -- never the content) and counted in
         health(); it is not re-queued silently. Once shutdown has begun the
         ladder stops: the row is reported at once instead of retrying into the
-        teardown budget."""
+        teardown budget.
+
+        An item under "mirror" is a built-in memory mirror write (#64): the
+        same ladder, each attempt running the whole unit
+        (_apply_memory_mirror), and its own WARNING line."""
+        mirror = item.get("mirror")
         kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
         for attempt in range(1, _BG_INSERT_ATTEMPTS + 1):
             try:
-                self._insert(**item)
+                if mirror is not None:
+                    self._apply_memory_mirror(mirror)
+                else:
+                    self._insert(**item)
                 return
             except Exception as e:
                 if attempt >= _BG_INSERT_ATTEMPTS or self._write_stop.is_set():
-                    logger.warning(
-                        "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d",
-                        e, kind, item.get("memory_id"), item.get("session_id") or "-",
-                        attempt, _BG_INSERT_ATTEMPTS,
-                    )
+                    if mirror is not None:
+                        logger.warning(
+                            "oracle memory mirror failed: %s; kind=builtin action=%s step=%s target=%s session=%s",
+                            _error_line(e), mirror.get("action"), mirror.get("step") or "?",
+                            mirror.get("target"), mirror.get("session_id") or "-",
+                        )
+                    else:
+                        logger.warning(
+                            "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d",
+                            e, kind, item.get("memory_id"), item.get("session_id") or "-",
+                            attempt, _BG_INSERT_ATTEMPTS,
+                        )
                     with self._counter_lock:
                         self._write_failures += 1
                     return
                 delay = min(_BG_INSERT_RETRY_BASE_SECS * (2 ** (attempt - 1)), _BG_INSERT_RETRY_MAX_SECS)
                 time.sleep(delay)
+
+    def _queue_memory_mirror(self, unit: dict[str, Any]) -> None:
+        """Enqueue one built-in memory mirror write (#64) for the single
+        background writer thread, behind the rows already queued: two writes
+        made in order are applied in order.
+
+        Without a pool, or once shutdown has begun, the unit goes the way of
+        a background row (_queue_background_insert): to a live provider of
+        this scope, else it is reported and counted. The peer must also have
+        this provider's agent id: a mirror is matched by agent id and content,
+        so another agent's provider would store the row where its removal
+        never finds it, and delete that agent's mirror instead."""
+        if self._pool is None or self._write_stop.is_set():
+            live = self._live_provider_for(unit["session_id"]) if self._initialized else None
+            if live is not None and live is not self and live._agent_id == self._agent_id:
+                live._queue_memory_mirror(unit)
+                return
+            logger.warning(
+                "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s session=%s",
+                "provider shut down" if self._initialized else "provider not initialized",
+                unit["action"], unit["target"], unit["session_id"] or "-",
+            )
+            self._record_drop("background")
+            return
+        self._write_queue.put({"mirror": unit})
+        try:
+            self._ensure_write_worker()
+        except Exception as e:
+            # The unit is in the queue and the next write that starts the
+            # writer stores it: say so, and do not count a loss that has not
+            # happened (#85).
+            logger.warning(
+                "oracle memory mirror: writer not started (%s); the write stays queued; "
+                "kind=builtin action=%s target=%s session=%s",
+                _error_line(e), unit["action"], unit["target"], unit["session_id"] or "-",
+            )
+
+    def _apply_memory_mirror(self, unit: dict[str, Any]) -> None:
+        """Run one built-in memory mirror write on the writer thread: the
+        INSERT of the new entry, when the unit has one, then the DELETE of the
+        previous entry's mirror, when it has one. They are the statements
+        on_memory_write ran itself before #64, in the same order.
+
+        The unit is retried as a whole (_write_item_with_retry) and a retry
+        cannot store a second copy: the row's id was fixed when the unit was
+        queued, an INSERT known to be committed is not sent again, and after
+        an INSERT that raised -- which may have been committed all the same
+        -- the id is looked up first. The DELETE matches by content, so
+        running it again removes nothing more. unit["step"] names the
+        statement at work, for the caller's report."""
+        row = unit.get("insert")
+        if row is not None and not unit.get("inserted"):
+            unit["step"] = "insert"
+            if not (unit.get("insert_tried") and self._memory_id_stored(row["memory_id"])):
+                unit["insert_tried"] = True
+                self._insert(**row)
+            unit["inserted"] = True
+        if unit.get("delete") is not None:
+            unit["step"] = "delete"
+            self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"])
+
+    def _memory_id_stored(self, memory_id: str) -> bool:
+        """True when a row with this exact memory_id is in the table (the
+        primary key, whatever its scope)."""
+        with self._acquire_checked() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT 1 FROM {self._table} WHERE memory_id = :id",  # nosec B608
+                {"id": memory_id},
+            )
+            return cur.fetchone() is not None
 
     # Text up to this many UTF-8 bytes is bound as a plain string (it converts
     # to CLOB in DBMS_LOB.COMPARE on any database); longer text goes in as a
@@ -5658,66 +5750,64 @@ class OracleMemoryProvider(MemoryProvider):
         only this host's mirrors of the same target are touched. The mirror tag
         is the bare host id, shared by every profile of the host (#14): a mirror
         is matched by agent id and content, and relabelling it per profile would
-        orphan the rows written before the change."""
+        orphan the rows written before the change.
+
+        The write is built here, on the caller's thread -- its id, session and
+        host id are those of the call -- and queued as one unit for the
+        background writer (#64), which runs it with the retry ladder of the
+        turn rows. This hook returns once the unit is queued and never raises
+        into the built-in memory tool; a unit that is lost is a WARNING and a
+        count (_queue_memory_mirror, _write_item_with_retry)."""
         if action not in ("add", "replace", "remove"):
             return
-        meta = dict(metadata or {})
-        previous = meta.pop("previous_content", None)
-        meta.pop("old_text", None)
         tgt = target if target in ("memory", "user") else "memory"
-        if not self._pool:
-            # Start-up failed, or shut down: report and count what a pool
-            # would have written, as _queue_background_insert does (#64).
+        try:
+            meta = dict(metadata or {})
+            previous = meta.pop("previous_content", None)
+            meta.pop("old_text", None)
+            # What the mirror writes for this call; a call that writes
+            # nothing queues nothing and is never a loss.
             stores = action != "remove" and isinstance(content, str) and bool(content)
             deletes = (
                 action != "add" and isinstance(previous, str) and bool(previous)
                 and not (action == "replace" and previous == content)
             )
-            if stores or deletes:
-                logger.warning(
-                    "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s session=%s",
-                    "provider shut down" if self._initialized else "provider not initialized",
-                    action, tgt, self._session_id or "-",
-                )
-                self._record_drop("background")
-            return
-        # One attempt, on the caller's thread: no background writer, no retry
-        # ladder. A failure is reported with the row kind and counted (#64).
-        step = "insert"
-        try:
-            if action in ("add", "replace") and isinstance(content, str) and content:
-                self._insert(
-                    memory_id=f"md_{uuid.uuid4().hex[:16]}",
-                    session_id=self._session_id,
-                    role="fact",
-                    content=content,
-                    target=tgt,
-                    metadata={**meta, "kind": "builtin", "host": _bare_host_id()},
-                )
-            if action == "add":
-                return
-            if not isinstance(previous, str) or not previous:
+            if action != "add" and not (isinstance(previous, str) and previous):
                 logger.debug("oracle on_memory_write %s without previous_content; old mirror kept", action)
+            if not (stores or deletes):
                 return
-            if action == "replace" and previous == content:
-                return
-            step = "delete"
-            self._delete_memory_mirror(tgt, previous)
+            host = _bare_host_id()
+            self._queue_memory_mirror({
+                "action": action,
+                "target": tgt,
+                "session_id": self._session_id,
+                "host": host,
+                "insert": {
+                    "memory_id": f"md_{uuid.uuid4().hex[:16]}",
+                    "session_id": self._session_id,
+                    "role": "fact",
+                    "content": content,
+                    "target": tgt,
+                    "metadata": {**meta, "kind": "builtin", "host": host},
+                } if stores else None,
+                "delete": previous if deletes else None,
+            })
         except Exception as e:
             logger.warning(
-                "oracle memory mirror failed: %s; kind=builtin action=%s step=%s target=%s session=%s",
-                _error_line(e), action, step, tgt, self._session_id or "-",
+                "oracle memory mirror dropped: not queued (%s); kind=builtin action=%s target=%s session=%s",
+                _error_line(e), action, tgt, self._session_id or "-",
             )
-            with self._counter_lock:
-                self._write_failures += 1
+            self._record_drop("background")
 
-    def _delete_memory_mirror(self, target: str, content: str) -> int:
+    def _delete_memory_mirror(self, target: str, content: str, host: str | None = None) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
         mirrored before 1.1.1.4 carry no host and match by agent id alone. The
         host is read from the row itself (JSON_QUERY wrapper), not from the
         asynchronously synced JSON search index, so a mirror written a moment
         ago is found. The tag is the bare host id, shared by every profile of
-        the host (#14), matching what on_memory_write stores."""
+        the host (#14), matching what on_memory_write stores; *host* is that
+        id as on_memory_write read it, for a write that runs later on the
+        writer thread."""
         sql = f"""
             DELETE /*+ NO_PARALLEL */ FROM {self._table}
             WHERE memory_id LIKE 'md\\_%' ESCAPE '\\'
@@ -5725,7 +5815,10 @@ class OracleMemoryProvider(MemoryProvider):
               AND NVL(JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host'), :host) = :host
               AND DBMS_LOB.COMPARE(content, TO_CLOB(:c)) = 0
         """  # nosec B608
-        binds = {"aid": self._agent_id, "tgt": target, "host": _bare_host_id(), "c": content}
+        binds = {
+            "aid": self._agent_id, "tgt": target,
+            "host": _bare_host_id() if host is None else host, "c": content,
+        }
         if self._scope_id is not None:
             sql += f" AND {_SCOPE_WRITE}"
             binds["scope"] = self._scope_id
@@ -6792,6 +6885,46 @@ class OracleMemoryProvider(MemoryProvider):
         )
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        """Answer one oracle_* tool call. Every reply of this provider leaves
+        here -- the registry copy of the tools routes through this method too
+        -- so this is the one place the write-loss note is added (#64)."""
+        return self._with_write_loss(self._answer_tool_call(tool_name, args, **kwargs))
+
+    def _write_loss_note(self) -> str:
+        """The note a tool reply carries while this provider lost rows (#64),
+        "" while every count is zero. Counts and fixed words only: never row
+        content, an id or an error text. The counts are this provider's
+        totals since it was created, and the wording says no more than that."""
+        with self._counter_lock:
+            drops = dict(self._drop_counts)
+            failures = self._write_failures
+        if not sum(drops.values()) + failures:
+            return ""
+        kinds = " ".join(f"{k}={n}" for k, n in sorted(drops.items()))
+        return (
+            "Rows this session's memory provider writes in the background could not be stored. "
+            f"Counters since it started (not this call): write_drops {kinds}; write_failures={failures}."
+        )
+
+    def _with_write_loss(self, reply: str) -> str:
+        """*reply* with the write-loss note under one more key, "write_loss",
+        while a count is above zero. The key is appended to the reply's own
+        text, so every existing key keeps its bytes. At zero, and for a reply
+        that is not a JSON object or has the key already, *reply* is returned
+        as it is."""
+        note = self._write_loss_note()
+        if not note or not isinstance(reply, str):
+            return reply
+        try:
+            parsed = json.loads(reply)
+        except ValueError:
+            return reply
+        if not isinstance(parsed, dict) or _WRITE_LOSS_KEY in parsed:
+            return reply
+        sep = ", " if parsed else ""
+        return f"{reply.rstrip()[:-1]}{sep}{json.dumps(_WRITE_LOSS_KEY)}: {json.dumps(note)}}}"
+
+    def _answer_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         if not self._pool:
             return json.dumps(
                 {
