@@ -448,6 +448,41 @@ class TestOraclePlugin(unittest.TestCase):
             self.assertEqual(results[0]["memory_id"], "m2")
 
     def test_execute_hybrid_search_non_text_error_marks_onnx_failed(self):
+        # #70: a missing model still starts the cooldown, as before. What
+        # changed: the text leg needs no model, so it answers the same call
+        # and the rows are flagged; before, the call returned the error alone.
+        provider = oracle_plugin.OracleMemoryProvider()
+        provider._table = "HERMES_AGENT_MEMORY"
+        provider._onnx_model = "BGE_BASE_EN_V1_5"
+
+        mock_cur = MagicMock()
+        mock_cur.execute.side_effect = [Exception("ORA-40284: model does not exist"), None]
+        mock_cur.fetchall.return_value = [
+            ("m_text", "s1", "a1", "fact", "found by the text leg alone", "memory", 80.0, None)
+        ]
+
+        provider._onnx_mark_failed = MagicMock()
+
+        results = provider._execute_hybrid_search(
+            mock_cur,
+            query="test query",
+            contains_q="{test}",
+            fetch_k=10,
+            tgt="any",
+        )
+
+        provider._onnx_mark_failed.assert_called_once()
+        self.assertEqual([r["memory_id"] for r in results], ["m_text"])
+        self.assertEqual(
+            results.degraded,
+            {"not_run": "vector", "reason": "embedding_error", "code": "ORA-40284", "answered_by": "text"},
+        )
+        self.assertEqual(mock_cur.execute.call_count, 2)
+        self.assertNotIn("VECTOR_EMBEDDING", mock_cur.execute.call_args_list[1][0][0])
+
+    def test_execute_hybrid_search_non_text_error_with_a_failing_text_leg_raises(self):
+        # The assertions of the test above as they were before #70: when the
+        # text leg cannot answer either, the embedding failure is the error.
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
