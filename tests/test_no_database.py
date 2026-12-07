@@ -33,7 +33,10 @@ PROBE = (
 
 
 def _probe(extra_env):
-    env = {k: v for k, v in os.environ.items() if k != "HERMES_ORACLE_LIVE_TESTS"}
+    # Only LEAKED and *extra_env* reach the child: the caller's own database
+    # and cloud settings (and its live-run switch) are not handed on (#51).
+    env = {k: v for k, v in os.environ.items()
+           if k != "HERMES_ORACLE_LIVE_TESTS" and not k.startswith("OCI_") and k != "TNS_ADMIN"}
     env.update(LEAKED)
     env.update(extra_env)
     proc = subprocess.run([sys.executable, "-c", PROBE], cwd=str(CHECKOUT), env=env,
