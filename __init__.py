@@ -82,6 +82,19 @@ _UPGRADE_COLUMNS = (
     ("turn_id", "VARCHAR2(64)"),
     ("conv_ref", "VARCHAR2(512)"),
 )
+# Width in characters that TABLE_DDL gives each VARCHAR2 column, by upper-case
+# name. A table keeps the widths it was created with (the bootstrap adds
+# missing columns and never changes an existing one), so the bootstrap reads
+# the widths the table has and reports every column narrower than these (#77).
+_DDL_COLUMN_WIDTHS = {
+    name.upper(): int(width) for name, width in re.findall(r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", TABLE_DDL)
+}
+# CHAR_LENGTH is the declared width in characters under byte and under
+# character length semantics alike.
+_COLUMN_WIDTH_SQL = (
+    "SELECT column_name, char_length FROM user_tab_columns "
+    "WHERE table_name = UPPER(:t) AND data_type = 'VARCHAR2'"
+)
 # Per-user scope (HERMES_ORACLE_SCOPE_MODE=auto|required). In the default mode
 # "off" no statement names the column, so a table without it keeps working.
 _SCOPE_MODES = ("off", "auto", "required")
@@ -343,10 +356,30 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     )
 
 
-def _scoped_id_max() -> int:
-    """Longest caller-chosen memory_id in a user-scoped session (the stored
-    id carries a per-scope prefix and the column holds 128)."""
-    return 128 - _SCOPE_ID_PREFIX_LEN
+def _scoped_id_max(width: int = _DDL_COLUMN_WIDTHS["MEMORY_ID"]) -> int:
+    """Longest caller-chosen memory_id in a user-scoped session: the stored
+    id carries a per-scope prefix and must fit a MEMORY_ID column of *width*
+    characters (the DDL's width unless the table was read to hold another)."""
+    return max(0, width - _SCOPE_ID_PREFIX_LEN)
+
+
+def _width_drift_warnings(table: str, live: dict[str, int], declared: dict[str, int]) -> list[str]:
+    """One warning for every column of *table* whose *live* width is narrower
+    than the *declared* one (#77). A wider column is harmless, and a column
+    whose width was not read is not judged."""
+    out = []
+    for column, want in declared.items():
+        have = live.get(column)
+        if have and have < want:
+            out.append(
+                f"column {table}.{column} holds {have} characters, narrower than the {want} this version's "
+                "DDL declares: the database rejects a longer value (ORA-12899) and that row is not written"
+                + (
+                    f"; a memory_id longer than {have} characters is refused before the INSERT"
+                    if column == "MEMORY_ID" else ""
+                )
+            )
+    return out
 
 
 def _spawn_thread(target: Any, *, name: str, args: tuple = (), kwargs: dict | None = None) -> threading.Thread:
@@ -522,6 +555,12 @@ class _PolicyError(RuntimeError):
     """Raised by this plugin's own checks before any SQL runs (for example "the
     embedding model is not configured"). Says nothing about the connection, so
     _acquire_checked() must not drop a healthy pooled session for it."""
+
+
+class _IdTooLong(_PolicyError):
+    """A memory_id is longer than the MEMORY_ID column of the live table
+    holds (#77). Raised before the INSERT: the database would reject the row
+    with ORA-12899, so nothing is sent and the error names the limit."""
 
 
 def _is_session_error(err: Any) -> bool:
@@ -776,13 +815,14 @@ class _SchemaBootstrap:
     set, then *error*, or the result every provider of that configuration
     reports in health()."""
 
-    __slots__ = ("done", "error", "warnings", "vector_index")
+    __slots__ = ("done", "error", "warnings", "vector_index", "column_widths")
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.error: BaseException | None = None
         self.warnings: list[str] = []
         self.vector_index = "unknown"
+        self.column_widths: dict[str, int] = {}
 
 
 class _SharedBootstrapFailed(RuntimeError):
@@ -2458,6 +2498,10 @@ class OracleMemoryProvider(MemoryProvider):
         # belongs to another schema, or a type this version does not know).
         self._schema_warnings: list[str] = []
         self._vector_index_kind = "unknown"
+        # Also set by _verify_schema: the width in characters of each VARCHAR2
+        # column of the live table, by upper-case name (#77). Empty until
+        # read, and when the database did not tell.
+        self._column_widths: dict[str, int] = {}
 
     @property
     def name(self) -> str:
@@ -2520,7 +2564,8 @@ class OracleMemoryProvider(MemoryProvider):
 
     def health(self) -> dict[str, Any]:
         """Return health status of provider: pool, rows (capped), last_write,
-        init_error, schema_warnings (missing indexes found at start-up),
+        init_error, schema_warnings (missing indexes and columns narrower than
+        the DDL's, found at start-up),
         vector_index (HNSW, IVF, none or unknown), pool_holders (providers of
         this process sharing this provider's pool, #28), and the write-loss counts
         of #40/#42: write_drops (background inserts and skill lifecycle events
@@ -2987,6 +3032,7 @@ class OracleMemoryProvider(MemoryProvider):
             try:
                 self._ensure_schema()
                 boot.warnings, boot.vector_index = list(self._schema_warnings), self._vector_index_kind
+                boot.column_widths = dict(self._column_widths)
             except BaseException as e:
                 boot.error = e
                 with _POOL_REGISTRY_LOCK:
@@ -3002,6 +3048,7 @@ class OracleMemoryProvider(MemoryProvider):
         if boot.error is not None:
             raise _SharedBootstrapFailed(f"schema bootstrap failed in another provider: {boot.error}")
         self._schema_warnings, self._vector_index_kind = list(boot.warnings), boot.vector_index
+        self._column_widths = dict(boot.column_widths)
         if not in_flight:
             self._probe_pool()
 
@@ -3148,6 +3195,7 @@ class OracleMemoryProvider(MemoryProvider):
                         + " -- or set HERMES_ORACLE_SCOPE_MODE=off"
                     ) from e
             rows = self._index_rows(cur)
+            widths = self._read_column_widths(cur)
         warnings: list[str] = []
         kind = "unknown"
         if rows:  # none: not this user's table (a synonym), so nothing to judge
@@ -3180,6 +3228,7 @@ class OracleMemoryProvider(MemoryProvider):
                     + ": vector search compares every row"
                 )
         warnings += [f"creating the {what} failed: {err}" for what, err in failures.items()]
+        warnings += _width_drift_warnings(table, widths, self._ddl_widths())
         for w in warnings:
             # Hermes builds a provider per agent and per API session; say it
             # once per process, and keep it in health() for every instance.
@@ -3189,6 +3238,135 @@ class OracleMemoryProvider(MemoryProvider):
             logger.log(level, "Oracle memory schema: %s", w)
         self._schema_warnings = warnings
         self._vector_index_kind = kind
+        self._column_widths = widths
+
+    def _ddl_widths(self) -> dict[str, int]:
+        """Width this version's DDL gives each VARCHAR2 column this provider
+        writes: TABLE_DDL's columns, and the scope column once a scope is bound."""
+        widths = dict(_DDL_COLUMN_WIDTHS)
+        if self._scope_id is not None:
+            widths["SCOPE_ID"] = _SCOPE_MAX_BYTES
+        return widths
+
+    def _read_column_widths(self, cur: Any) -> dict[str, int]:
+        """Width in characters of the VARCHAR2 columns of the live memory
+        table, by upper-case name (#77). The data dictionary first; when it
+        lists no such column (the table belongs to another schema and is
+        reached through a synonym) or cannot be read, the column descriptions
+        of a query on the table that returns no row. {} when neither tells:
+        the DDL's widths then apply, as they did before widths were read."""
+        widths: dict[str, int] = {}
+
+        def keep(name: Any, width: Any) -> None:
+            if isinstance(name, str) and type(width) in (int, float) and width > 0 and width == int(width):
+                widths[name.upper()] = int(width)
+
+        try:
+            cur.execute(_COLUMN_WIDTH_SQL, [self._table])
+            for row in cur.fetchall():
+                if isinstance(row, (tuple, list)) and len(row) == 2:
+                    keep(row[0], row[1])
+        except Exception as e:
+            logger.debug("oracle schema: column widths not read from the dictionary: %s", e)
+        if widths:
+            return widths
+        try:
+            cur.execute(f"SELECT * FROM {self._table} WHERE 1 = 0")  # nosec B608
+            # (name, type, display_size, ...): display_size is the width in characters.
+            for column in cur.description or ():
+                if str(getattr(column[1], "name", column[1])) == "DB_TYPE_VARCHAR":
+                    keep(column[0], column[2])
+        except Exception as e:
+            logger.debug("oracle schema: column widths not read from the table: %s", e)
+        return widths
+
+    def _recheck_column_widths(self) -> None:
+        """Read the live widths again, in one short round trip, and bring the
+        schema warnings in line with them. Runs before a memory_id is refused
+        for the width the bootstrap read: a column widened since then must not
+        keep refusing ids that fit now. A failed read changes nothing."""
+        try:
+            with self._acquire_checked() as conn:
+                try:
+                    conn.call_timeout = self._search_ms
+                except Exception:
+                    pass
+                with conn.cursor() as cur:
+                    widths = self._read_column_widths(cur)
+        except Exception as e:
+            logger.debug("oracle schema: column widths not read again: %s", e)
+            return
+        if not widths or widths == self._column_widths:
+            return
+        table, declared = self._table.upper(), self._ddl_widths()
+        stale = _width_drift_warnings(table, self._column_widths, declared)
+        logger.info(
+            "Oracle memory schema: the column widths of %s changed since start-up (MEMORY_ID holds %s "
+            "characters, was %s)", table, widths.get("MEMORY_ID", "?"), self._column_widths.get("MEMORY_ID", "?"),
+        )
+        self._schema_warnings = [
+            w for w in self._schema_warnings if w not in stale
+        ] + _width_drift_warnings(table, widths, declared)
+        self._column_widths = widths
+
+    def _live_id_width(self, needed: int = 0) -> int:
+        """Characters the MEMORY_ID column of the live table holds, 0 when
+        that was not read. When an id of *needed* characters does not fit the
+        width read earlier, the width is read once more first (see
+        _recheck_column_widths)."""
+        width = self._column_widths.get("MEMORY_ID", 0)
+        if width and needed > width:
+            self._recheck_column_widths()
+            width = self._column_widths.get("MEMORY_ID", 0)
+        return width
+
+    def _id_width(self, needed: int = 0) -> int:
+        """Longest memory_id the table stores: the width of the live MEMORY_ID
+        column (#77), or the DDL's when the table's width is not known. Never
+        a constant: a table created narrower limits ids to what it holds, and
+        a column widened later raises the limit with it."""
+        return self._live_id_width(needed) or _DDL_COLUMN_WIDTHS["MEMORY_ID"]
+
+    def _id_refusal(self, mid: str) -> str:
+        """"" when the caller-chosen memory_id *mid* fits the MEMORY_ID column
+        in its stored form (a user-scoped session adds its prefix), else the
+        tool error that names the limit. Checked before any statement runs, so
+        an id the table cannot hold is never a rejected INSERT (#77)."""
+        stored = len(self._store_id(mid))
+        width = self._id_width(stored)
+        if stored <= width:
+            return ""
+        scoped = self._user_scoped()
+        declared = _DDL_COLUMN_WIDTHS["MEMORY_ID"]
+        limit = _scoped_id_max(width) if scoped else width
+        text = f"memory_id must be at most {limit} characters" + (" in this session" if scoped else "")
+        if width >= declared:
+            return text
+        return (
+            f"{text}: this one has {len(mid)}, and column {self._table.upper()}.MEMORY_ID of this database "
+            f"holds {width}"
+            + (f" including the session's {_SCOPE_ID_PREFIX_LEN}-character scope prefix" if scoped else "")
+            + f" (this version's DDL declares {declared}). Nothing was written; use a shorter id"
+        )
+
+    def _require_ids_fit(self, ids: list[Any]) -> None:
+        """Raise _IdTooLong when one of the stored memory_ids *ids* is longer
+        than the MEMORY_ID column of the live table holds. _insert and
+        _insert_many call it before their first statement, so every writer of
+        new rows is covered, whoever built the id. Only a width read from the
+        table refuses an id: when it is not known the database decides."""
+        longest = max((len(i) for i in ids if isinstance(i, str)), default=0)
+        width = self._live_id_width(longest)
+        if not width or longest <= width:
+            return
+        bad = next(i for i in ids if isinstance(i, str) and len(i) > width)
+        declared = _DDL_COLUMN_WIDTHS["MEMORY_ID"]
+        raise _IdTooLong(
+            f"memory_id {bad!r} has {len(bad)} characters, but column {self._table.upper()}.MEMORY_ID of this "
+            f"database holds {width}"
+            + (f" (this version's DDL declares {declared})" if width < declared else "")
+            + "; nothing was written"
+        )
 
     def system_prompt_block(self) -> str:
         optional = self._tune("optional_rules")
@@ -4020,7 +4198,8 @@ class OracleMemoryProvider(MemoryProvider):
         embed: bool = True,
     ) -> None:
         """Insert one row and commit. A duplicate memory_id raises the
-        database error (ORA-00001) unchanged.
+        database error (ORA-00001) unchanged; a memory_id longer than the
+        table's MEMORY_ID column raises _IdTooLong before any statement (#77).
 
         embed=False stores the row with a NULL embedding and leaves it that
         way: no in-database inference, no vector-index entry, no backfill. It
@@ -4031,6 +4210,7 @@ class OracleMemoryProvider(MemoryProvider):
         it is."""
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
+        self._require_ids_fit([memory_id])
 
         def run(sql: str, binds_list: list[tuple[Any, ...]]) -> None:
             pool = self._pool
@@ -4412,7 +4592,8 @@ class OracleMemoryProvider(MemoryProvider):
         tx_conn: Any = None,
     ) -> list[tuple[str, str]]:
         """Insert *rows*. Without *tx_conn* each attempt runs on its own pooled
-        connection and commits; returns [].
+        connection and commits; returns []. A memory_id longer than the table's
+        MEMORY_ID column raises _IdTooLong before any statement (#77).
 
         With *tx_conn* every statement runs on the caller's connection inside the
         caller's transaction and nothing is committed: a failed attempt is rolled
@@ -4425,6 +4606,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         if not rows:
             return []
+        self._require_ids_fit([r.get("memory_id") for r in rows])
 
         pending = self._insert_rows(
             rows, lambda sql, binds_list: self._exec_insert(sql, binds_list, tx_conn),
@@ -6535,8 +6717,10 @@ class OracleMemoryProvider(MemoryProvider):
         if add_tags:
             add_meta["tags"] = add_tags
 
-        if req_mid is not None and self._user_scoped() and len(req_mid) > _scoped_id_max():
-            return tool_error(f"memory_id must be at most {_scoped_id_max()} characters in this session")
+        if req_mid is not None:
+            id_error = self._id_refusal(req_mid)
+            if id_error:
+                return tool_error(id_error)
         if req_mid is not None and req_mid.lower().startswith(_SKILL_ID_PREFIX):
             return tool_error(
                 f"memory_id prefix '{_SKILL_ID_PREFIX}' is reserved for the skill corpus "
