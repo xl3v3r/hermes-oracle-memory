@@ -29,6 +29,9 @@ Modes
   reembed  blind rewrite of every row in range (use only for a model migration)
   nulls    backfills and stamps rows missing embeddings or model provenance
 
+The turn, session and skill-use rows the provider stores without an embedding
+on purpose (no search reads them) are left as they are by nulls and reembed.
+
 Each worker owns a disjoint MEMORY_ID range, pages by keyset and commits per
 batch, so the job is interruptible and resumable via --checkpoint --resume.
 """
@@ -141,7 +144,10 @@ def partition_bounds(table: str, workers: int, nulls_only: bool = False) -> list
     conn = connect()
     cur = conn.cursor()
     guard_serial(cur)
-    where = "WHERE (embedding IS NULL OR embedding_model IS NULL)" if nulls_only else "WHERE embedding IS NOT NULL"
+    where = (
+        f"WHERE (embedding IS NULL OR embedding_model IS NULL) AND NOT {common.unembedded_by_design_sql()}"
+        if nulls_only else "WHERE embedding IS NOT NULL"
+    )
     cur.execute(
         f"""SELECT MAX(memory_id) FROM (
               SELECT /*+ NO_PARALLEL */ memory_id,
@@ -194,11 +200,15 @@ def run_worker(
     if last is None:
         last = lo
 
+    # Rows without an embedding on purpose: never filled (nulls, reembed).
+    keep_unembedded = f"NOT {common.unembedded_by_design_sql('m')}"
     strikes = 0
     try:
         while not stop.is_set():
             if args.mode == "nulls":
-                clauses = ["(m.embedding IS NULL OR m.embedding_model IS NULL)", "m.content IS NOT NULL"]
+                clauses = [
+                    "(m.embedding IS NULL OR m.embedding_model IS NULL)", "m.content IS NOT NULL", keep_unembedded,
+                ]
             else:
                 clauses = ["m.embedding IS NOT NULL", "m.content IS NOT NULL"]
             binds: list[Any] = []
@@ -241,7 +251,8 @@ def run_worker(
                                    m.embedding_updated_at = SYSTIMESTAMP
                              WHERE m.memory_id >= :lo AND m.memory_id <= :hi
                                AND (m.embedding IS NULL OR m.embedding_model IS NULL)
-                               AND m.content IS NOT NULL""",  # nosec B608
+                               AND m.content IS NOT NULL
+                               AND {keep_unembedded}""",  # nosec B608
                         [model, batch_lo, batch_hi],
                     )
                     counters.add(written=cur.rowcount or 0, scanned=len(rows))
@@ -253,7 +264,8 @@ def run_worker(
                                    m.embedding_model = :model,
                                    m.embedding_updated_at = SYSTIMESTAMP
                              WHERE m.memory_id >= :lo AND m.memory_id <= :hi
-                               AND m.content IS NOT NULL""",  # nosec B608
+                               AND m.content IS NOT NULL
+                               AND {keep_unembedded}""",  # nosec B608
                         [model, batch_lo, batch_hi],
                     )
                     counters.add(written=cur.rowcount or 0, scanned=len(rows))

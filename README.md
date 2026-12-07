@@ -94,7 +94,7 @@ The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` name
 
 - The value is a list (`turn,session`), `all` or `none`. A name that is not a kind is ignored with a warning in the log.
 - No search and no recall returns these rows. `oracle_get` reads them by `memory_id`, `session_id` or tag.
-- Each row is embedded like any other, so each costs one in-database inference.
+- These rows are stored without an embedding: no search reads them, so they cost no in-database inference and no vector-index entry. `scripts/audit_embeddings.py` counts them apart and `scripts/reembed_embeddings.py` leaves them as they are.
 - A user-scoped session writes none of them, whatever the setting.
 - The setting stops new rows only. Rows already stored stay.
 
@@ -183,7 +183,7 @@ Limits: scoping separates the users of a frontend. It does not separate agents o
 | `oracle_update` | replace a fact's text and/or tags by `memory_id` |
 | `oracle_delete` | delete by `memory_id`, or purge one thread by `session_id` (never skill rows or the shared `skills`/`none` ids). A purge takes `dry_run` to count first, and deletes at most 200 rows unless `max_rows` allows more (up to 10,000) |
 | `oracle_chunk` | split inline text or a disk file in-database (refuses credential and system paths: env files, key directories and files, wallets, `/etc`) |
-| `oracle_sync_skills` | scan, parse, and index skill libraries into vector memory. Offered only when the profile sets `HERMES_ORACLE_SYNC_SKILLS_TOOL=1`; `scripts/sync_skills.py` does the same from a shell |
+| `oracle_sync_skills` | scan, parse, and index skill libraries into vector memory. Offered only when the profile sets `HERMES_ORACLE_SYNC_SKILLS_TOOL=1`, in the `memory` toolset and in the `oracle` toolset alike; `scripts/sync_skills.py` does the same from a shell |
 | `oracle_load_skill` | search, list or load skills from the shared Oracle skill corpus at runtime |
 
 ### Tools and the memory toolset

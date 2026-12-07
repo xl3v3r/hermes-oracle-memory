@@ -8,6 +8,9 @@ Two checks, both cheap:
   2. Random recompute sample  - 50 rows through VECTOR_EMBEDDING, ~10s. Catches
      rows whose stamp is right but whose vector is not (e.g. a corrupt write).
 
+The turn, session and skill-use rows the provider stores without an embedding
+on purpose (no search reads them) are counted apart and are not a problem.
+
 Prints one verdict line plus detail only when something is wrong, so it is safe
 to run from cron: silence means healthy.
 
@@ -28,6 +31,8 @@ _DEFAULT_MODEL = "BGE_BASE_EN_V1_5"
 _DEFAULT_TABLE = "HERMES_AGENT_MEMORY"
 _DEFAULT_SAMPLE = 50
 _DEFAULT_TOL = 0.01
+# How the provenance distribution labels the rows without an embedding on purpose.
+_BY_DESIGN = "(none by design)"
 
 
 try:  # helpers shared by the scripts (scripts/_common.py)
@@ -42,6 +47,33 @@ def connect() -> Any:
     import oracledb
 
     return oracledb.connect(**common.connect_kwargs())
+
+
+def model_distribution(cur: Any, table: str) -> tuple[list[tuple[str, int]], int]:
+    """(model, rows) for every row that should carry an embedding, and the
+    number of rows that have none on purpose. One scan, no inference."""
+    by_design = common.unembedded_by_design_sql()
+    cur.execute(
+        f"""SELECT /*+ NO_PARALLEL */ model, COUNT(*) FROM (
+                SELECT /*+ NO_PARALLEL */
+                       CASE WHEN {by_design} THEN '{_BY_DESIGN}' ELSE NVL(embedding_model, '(NULL)') END AS model
+                FROM {table})
+            GROUP BY model"""
+    )  # nosec B608
+    rows = [(str(m), int(n)) for m, n in cur.fetchall()]
+    return [(m, n) for m, n in rows if m != _BY_DESIGN], sum(n for m, n in rows if m == _BY_DESIGN)
+
+
+def recent_unstamped(cur: Any, table: str) -> int:
+    """Rows that should carry an embedding, written after the newest stamped
+    row, that have no model stamp."""
+    cur.execute(
+        f"""SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {table}
+            WHERE embedding_model IS NULL
+              AND NOT {common.unembedded_by_design_sql()}
+              AND created_at > (SELECT /*+ NO_PARALLEL */ MAX(created_at) FROM {table} WHERE embedding_model IS NOT NULL)"""
+    )  # nosec B608
+    return int(cur.fetchone()[0] or 0)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -66,14 +98,14 @@ def run(args: argparse.Namespace) -> int:
     problems: list[str] = []
 
     # ---- check 1: provenance distribution (no inference) --------------------
-    cur.execute(
-        f"SELECT /*+ NO_PARALLEL */ NVL(embedding_model, '(NULL)'), COUNT(*) FROM {table} GROUP BY embedding_model"
-    )  # nosec B608
-    dist = cur.fetchall()
+    dist, by_design = model_distribution(cur, table)
     total = sum(n for _m, n in dist)
     logger.info("audit: %s rows, models: %s", f"{total:,}",
                 ", ".join(f"{m}={n:,}" for m, n in dist))
-    if total == 0:
+    if by_design:
+        logger.info("audit: %s rows without an embedding by design (turn, session and skill-use rows)",
+                    f"{by_design:,}")
+    if total == 0 and by_design == 0:
         logger.warning("AUDIT FAIL: table is empty")
         return 2
     for model, n in dist:
@@ -84,12 +116,7 @@ def run(args: argparse.Namespace) -> int:
     # NULLs are expected only for rows written before provenance existed; after
     # the plugin restart every new write should be stamped, so flag a nonzero
     # count of *recently written* unstamped rows.
-    cur.execute(
-        f"""SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {table}
-            WHERE embedding_model IS NULL
-              AND created_at > (SELECT /*+ NO_PARALLEL */ MAX(created_at) FROM {table} WHERE embedding_model IS NOT NULL)"""
-    )  # nosec B608
-    recent_null = cur.fetchone()[0] or 0
+    recent_null = recent_unstamped(cur, table)
     if recent_null:
         problems.append(
             f"{recent_null:,} rows written after provenance began still have NULL "

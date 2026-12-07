@@ -142,6 +142,106 @@ class TestRegistryToolCheckFn(unittest.TestCase):
         self.assertFalse(oracle_plugin._registry_tool_check_fn())
 
 
+class TestSyncSkillsToolOnRequest(unittest.TestCase):
+    """#28 item 4: oracle_sync_skills is an operator action with the largest
+    schema of the tool set. Its copy in the 'oracle' toolset is offered only
+    where the profile asks for it with HERMES_ORACLE_SYNC_SKILLS_TOOL, as the
+    provider's own tool list already does. The other seven tools do not depend
+    on the setting."""
+
+    NAME = "HERMES_ORACLE_SYNC_SKILLS_TOOL"
+
+    def setUp(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+        self.ctx = MagicMock()
+        oracle_plugin.register(self.ctx)
+        self.checks = {c.kwargs["name"]: c.kwargs["check_fn"] for c in self.ctx.register_tool.call_args_list}
+        self.all_names = [s["name"] for s in oracle_plugin.TOOL_SCHEMAS]
+
+    def tearDown(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def _offered(self, setting=None, available=True):
+        """The tools Hermes lists for a session: those whose check_fn passes
+        (tools.registry.get_definitions), with the profile's setting as given."""
+        secrets = {} if setting is None else {self.NAME: setting}
+        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)), \
+                patch.object(oracle_plugin._REGISTRY_PROVIDER, "is_available", return_value=available), \
+                patch.dict(os.environ):
+            os.environ.pop(self.NAME, None)
+            return [name for name in self.all_names if self.checks[name]()]
+
+    def test_absent_from_the_default_toolset(self):
+        offered = self._offered()
+        self.assertNotIn("oracle_sync_skills", offered)
+        self.assertEqual(offered, [n for n in self.all_names if n != "oracle_sync_skills"])
+        self.assertEqual(len(offered), len(oracle_plugin.TOOL_SCHEMAS) - 1)
+
+    def test_present_when_requested(self):
+        self.assertEqual(self._offered(setting="1"), self.all_names)
+
+    def test_setting_values(self):
+        for value in ("1", "true", "yes", "on", " TRUE "):
+            self.assertIn("oracle_sync_skills", self._offered(setting=value), value)
+        for value in ("", "0", "false", "no", "off"):
+            self.assertNotIn("oracle_sync_skills", self._offered(setting=value), value)
+
+    def test_setting_is_read_from_the_environment_too(self):
+        with patch.object(oracle_plugin, "get_secret", return_value=None), \
+                patch.object(oracle_plugin._REGISTRY_PROVIDER, "is_available", return_value=True), \
+                patch.dict(os.environ, {self.NAME: "yes"}):
+            self.assertTrue(self.checks["oracle_sync_skills"]())
+
+    def test_the_profile_setting_wins_over_the_environment(self):
+        with patch.object(oracle_plugin, "get_secret", side_effect={self.NAME: "0"}.get), \
+                patch.object(oracle_plugin._REGISTRY_PROVIDER, "is_available", return_value=True), \
+                patch.dict(os.environ, {self.NAME: "1"}):
+            self.assertFalse(self.checks["oracle_sync_skills"]())
+
+    def test_a_request_does_not_override_availability(self):
+        # No driver or no OCI_DB_* settings: no oracle_* tool is offered,
+        # whatever the profile asks for.
+        self.assertEqual(self._offered(setting="1", available=False), [])
+        oracle_plugin._REGISTRY_PROVIDER = None
+        with patch.object(oracle_plugin, "get_secret", side_effect={self.NAME: "1"}.get):
+            self.assertFalse(self.checks["oracle_sync_skills"]())
+
+    def test_only_sync_skills_depends_on_the_setting(self):
+        for name in self.all_names:
+            if name == "oracle_sync_skills":
+                self.assertIs(self.checks[name], oracle_plugin._registry_sync_tool_check_fn)
+            else:
+                self.assertIs(self.checks[name], oracle_plugin._registry_tool_check_fn, name)
+
+    def test_still_registered_with_its_schema_untouched(self):
+        # Registered either way, so a profile that asks for it needs no
+        # restart-time decision; the schema Hermes shows is the full one.
+        schemas = {c.kwargs["name"]: c.kwargs["schema"] for c in self.ctx.register_tool.call_args_list}
+        self.assertEqual(self.ctx.register_tool.call_count, len(oracle_plugin.TOOL_SCHEMAS))
+        want = next(s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_sync_skills")
+        self.assertIs(schemas["oracle_sync_skills"], want)
+
+    def test_a_call_that_arrives_anyway_is_refused(self):
+        # A session that kept the tool from before the setting was turned off
+        # reaches the provider's own refusal, which names the setting.
+        live = oracle_plugin.OracleMemoryProvider()
+        live._pool = MagicMock()
+        live._initialized = True
+        live._session_id = "sess-sync"
+        live._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), sync_skills_tool=False)
+        live.sync_skills = MagicMock()
+        oracle_plugin._register_live_provider(live)
+        handlers = {c.kwargs["name"]: c.kwargs["handler"] for c in self.ctx.register_tool.call_args_list}
+        out = handlers["oracle_sync_skills"]({}, session_id="sess-sync")
+        self.assertIn(self.NAME, out)
+        self.assertIn("not offered", out)
+        live.sync_skills.assert_not_called()
+
+
 class TestMemoryBlockWithheld(unittest.TestCase):
     def test_true_when_memory_absent(self):
         saved = _install_hermes_cli(

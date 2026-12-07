@@ -5,6 +5,7 @@
 - wallet_dir:     where the Oracle wallet is, if there is one.
 - connect_kwargs: arguments for oracledb.connect() from the OCI_* settings.
 - load_plugin:    the provider module, also outside a Hermes process.
+- unembedded_by_design_sql: the rows that have no embedding on purpose.
 
 A script loads this module by path (see load_common in each script), so it
 works when the script is run directly, imported as scripts.<name>, or loaded
@@ -91,6 +92,20 @@ def connect_kwargs() -> dict[str, Any]:
         if password:
             kwargs["wallet_password"] = password
     return kwargs
+
+
+def unembedded_by_design_sql(alias: str = "") -> str:
+    """A SQL condition that holds for a row the provider stored without an
+    embedding on purpose: the turn, session and skill-use rows it writes
+    without a tool call. No search reads those rows, so they are never
+    embedded, and the embedding scripts neither report their NULLs nor fill
+    them. *alias* is the table alias of the statement, if it has one. The
+    condition is never NULL, so NOT (...) keeps every other row."""
+    col = f"{alias}." if alias else ""
+    return (
+        f"({col}embedding IS NULL AND (NVL({col}role, 'fact') IN ('turn', 'session') "
+        f"OR NVL(DBMS_LOB.SUBSTR({col}content, 13, 1), 'x') = '[skill_usage]'))"
+    )
 
 
 def install_host_shims() -> None:
