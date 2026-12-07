@@ -183,7 +183,7 @@ Limits: scoping separates the users of a frontend. It does not separate agents o
 | `oracle_update` | replace a fact's text and/or tags by `memory_id` |
 | `oracle_delete` | delete by `memory_id`, or purge one thread by `session_id` (never skill rows or the shared `skills`/`none` ids). A purge takes `dry_run` to count first, and deletes at most 200 rows unless `max_rows` allows more (up to 10,000) |
 | `oracle_chunk` | split inline text or a disk file in-database (refuses credential and system paths: env files, key directories and files, wallets, `/etc`) |
-| `oracle_sync_skills` | scan, parse, and index skill libraries into vector memory. Offered only when the profile sets `HERMES_ORACLE_SYNC_SKILLS_TOOL=1`; `scripts/sync_skills.py` does the same from a shell |
+| `oracle_sync_skills` | scan, parse, and index skill libraries into vector memory. Offered only when the profile sets `HERMES_ORACLE_SYNC_SKILLS_TOOL=1`, in the `memory` toolset and in the `oracle` toolset alike; `scripts/sync_skills.py` does the same from a shell |
 | `oracle_load_skill` | search, list or load skills from the shared Oracle skill corpus at runtime |
 
 ### Tools and the memory toolset

@@ -587,6 +587,16 @@ def _registry_tool_check_fn() -> bool:
     return provider.is_available()
 
 
+def _registry_sync_tool_check_fn() -> bool:
+    """Registry availability check for oracle_sync_skills alone (#28): an
+    operator action with the largest schema of the tool set, so its copy in
+    the oracle toolset is offered only where the profile asks for it with
+    HERMES_ORACLE_SYNC_SKILLS_TOOL -- the request the provider's own tool list
+    already honours (_sync_tool_offered). Hermes runs this check when it builds
+    a session's tool list, so the setting read is the active profile's. A call
+    that arrives anyway is refused by handle_tool_call."""
+    return _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")) and _registry_tool_check_fn()
+
 
 def _live_provider_of_session(session_id: Any, exclude: Any = None) -> Any:
     """The live provider serving *session_id* in this process, or None."""
@@ -7111,7 +7121,9 @@ def register(ctx) -> None:
                     toolset="oracle",
                     schema=schema,
                     handler=_make_registry_tool_handler(name),
-                    check_fn=_registry_tool_check_fn,
+                    check_fn=(
+                        _registry_sync_tool_check_fn if name == "oracle_sync_skills" else _registry_tool_check_fn
+                    ),
                     description="Oracle 26ai memory tool (oracle toolset, independent of the 'memory' toolset).",
                 )
             except Exception as exc:
