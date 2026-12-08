@@ -4539,6 +4539,9 @@ class OracleMemoryProvider(MemoryProvider):
             policy = (
                 "No memory store is available. Local memory is prohibited."
                 if "oracle_only" in optional
+                # Nothing to wait for in a session that was refused (#103).
+                else "This session has no Oracle memory: the oracle_ tools fail in it, and retrying does not help."
+                if self._refused
                 else "The oracle_ tools fail until it is reachable."
             )
             return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}" + (f"\n{standing}" if standing else "")
@@ -4696,8 +4699,12 @@ class OracleMemoryProvider(MemoryProvider):
         the system prompt is the same on every turn (prompt caching), and a
         busy database is asked once. A rule stored during a session is in
         that session's context already and in the section from the next
-        session on. A failed read is kept as well and not tried again."""
-        if "oracle_only" not in self._tune("optional_rules"):
+        session on. A failed read is kept as well and not tried again.
+
+        "" for a provider that was refused as well (#103): it has no scope
+        to read the rows of, so there is no read that fails, and no line
+        and no WARNING about one."""
+        if "oracle_only" not in self._tune("optional_rules") or self._refused:
             return ""
         with self._standing_lock:
             session_id = self._session_id
