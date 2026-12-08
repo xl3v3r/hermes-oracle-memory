@@ -626,6 +626,82 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
+    def test_a_replace_whose_delete_fails_leaves_the_previous_mirror_as_the_only_row(self):
+        """#87 on a real database: the INSERT and the DELETE of a replace are
+        one transaction. A replace whose DELETE fails on every attempt of the
+        retry ladder ends with exactly one mirror row for the entry, the
+        previous one, and is one failed write in the counts. That holds when
+        the DELETE never reaches the database, and when it runs there and
+        its answer is lost: each attempt's DELETE then finds the previous
+        mirror again, because the attempt before it was rolled back. The
+        session of the failed attempts goes back to the pool with nothing
+        pending, and a replace that works afterwards leaves the new entry as
+        the only row. Every row is written under this test's own session id
+        and its own text."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-replace-{marker}"
+        first = f"The harbor relay {marker} keeps its log for thirty days."
+        second = f"The harbor relay {marker} keeps its log for ninety days."
+        # An error with a database code that names no broken session: the
+        # connection of a failed attempt is released to the pool, not dropped.
+        refused = "ORA-00060: deadlock detected while waiting for resource (raised by this test)"
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret), \
+                patch.object(plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.05):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                delete = provider._delete_memory_mirror
+                deleted = []
+
+                def mirrored():
+                    """The text of the session's rows once the writer has
+                    finished its queue."""
+                    self._settle_writer(provider)
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT content_txt FROM {provider._table} WHERE session_id = :sid",  # nosec B608
+                            {"sid": session_id},
+                        )
+                        return sorted(str(text) for (text,) in cur.fetchall())
+
+                def never_sent(*args, **kwargs):
+                    raise RuntimeError(refused)
+
+                def answer_lost(*args, **kwargs):
+                    deleted.append(delete(*args, **kwargs))
+                    raise RuntimeError(refused)
+
+                provider.on_memory_write("add", "memory", first)
+                self.assertEqual(mirrored(), [first])
+
+                for failing, failures in ((never_sent, 1), (answer_lost, 2)):
+                    with patch.object(provider, "_delete_memory_mirror", side_effect=failing) as attempts, \
+                            self.assertLogs(plugin.logger, level="WARNING") as cm:
+                        provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                        rows = mirrored()
+                    self.assertEqual(rows, [first], failing.__name__)
+                    self.assertEqual(attempts.call_count, plugin._BG_INSERT_ATTEMPTS, failing.__name__)
+                    reports = [r.getMessage() for r in cm.records if "oracle memory mirror failed" in r.getMessage()]
+                    self.assertEqual(len(reports), 1, reports)
+                    self.assertIn("action=replace step=delete target=memory", reports[0])
+                    self.assertEqual(provider.health().get("write_failures"), failures, failing.__name__)
+                self.assertEqual(deleted, [1] * plugin._BG_INSERT_ATTEMPTS)
+
+                provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                self.assertEqual(mirrored(), [second])
+                health = provider.health()
+                self.assertEqual(health.get("write_failures"), 2)
+                self.assertEqual(health.get("write_drops"), {"background": 0, "lifecycle": 0})
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
     def _settle_writer(self, provider):
         """Wait until the background writer finished its queue and no replay
         of kept rows is due or running."""

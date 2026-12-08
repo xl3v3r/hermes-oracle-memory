@@ -10,6 +10,9 @@ turn rows (_write_item_with_retry). What is pinned here:
   embedded) and the same DELETE of the previous entry's mirror;
 - a unit is retried as a whole and cannot store a second copy: its id is
   fixed when it is queued, and a retry first looks the id up;
+- a replace is one transaction (#87): its INSERT and its DELETE are committed
+  together or not at all, so a DELETE that fails on every attempt leaves the
+  previous mirror as the only row of the entry;
 - two writes made in order are applied in order, also across a retry;
 - a unit that still fails is one WARNING and one write_failures count; without
   a pool it goes to a live provider of the same scope and agent id, or is a
@@ -17,14 +20,18 @@ turn rows (_write_item_with_retry). What is pinned here:
 - shutdown drains the queue, and stops the ladder;
 - the caller is never slowed by the database and never sees an exception.
 
-Fully mocked; no database."""
+Fully mocked; no database. The tests of the transaction run the provider's
+own statements against a small table that keeps what a session wrote to
+itself until the session commits (_Database)."""
 
+import logging
 import os
 import re
 import sys
 import threading
 import time
 import unittest
+from typing import Callable
 from unittest.mock import MagicMock, patch
 
 root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -249,7 +256,9 @@ class TestRetryLadder(unittest.TestCase):
 
     def test_a_retry_cannot_store_a_second_copy(self):
         # The first attempt's INSERT was committed but its answer was lost:
-        # the retry finds the id and does not insert again.
+        # the retry finds the id and does not insert again. (An add: the
+        # INSERT of a replace is committed with its DELETE, see
+        # TestAReplaceIsOneTransaction.)
         p = _pooled()
 
         def insert(**kw):
@@ -259,14 +268,15 @@ class TestRetryLadder(unittest.TestCase):
 
         p._insert.side_effect = insert
         with _fast_ladder(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-            p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
+            p.on_memory_write("add", "memory", "new entry")
             _drain(p)
-        self.assertEqual(_steps(p), ["insert", "lookup", "delete"])
+        self.assertEqual(_steps(p), ["insert", "lookup"])
         self.assertEqual(p.health()["write_failures"], 0)
 
-    def test_a_failed_delete_is_retried_without_a_second_insert(self):
-        # replace is one unit of two statements: when the second fails, the
-        # unit runs again and the statement already committed is not repeated.
+    def test_a_failed_delete_is_retried_together_with_the_insert(self):
+        # replace is one unit of two statements in one transaction (#87):
+        # when the second fails nothing was committed, and the unit runs
+        # again from its INSERT, under the same id.
         p = _pooled()
         failing = iter([RuntimeError("ORA-03113: end-of-file on communication channel")])
 
@@ -279,8 +289,11 @@ class TestRetryLadder(unittest.TestCase):
         with _fast_ladder(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             p.on_memory_write("replace", "user", "likes green tea", {"previous_content": "likes black tea"})
             _drain(p)
-        self.assertEqual(_steps(p), ["insert", "delete", "delete"])
-        self.assertEqual(p.log[1][1:], p.log[2][1:])
+        self.assertEqual(_steps(p), ["insert", "delete", "lookup", "insert", "delete"])
+        self.assertEqual(p.log[0][1], p.log[3][1])  # the same row under the same id
+        self.assertEqual(p.log[1][1:], p.log[4][1:])
+        p.conn.rollback.assert_called_once()
+        p.conn.commit.assert_called_once()
         self.assertEqual(p.health()["write_failures"], 0)
 
     def test_an_exhausted_ladder_is_one_warning_and_one_count(self):
@@ -305,18 +318,21 @@ class TestRetryLadder(unittest.TestCase):
         h = p.health()
         self.assertEqual((h["write_failures"], h["write_drops"]), (1, ZERO))
 
-    def test_an_exhausted_delete_names_its_step_and_the_new_entry_stays_mirrored(self):
+    def test_an_exhausted_delete_names_its_step_and_nothing_is_committed(self):
         p = _pooled()
 
         def execute(sql, binds=None):
             p.log.append(("sql", " ".join(sql.split()), binds))
-            raise RuntimeError("ORA-03113: end-of-file")
+            if sql.lstrip().startswith("DELETE"):
+                raise RuntimeError("ORA-03113: end-of-file")
 
         p.cur.execute.side_effect = execute
         with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.on_memory_write("replace", "user", "likes green tea", {"previous_content": "likes black tea"})
             _drain(p)
-        self.assertEqual(_steps(p), ["insert"] + ["delete"] * oracle_plugin._BG_INSERT_ATTEMPTS)
+        retry = ["lookup", "insert", "delete"]
+        self.assertEqual(_steps(p), ["insert", "delete"] + retry * (oracle_plugin._BG_INSERT_ATTEMPTS - 1))
+        p.conn.commit.assert_not_called()
         self.assertEqual(
             _messages(cm),
             ["oracle memory mirror failed: ORA-03113: end-of-file; "
@@ -576,6 +592,399 @@ class TestTheCallerIsNotSlowedAndNotFailed(unittest.TestCase):
         p.on_memory_write("add", "memory", "second")
         _drain(p)
         self.assertEqual(_inserted(p), ["first", "second"])
+
+
+OLD, NEW = "likes black tea", "likes green tea"
+OLD_ID = "md_00000000000000aa"
+# The database rolled the statement back; the session and its transaction live on.
+DEADLOCK = "ORA-00060: deadlock detected while waiting for resource"
+# The session is gone, and with it what it had not committed.
+SESSION_LOST = ("ORA-03113", "DPY-4011")
+LOST = "ORA-03113: end-of-file on communication channel"
+NOT_A_WRITE = ("count", "savepoint", "to savepoint")
+STATEMENTS = (
+    ("INSERT", "insert"), ("DELETE", "delete"), ("SELECT 1 FROM", "lookup"), ("SELECT COUNT(*)", "count"),
+    ("SAVEPOINT", "savepoint"), ("ROLLBACK TO SAVEPOINT", "to savepoint"),
+)
+
+
+class _AnswerLost(RuntimeError):
+    """For _Database.fail: the call is carried out, then its answer is lost
+    and this error is raised."""
+
+
+class _Cursor:
+    def __init__(self, session):
+        self.session, self.rowcount, self.row = session, 0, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, binds=None):
+        self.session.statement(self, sql, binds)
+
+    def executemany(self, sql, binds_list):
+        for binds in binds_list:
+            self.session.statement(self, sql, binds)
+
+    def fetchone(self):
+        return self.row
+
+
+class _Session:
+    """One session of a _Database, behind the connection calls the mirror
+    makes. What it writes is seen by itself alone until commit(); a statement
+    that fails changes nothing; rollback() drops what was not committed."""
+
+    def __init__(self, db, number):
+        self.db, self.number = db, number
+        self.work = []  # not committed: ("insert", memory_id, content, embedded) or ("delete", memory_id)
+        self.mark = 0  # the savepoint: how much of the work it keeps
+        self.broken = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def cursor(self):
+        return _Cursor(self)
+
+    def close(self):
+        self.db.free.append(self)
+
+    def seen(self):
+        """The table as this session reads it: memory_id -> (content, embedded)."""
+        rows = dict(self.db.rows)
+        for step in self.work:
+            if step[0] == "insert":
+                rows[step[1]] = (step[2], step[3])
+            else:
+                rows.pop(step[1], None)
+        return rows
+
+    def call(self, kind, run):
+        """One call to the database: logged, failed when the test says so,
+        else carried out."""
+        self.db.log.append((self.number, kind))
+        if self.broken:
+            raise RuntimeError("DPY-1001: not connected to database")
+        err = self.db.fail(kind)
+        if err is None or isinstance(err, _AnswerLost):
+            run()
+        if err is not None:
+            if str(err).startswith(SESSION_LOST):
+                self.broken, self.work = True, []
+            raise err
+
+    def commit(self):
+        def land():
+            self.db.rows, self.work = self.seen(), []
+            self.db.commits += 1
+
+        self.call("commit", land)
+
+    def rollback(self):
+        self.call("rollback", self.work.clear)
+
+    def statement(self, cur, sql, binds):
+        text = " ".join(sql.split())
+        kind = next(kind for start, kind in STATEMENTS if text.startswith(start))
+        # The driver refuses a bind the statement has no placeholder for,
+        # and a placeholder without a value.
+        named, numbered = set(re.findall(r":([A-Za-z_]\w*)", text)), set(re.findall(r":(\d+)", text))
+        if isinstance(binds, dict):
+            assert named == set(binds) and not numbered, (text, sorted(binds))
+        else:
+            assert not named and len(numbered) == len(binds or ()), (text, binds)
+
+        def run():
+            rows = self.seen()
+            if kind == "insert":
+                memory_id, content = binds[0], binds[4]
+                if memory_id in rows:
+                    raise RuntimeError("ORA-00001: unique constraint (HERMES.SYS_C0012345) violated")
+                self.work.append(("insert", memory_id, content, "VECTOR_EMBEDDING(" in text))
+            elif kind == "delete":
+                hit = [m for m, (content, _) in rows.items() if m.startswith("md_") and content == binds["c"]]
+                self.work += [("delete", m) for m in hit]
+                cur.rowcount = len(hit)
+            elif kind == "lookup":
+                cur.row = (1,) if binds["id"] in rows else None
+            elif kind == "count":
+                cur.row = (len(rows),)
+            elif kind == "savepoint":
+                self.mark = len(self.work)
+            else:
+                del self.work[self.mark:]
+
+        self.call(kind, run)
+
+
+class _Database:
+    """A table of mirror rows with transactions, and the pool in front of it.
+
+    A session that is released keeps what it neither committed nor rolled
+    back, and is the next one handed out: a transaction left open would be
+    committed by whoever uses the session next. (The driver rolls back on
+    release; the mirror is held to more than that.) *fail(kind)* is asked
+    before every call and returns the error to raise, or None."""
+
+    def __init__(self, rows):
+        self.rows = dict(rows)  # committed: memory_id -> (content, embedded)
+        self.free, self.dropped, self.opened = [], [], 0
+        self.log = []  # (session number, kind of call), in order
+        self.commits = 0  # the commits that reached the table
+        self.fail: Callable[[str], BaseException | None] = lambda kind: None
+
+    def acquire(self):
+        if self.free:
+            return self.free.pop()
+        self.opened += 1
+        return _Session(self, self.opened)
+
+    def drop(self, session):
+        session.work = []
+        self.dropped.append(session)
+
+    def mirror(self):
+        """The content of every mirror row in the table."""
+        return sorted(content for content, _ in self.rows.values())
+
+    def calls(self):
+        """What the mirror asked of the database, in order."""
+        return [kind for _, kind in self.log if kind not in NOT_A_WRITE]
+
+
+def _on_a_table(rows=((OLD_ID, (OLD, True)),)):
+    """A provider whose pool is a _Database holding the mirror of one entry.
+    Nothing of the provider is mocked: its own INSERT, DELETE and commits
+    reach the table."""
+    db = _Database(rows)
+    p = oracle_plugin.OracleMemoryProvider()
+    p._pool = db
+    p._initialized = True
+    p._session_id = "sess-1"
+    p._table = "HERMES_AGENT_MEMORY"
+    p._onnx_model = "BGE_BASE_EN_V1_5"
+    return p, db
+
+
+def _failing(kind, *errors):
+    """A _Database.fail that answers the first calls of *kind* with *errors*,
+    one each, and lets every later call through."""
+    queue = iter(errors)
+    return lambda asked: next(queue, None) if asked == kind else None
+
+
+def _always(kind, text):
+    return lambda asked: RuntimeError(text) if asked == kind else None
+
+
+def _replace(p):
+    p.on_memory_write("replace", "user", NEW, {"previous_content": OLD})
+
+
+FAILED_DELETE = (
+    "oracle memory mirror failed: %s; kind=builtin action=replace step=delete target=user session=sess-1"
+)
+
+
+class TestAReplaceIsOneTransaction(unittest.TestCase):
+    """#87: the INSERT of the new entry and the DELETE of the previous
+    entry's mirror are committed together or not at all."""
+
+    def test_a_replace_swaps_the_mirror_with_one_commit_on_one_session(self):
+        p, db = _on_a_table()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            _replace(p)
+            _drain(p)
+        self.assertEqual(db.calls(), ["insert", "delete", "commit"])
+        self.assertEqual(len({session for session, _ in db.log}), 1)
+        self.assertEqual(list(db.rows.values()), [(NEW, True)])  # one row, embedded
+        self.assertTrue(MD_ID.fullmatch(next(iter(db.rows))))
+        self.assertEqual(db.commits, 1)
+
+    def test_a_delete_that_fails_on_every_attempt_leaves_the_previous_mirror_as_the_only_row(self):
+        # The session of a failed attempt lives on (a deadlock), or is gone.
+        for text in (DEADLOCK, LOST):
+            p, db = _on_a_table()
+            db.fail = _always("delete", text)
+            with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                _replace(p)
+                _drain(p)
+            self.assertEqual(db.rows, {OLD_ID: (OLD, True)}, text)  # exactly one mirror row: the previous one
+            self.assertEqual(db.calls().count("delete"), oracle_plugin._BG_INSERT_ATTEMPTS, text)
+            self.assertEqual(db.calls().count("insert"), oracle_plugin._BG_INSERT_ATTEMPTS, text)
+            self.assertEqual(db.commits, 0, text)
+            self.assertEqual(_messages(cm), [FAILED_DELETE % text])  # reported once, with the DELETE's own error
+            h = p.health()
+            self.assertEqual((h["write_failures"], h["write_drops"]), (1, ZERO), text)  # counted once
+            self.assertEqual(len(db.dropped), oracle_plugin._BG_INSERT_ATTEMPTS if text == LOST else 0, text)
+
+    def test_nothing_of_a_failed_replace_is_committed_by_the_next_write(self):
+        # The session that ran the failed attempts goes back to the pool with
+        # nothing pending: the next write commits its own row only.
+        p, db = _on_a_table()
+        db.fail = _always("delete", DEADLOCK)
+        with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _replace(p)
+            p.on_memory_write("add", "user", "walks to work")
+            _drain(p)
+        self.assertEqual(_messages(cm), [FAILED_DELETE % DEADLOCK])
+        self.assertEqual(db.mirror(), [OLD, "walks to work"])
+        self.assertEqual(db.opened, 1)  # the one session, released after each attempt
+        self.assertEqual(db.calls().count("rollback"), oracle_plugin._BG_INSERT_ATTEMPTS)
+        self.assertEqual(p.health()["write_failures"], 1)
+
+    def test_a_rollback_that_fails_is_noted_and_does_not_hide_the_error_of_the_delete(self):
+        # The session is gone, so the rollback cannot be sent either.
+        p, db = _on_a_table()
+        db.fail = _always("delete", LOST)
+        with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm:
+            _replace(p)
+            _drain(p)
+        self.assertEqual(
+            [m for m in _messages(cm) if "rollback failed" in m],
+            ["oracle memory mirror rollback failed: DPY-1001: not connected to database"]
+            * oracle_plugin._BG_INSERT_ATTEMPTS,
+        )
+        self.assertEqual(
+            [r.getMessage() for r in cm.records if r.levelno >= logging.WARNING], [FAILED_DELETE % LOST]
+        )
+
+    def test_an_attempt_that_is_interrupted_is_rolled_back_as_well(self):
+        # Not an Exception: the thread is being ended under the DELETE.
+        p, db = _on_a_table()
+        db.fail = lambda kind: KeyboardInterrupt() if kind == "delete" else None
+        with patch.object(p, "_ensure_write_worker"):  # queued, no writer
+            _replace(p)
+        unit = p._write_queue.get_nowait()["mirror"]
+        with self.assertRaises(KeyboardInterrupt):
+            p._apply_memory_mirror(unit)
+        self.assertEqual(db.calls(), ["insert", "delete", "rollback"])
+        self.assertEqual(db.rows, {OLD_ID: (OLD, True)})
+
+    def test_a_delete_that_fails_once_is_retried_with_its_insert_and_the_new_entry_is_the_only_row(self):
+        p, db = _on_a_table()
+        db.fail = _failing("delete", RuntimeError(DEADLOCK))
+        with _fast_ladder(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            _replace(p)
+            _drain(p)
+        self.assertEqual(db.calls(), ["insert", "delete", "rollback", "lookup", "insert", "delete", "commit"])
+        self.assertEqual(db.mirror(), [NEW])
+        self.assertEqual(db.commits, 1)
+        self.assertEqual(p.health()["write_failures"], 0)
+
+    def test_a_commit_whose_answer_was_lost_is_not_followed_by_a_second_copy(self):
+        # The transaction was committed, but the commit raised: the retry
+        # finds the id and sends nothing more.
+        p, db = _on_a_table()
+        db.fail = _failing("commit", _AnswerLost("DPY-4011: the database or network closed the connection"))
+        with _fast_ladder(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            _replace(p)
+            _drain(p)
+        self.assertEqual(db.calls(), ["insert", "delete", "commit", "rollback", "lookup"])
+        self.assertEqual(db.mirror(), [NEW])
+        self.assertEqual(db.commits, 1)
+        self.assertEqual(p.health()["write_failures"], 0)
+
+    def test_a_commit_that_fails_on_every_attempt_leaves_the_previous_mirror_as_the_only_row(self):
+        p, db = _on_a_table()
+        db.fail = _always("commit", LOST)
+        with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _replace(p)
+            _drain(p)
+        self.assertEqual(db.rows, {OLD_ID: (OLD, True)})
+        self.assertEqual(db.calls().count("delete"), oracle_plugin._BG_INSERT_ATTEMPTS)
+        # The step is the last statement before the commit.
+        self.assertEqual(_messages(cm), [FAILED_DELETE % LOST])
+        self.assertEqual(p.health()["write_failures"], 1)
+
+    def test_an_insert_that_fails_on_every_attempt_sends_no_delete_and_names_its_step(self):
+        # The session breaks under the INSERT: the attempt ends there, with
+        # no second statement on that session, and the next one starts over.
+        p, db = _on_a_table()
+        db.fail = _always("insert", LOST)
+        with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _replace(p)
+            _drain(p)
+        attempt = ["insert", "rollback"]
+        self.assertEqual(db.calls(), attempt + (["lookup"] + attempt) * (oracle_plugin._BG_INSERT_ATTEMPTS - 1))
+        self.assertEqual(db.rows, {OLD_ID: (OLD, True)})
+        self.assertEqual(
+            _messages(cm),
+            [f"oracle memory mirror failed: transaction connection broken: {LOST}; "
+             "kind=builtin action=replace step=insert target=user session=sess-1"],
+        )
+        self.assertEqual(p.health()["write_failures"], 1)
+        self.assertFalse(p._onnx_in_cooldown())  # a lost session is no fault of the model
+
+    def test_an_insert_on_a_session_that_broke_is_sent_again_whole_on_another_one(self):
+        p, db = _on_a_table()
+        db.fail = _failing("insert", RuntimeError(LOST))
+        with _fast_ladder(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            _replace(p)
+            _drain(p)
+        self.assertEqual(db.calls(), ["insert", "rollback", "lookup", "insert", "delete", "commit"])
+        self.assertEqual([session for session, kind in db.log if kind == "insert"], [1, 2])
+        self.assertEqual(list(db.rows.values()), [(NEW, True)])  # with its embedding
+
+    def test_a_row_stored_without_its_embedding_is_queued_for_it_after_the_commit(self):
+        # The model refuses once (a transient condition): the row goes in
+        # with a NULL embedding inside the same transaction, and the backfill
+        # hears of it only once the row can be seen.
+        p, db = _on_a_table()
+        db.fail = _failing("insert", RuntimeError("ORA-04031: unable to allocate 4096 bytes of shared memory"))
+        queued = []
+        p._queue_embed_backfill = lambda memory_id, content: queued.append((memory_id, content, db.commits))
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _replace(p)
+            _drain(p)
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn("inserting with null embedding", _messages(cm)[0])
+        self.assertEqual(db.calls(), ["insert", "insert", "delete", "commit"])
+        self.assertEqual(list(db.rows.values()), [(NEW, False)])
+        self.assertEqual(queued, [(next(iter(db.rows)), NEW, 1)])
+        self.assertEqual(p.health()["write_failures"], 0)
+
+    def test_a_row_that_was_never_committed_is_not_queued_for_its_embedding(self):
+        p, db = _on_a_table()
+        p._onnx_failed_at = time.monotonic()  # in the cooldown the row is sent without its embedding
+        db.fail = _always("delete", DEADLOCK)
+        queued = []
+        p._queue_embed_backfill = lambda memory_id, content: queued.append(memory_id)
+        with _fast_ladder(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _replace(p)
+            _drain(p)
+        self.assertEqual(_messages(cm), [FAILED_DELETE % DEADLOCK])
+        self.assertEqual(db.rows, {OLD_ID: (OLD, True)})
+        self.assertEqual(queued, [])
+
+    def test_the_delete_in_a_caller_s_transaction_is_not_committed_and_returns_its_count(self):
+        p, db = _on_a_table()
+        conn = db.acquire()
+        self.assertEqual(p._delete_memory_mirror("user", OLD, host="host-a", tx_conn=conn), 1)
+        self.assertEqual(p._delete_memory_mirror("user", "no such entry", host="host-a", tx_conn=conn), 0)
+        self.assertEqual(db.calls(), ["delete", "delete"])
+        self.assertEqual({session for session, _ in db.log}, {conn.number})
+        self.assertEqual(db.mirror(), [OLD])  # the caller has not committed
+        conn.commit()
+        self.assertEqual(db.mirror(), [])
+
+    def test_an_add_and_a_remove_commit_on_their_own_as_before(self):
+        p, db = _on_a_table()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            p.on_memory_write("add", "user", NEW)
+            p.on_memory_write("remove", "user", "", {"previous_content": OLD})
+            _drain(p)
+        self.assertEqual(db.calls(), ["insert", "commit", "delete", "commit"])
+        self.assertEqual(db.mirror(), [NEW])
 
 
 if __name__ == "__main__":
