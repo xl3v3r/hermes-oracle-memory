@@ -265,8 +265,11 @@ class TestMemoryMirrorLoss(unittest.TestCase):
                 self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.on_memory_write("replace", "user", "likes green tea", {"previous_content": "likes black tea"})
             _settle(p)
-        ins.assert_called_once()  # the new entry was mirrored, once; the old one stays
+        # Each attempt sends the new entry and the DELETE in one transaction
+        # (#87); none is committed, so the previous mirror is the only row.
+        self.assertEqual(ins.call_count, oracle_plugin._BG_INSERT_ATTEMPTS)
         self.assertEqual(dele.call_count, oracle_plugin._BG_INSERT_ATTEMPTS)
+        p._pool.acquire.return_value.commit.assert_not_called()
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1)
         self.assertIn("oracle memory mirror failed", msgs[0])
