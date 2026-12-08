@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -619,6 +620,148 @@ class TestProviderLive(unittest.TestCase):
                 self.assertEqual(health.get("write_drops"), {"background": 0, "lifecycle": 0})
                 reply = json.loads(provider.handle_tool_call("oracle_get", {"session_id": session_id}))
                 self.assertNotIn("write_loss", reply)
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
+    def _settle_writer(self, provider):
+        """Wait until the background writer finished its queue and no replay
+        of kept rows is due or running."""
+        deadline = time.monotonic() + 120
+        while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
+        self.assertTrue(provider._backlog_idle.wait(120), "the replay of kept rows did not finish")
+
+    def _keeper(self, plugin, provider, home, agent):
+        """A provider of the same profile and scope whose start-up found no
+        database: what it is asked to write is dropped, and kept in the store."""
+        keeper = plugin.OracleMemoryProvider()
+        keeper._hermes_home = Path(home)
+        keeper._session_id = "verify-backlog-keeper"
+        keeper._agent_id = agent
+        keeper._scope_id, keeper._scope_bound = provider._scope_id, True
+        return keeper
+
+    def _stored(self, provider, memory_id):
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT session_id, agent_id, role, target, DBMS_LOB.SUBSTR(content, 400, 1), "  # nosec B608
+                f"JSON_VALUE(metadata, '$.marker'), CASE WHEN embedding IS NULL THEN 0 ELSE 1 END, "
+                f"created_at, CAST(SYSTIMESTAMP AS TIMESTAMP) FROM {provider._table} WHERE memory_id = :id",
+                {"id": memory_id},
+            )
+            return cur.fetchall()
+
+    def test_a_kept_row_is_written_again_with_the_values_it_was_kept_with(self):
+        """#63 on a real database: a row that was dropped and kept in the
+        local store is written by the replay that follows initialize(), on
+        the background writer, with the session, agent, role, target,
+        metadata, text and embed flag it was kept with, and with the time it
+        was captured as its created_at -- not the replaying session's values
+        and not the time of the replay. It then leaves the store, and a
+        second replay stores nothing. The store is a temporary directory;
+        the row is written under this test's own session id."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-backlog-{marker}"
+        replay_session = f"verify-backlog-replay-{marker}"
+        memory_id = f"turn_{marker}"
+        text = f"USER: when is the harbor relay {marker} restarted?\nASSISTANT: On Mondays."
+        age = 2 * 86400.0
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret), tempfile.TemporaryDirectory() as home:
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(replay_session, hermes_home=home, agent_identity=f"now-{marker}")
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                store = plugin._WriteBacklog(plugin._backlog_file(Path(home)))
+                self.assertFalse(store.exists())
+
+                keeper = self._keeper(plugin, provider, home, f"then-{marker}")
+                with self.assertLogs(plugin.logger, level="WARNING") as logs:
+                    keeper._queue_background_insert(
+                        memory_id=memory_id, session_id=session_id, role="turn", content=text, target="memory",
+                        metadata={"kind": "turn", "marker": marker}, embed=False,
+                    )
+                self.assertTrue(logs.records[0].getMessage().endswith(" kept=yes"), logs.records[0].getMessage())
+                raw = sqlite3.connect(str(store.path))
+                raw.execute("UPDATE backlog SET captured_at = captured_at - ?", (age,))
+                raw.commit()
+                raw.close()
+                self.assertEqual(self._stored(provider, memory_id), [])
+
+                # A session of the profile starts: the writer finds the store.
+                provider.initialize(replay_session, hermes_home=home, agent_identity=f"now-{marker}")
+                self._settle_writer(provider)
+                rows = self._stored(provider, memory_id)
+                self.assertEqual(len(rows), 1)
+                session, agent, role, target, content, kept_marker, has_vec, created_at, db_now = rows[0]
+                self.assertEqual((session, agent, role, target, str(content), kept_marker, has_vec),
+                                 (session_id, f"then-{marker}", "turn", "memory", text, marker, 0))
+                stored_age = (db_now - created_at).total_seconds()
+                self.assertGreater(stored_age, age - 300)
+                self.assertLess(stored_age, age + 900)
+                self.assertEqual(store.listing(), [])
+                backlog = provider.health()["write_backlog"]
+                self.assertEqual((backlog["written_again"], backlog["already_stored"], backlog["waiting"]), (1, 0, 0))
+
+                # Nothing is left to replay: a second pass stores nothing.
+                provider._wake_backlog_replay()
+                self._settle_writer(provider)
+                self.assertEqual(len(self._stored(provider, memory_id)), 1)
+                self.assertEqual(self._session_rows(provider, replay_session), [])
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    left += self._session_rows(provider, replay_session, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
+    def test_a_replay_of_a_row_already_stored_counts_as_done_and_stores_nothing_twice(self):
+        """#63 on a real database: a kept row whose memory_id the table holds
+        already is recognised from the server's own answer to the insert (the
+        unique-key error, then one look by id). It counts as done and leaves
+        the store; the stored row keeps its text and the table holds one row
+        of that id. The store is a temporary directory; both rows carry this
+        test's own session id."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-backlog-dup-{marker}"
+        memory_id = f"turn_{marker}"
+        stored_text = f"The harbor relay {marker} was stored before the crash."
+        kept_text = f"The harbor relay {marker} is the copy kept in the store."
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret), tempfile.TemporaryDirectory() as home:
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id, hermes_home=home)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                # The insert went in, and the row stayed in the store all the
+                # same: a crash between the commit and the removal.
+                provider._insert(memory_id=memory_id, session_id=session_id, role="turn", content=stored_text,
+                                 target="memory", metadata={"kind": "turn", "marker": marker}, embed=False)
+                keeper = self._keeper(plugin, provider, home, "hermes")
+                with self.assertLogs(plugin.logger, level="WARNING"):
+                    keeper._queue_background_insert(
+                        memory_id=memory_id, session_id=session_id, role="turn", content=kept_text,
+                        target="memory", metadata={"kind": "turn", "marker": marker}, embed=False,
+                    )
+                store = plugin._WriteBacklog(plugin._backlog_file(Path(home)))
+                self.assertEqual([r["memory_id"] for r in store.listing()], [memory_id])
+
+                provider.initialize(session_id, hermes_home=home)
+                self._settle_writer(provider)
+                rows = self._stored(provider, memory_id)
+                self.assertEqual([str(r[4]) for r in rows], [stored_text])
+                self.assertEqual(self._session_rows(provider, session_id), [memory_id])
+                self.assertEqual(store.listing(), [])
+                backlog = provider.health()["write_backlog"]
+                self.assertEqual((backlog["written_again"], backlog["already_stored"], backlog["parked"]), (0, 1, 0))
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
