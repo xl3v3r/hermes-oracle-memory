@@ -32,6 +32,8 @@ python3 tests/verify_provider.py --env-file <path to your Hermes .env>
 
 The script stores a few test memories, searches for them in each mode, and deletes them again. See [INSTALL.md](INSTALL.md#step-5-verification--testing) for its options.
 
+`hermes memory status` shows that the provider is selected and that its driver and settings are present. It opens no connection and does not look at the plugin's toolset, so it reads `available` also where no `oracle_*` tool reaches a session. [`scripts/doctor.py`](#checking-a-deployment-scriptsdoctorpy) checks both.
+
 ## Configure
 
 Connection secrets go in `$HERMES_HOME/.env` (by default `~/.hermes/.env`; a profile or a service install has its own home) — see the [installation guide](INSTALL.md) for the full walkthrough. Minimum required:
@@ -414,6 +416,84 @@ a gateway that faces the public.
   make this change on its own: it tells the user, and changes the Hermes
   configuration only when the user asks it to. The bundled skills carry this
   section too.
+
+### Checking a deployment: `scripts/doctor.py`
+
+`hermes memory status` cannot tell whether a session has its `oracle_*` tools:
+
+| | `hermes memory status` | `scripts/doctor.py` |
+|---|---|---|
+| Provider selected (`memory.provider`), plugin installed | yes | yes |
+| Driver and the three `OCI_DB_*` settings present | yes (`Status: available`) | yes |
+| The database answers | no: it opens no connection | yes (`SELECT 1`) |
+| `memory.memory_enabled`, `memory.user_profile_enabled` | yes | yes |
+| The `memory` toolset | for `cli` only (`Memory tool`) | every platform |
+| The plugin's own `oracle` toolset | no | every platform |
+| Whether the `oracle_*` tools reach a session | no | every platform |
+| The optional rules in force (`HERMES_ORACLE_OPTIONAL_RULES`) | no | yes |
+
+The provider reports itself available when its driver and settings are there, and Hermes loads it on that answer: a session whose toolsets are both off still gets recall and the memory rules through it. So `Status: available` says nothing about the tools. Run the doctor for that, with the interpreter Hermes itself runs on, from the plugin's directory:
+
+```bash
+<directory>/bin/python scripts/doctor.py --env-file <path to the env file>
+```
+
+- `<directory>` is the environment Hermes is installed in. `hermes doctor` names it under "Python Environment": `Runtime venv staged (<directory>)`. Where that line reads `Virtual environment active` instead, Hermes runs in a virtual environment that was made by hand: use its `python`.
+- `<path to the env file>` is `$HERMES_HOME/.env` (by default `~/.hermes/.env`). The script reads no file on its own; without `--env-file` it takes the settings from the environment.
+- For a profile or a service install, set `HERMES_HOME` to its home for the run.
+
+```text
+version: <plugin version>
+driver: ok (imports)
+settings set: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN
+probe: SELECT 1 ok
+memory.provider: oracle
+memory.memory_enabled: on
+memory.user_profile_enabled: on
+plugin as Hermes loads it: version <plugin version>
+optional rules in force: oracle_only
+toolsets, as Hermes resolves them for a new session:
+platform cli (saved list; tui and desktop sessions run on it): memory off, oracle off; the oracle_* tools reach it: no
+platform cron (no saved list): memory on, oracle on; the oracle_* tools reach it: yes
+platform telegram (saved list): memory off, oracle on; the oracle_* tools reach it: only through the tool catalog
+to get the tools back on cli: take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.cli` exists, add `oracle` to it, then start a new session
+doctor: ATTENTION: no oracle_* tool reaches cli; everything else that was checked is fine
+```
+
+- **Platforms.** Every platform Hermes knows is listed, with or without a saved toolset list, and every platform that has a saved list: a session of a platform without one runs on the platform's defaults minus `agent.disabled_toolsets`. The lines say what Hermes resolves for a new session; the doctor asks Hermes, in a process that loaded the plugin as a session does.
+- **`yes`**: the `memory` toolset is on, and Hermes gives the session the provider's tools. **`only through the tool catalog`**: `memory` is off and the plugin's `oracle` toolset is on, so Hermes offers the tools through its catalog (`tool_search`, then `tool_describe`, then `tool_call`). **`no`**: both are off, or `memory` is off and the plugin's toolset did not register. The line that follows names the fix, as in the section above.
+- **`note:`** under a platform: Hermes resolves no `memory` toolset there by default (`webhook` on Hermes 0.21.6 and 0.23.6), and the plugin does not count that as switched off. A session of that platform is sent no rules digest and no notice about missing tools.
+- **Nothing secret is printed**: names of settings, never their values; of a failed connection the error codes (`ORA-…`, `DPY-…`) and the error type, never the driver's message, which can name the host and the wallet directory.
+
+The last line is the verdict:
+
+| Last line | Exit | Meaning |
+|---|---|---|
+| `doctor: OK` | 0 | everything was checked and is fine |
+| `doctor: ATTENTION: no oracle_* tool reaches <platforms>; …` | 0 | as OK, but those platforms have no tools. A toolset that is off can be the operator's choice, so this is not an error |
+| `doctor: FAILED: <n> problems, …` | 1 | a problem was found; each is a `PROBLEM:` line on stderr. `memory.provider` not set to `oracle` is one: no session loads the plugin then |
+| `doctor: INCOMPLETE: not checked: …` | 3 | what was checked is fine, and the checks named were not made |
+
+`python3 scripts/doctor.py` with an interpreter that cannot import Hermes still checks the driver, the settings, the connection and the optional rules. It cannot read the Hermes configuration: it says so, says how to run it so that it can, and ends with `INCOMPLETE` (or `FAILED`), never with `OK`.
+
+### Rows from a shell: `scripts/memory_cli.py`
+
+`scripts/memory_cli.py` is the supported way to add, search, read and delete a row outside Hermes. It starts the plugin's provider and calls the handlers the `oracle_*` tools use, so a row is written, embedded and found as from a session:
+
+```bash
+python3 scripts/memory_cli.py --env-file <path to the env file> add "The deploy window is Tuesday" --memory-id fact:deploy-window --tags ops,deploy
+python3 scripts/memory_cli.py --env-file <path to the env file> search "deploy window" --top-k 3
+python3 scripts/memory_cli.py --env-file <path to the env file> get --memory-id fact:deploy-window
+python3 scripts/memory_cli.py --env-file <path to the env file> get --tags ops --limit 5
+python3 scripts/memory_cli.py --env-file <path to the env file> get --memory-id fact:deploy-window --delete
+```
+
+- The reply is the tool's JSON on stdout. Exit `0` on success, `1` when the reply is a tool error (the database is unreachable, the row does not exist), `2` on bad usage.
+- `--env-file` and `--table <name>` come before the command. Without `--env-file` the settings are taken from the environment; the script reads no file on its own.
+- `add` takes `--memory-id` (an existing row with that id is updated), `--tags a,b` and `--target memory|user`; `search` takes `--top-k` and `--mode hybrid|vector|text`; `get` takes `--memory-id`, `--tags` and `--limit`. `get --delete` deletes the row `--memory-id` names and nothing else.
+- It needs a Python that has `oracledb`; the interpreter Hermes runs on (above) has it.
+- With `HERMES_ORACLE_SCOPE_MODE=auto` it works on the `global` scope. With `required` the provider refuses it, as it refuses every caller without an identity: each command answers with a tool error that says so (exit `1`).
+- It is the operator's tool. An agent whose session has no `oracle_*` tool does not use it to get round a toolset that is switched off (see [If the `oracle_*` tools are missing](#if-the-oracle_-tools-are-missing)).
 
 ### Duplicates on `oracle_add`
 

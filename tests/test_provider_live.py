@@ -1347,5 +1347,84 @@ class TestProviderLive(unittest.TestCase):
                     self.assertEqual(left, [])
 
 
+class TestOperatorScriptsLive(unittest.TestCase):
+    """#73: the two scripts an operator runs from a shell, started as an
+    operator starts them (a process of their own, the settings in the
+    environment), against a real database."""
+
+    REPO = Path(__file__).resolve().parent.parent
+
+    def setUp(self):
+        if os.environ.get("HERMES_ORACLE_LIVE_TESTS") != "1":
+            self.skipTest(_SKIP)
+
+    def _run(self, home, script, *args):
+        import subprocess
+
+        env = dict(os.environ, HERMES_HOME=home, PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run(
+            [sys.executable, str(self.REPO / "scripts" / script), *args],
+            env=env, cwd=home, capture_output=True, text=True, timeout=300,
+        )
+        self.assertNotIn(os.environ["OCI_DB_PASSWORD"], proc.stdout + proc.stderr, f"{script} printed the password")
+        return proc
+
+    def test_doctor_reaches_the_database(self):
+        """The connection probe passes and no problem is found. This job runs
+        the doctor with an interpreter that has no Hermes, so the toolset
+        state is not looked at: the result asserted is the one of that case
+        (INCOMPLETE, exit 3), on purpose, and never OK."""
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as home:
+            proc = self._run(home, "doctor.py")
+        out = proc.stdout
+        self.assertNotIn(os.environ["OCI_DB_DSN"], out + proc.stderr, "the doctor printed the connect string")
+        self.assertIn("\nprobe: SELECT 1 ok\n", out, out + proc.stderr)
+        self.assertNotIn("PROBLEM", proc.stderr)
+        self.assertRegex(out, r"(?m)^optional rules in force: ")
+        verdict = out.rstrip("\n").splitlines()[-1]
+        if importlib.util.find_spec("hermes_cli") is None:
+            self.assertRegex(out, r"(?m)^hermes configuration: NOT READ")
+            self.assertTrue(verdict.startswith("doctor: INCOMPLETE: not checked: "), verdict)
+            self.assertNotIn("doctor: OK", out)
+            self.assertEqual(proc.returncode, 3, out + proc.stderr)
+        else:  # an interpreter with Hermes reads the configuration of the scratch home
+            self.assertNotEqual(proc.returncode, 3, out + proc.stderr)
+
+    def test_memory_cli_adds_reads_and_deletes_one_row(self):
+        memory_id = f"cli-live-{uuid.uuid4().hex[:16]}"
+        text = f"The quay crane {memory_id} was inspected."
+        with tempfile.TemporaryDirectory() as home:
+            try:
+                added = self._run(home, "memory_cli.py", "add", text, "--memory-id", memory_id, "--tags", "cli-live")
+                self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                self.assertNotIn("error", json.loads(added.stdout))
+
+                read = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id)
+                self.assertEqual(read.returncode, 0, read.stdout + read.stderr)
+                got = json.loads(read.stdout)
+                self.assertEqual(got["count"], 1, got)
+                self.assertEqual(got["results"][0]["memory_id"], memory_id)
+                self.assertIn(text, json.dumps(got["results"][0]))
+
+                by_tag = self._run(home, "memory_cli.py", "get", "--tags", "cli-live", "--limit", "50")
+                self.assertEqual(by_tag.returncode, 0, by_tag.stdout + by_tag.stderr)
+                self.assertIn(memory_id, [row["memory_id"] for row in json.loads(by_tag.stdout)["results"]])
+
+                deleted = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+                self.assertEqual(deleted.returncode, 0, deleted.stdout + deleted.stderr)
+
+                gone = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id)
+                self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+                self.assertEqual(json.loads(gone.stdout)["count"], 0)
+
+                again = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+                self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
+                self.assertIn("error", json.loads(again.stdout))
+            finally:
+                self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+
+
 if __name__ == "__main__":
     unittest.main()
