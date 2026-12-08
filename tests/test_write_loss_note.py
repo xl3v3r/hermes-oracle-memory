@@ -29,7 +29,8 @@ USER = "please remember that the deploy window is Tuesday"
 NOTE_RE = re.compile(
     r"Rows this session's memory provider writes in the background could not be stored\. "
     r"Counters since it started \(not this call\): "
-    r"write_drops background=(\d+) lifecycle=(\d+); write_failures=(\d+)\."
+    r"write_drops background=(\d+) lifecycle=(\d+); write_failures=(\d+)\. "
+    r"Kept in a local store to be written again: (\d+)\."  # #63
 )
 TOOLS = sorted(oracle_plugin.OracleMemoryProvider._TOOL_HANDLERS)
 # What a failing write could leak: row content, ids, a connect string, a user.
@@ -47,11 +48,11 @@ SECRETS = (
 
 
 def _counts(note):
-    """The three counts of a note; fails when the note is anything else."""
+    """The three loss counts of a note; fails when the note is anything else."""
     found = NOTE_RE.fullmatch(note)
     if found is None:
         raise AssertionError(f"not the write-loss note: {note!r}")
-    return found.groups()
+    return found.groups()[:3]
 
 
 def _tuning(*capture):
@@ -177,7 +178,8 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
                 got.pop(KEY),
                 "Rows this session's memory provider writes in the background could not be stored. "
                 "Counters since it started (not this call): "
-                "write_drops background=2 lifecycle=1; write_failures=1.",
+                "write_drops background=2 lifecycle=1; write_failures=1. "
+                "Kept in a local store to be written again: 0.",
                 name,
             )
             self.assertEqual(got, json.loads(canned), name)  # same keys, same values
@@ -247,7 +249,7 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
         p = _lose(_pooled(), background=98765, lifecycle=43210, failures=12345)
         note = json.loads(self._reply(p)[0])[KEY]
         self.assertEqual(_counts(note), ("98765", "43210", "12345"))
-        self.assertLess(len(note), 200)
+        self.assertLess(len(note), 250)
 
     def test_the_note_carries_nothing_but_counts_and_fixed_words(self):
         # Losses of every kind, each with content, ids and a connect string

@@ -33,7 +33,10 @@ write calls in them.
 The rows the provider writes on its own (turn capture, session notes, skill
 use, the memory mirror, skill events) are not tool calls: state.db does not
 record them. The plugin reports each lost one with a WARNING in its log, and
---logs DIR reads those lines.
+--logs DIR reads those lines. A turn, session or skill-use row that could not
+be written is kept by the plugin in a local store (oracle_backlog/backlog.db
+next to state.db) and written again by the plugin itself; the report lists
+what waits there, by kind, id and session, and never reads a row's text.
 
 Usage:
     python3 audit_write_gaps.py                     # offline scan + report
@@ -41,6 +44,7 @@ Usage:
     python3 audit_write_gaps.py --db /path/state.db # custom state.db
     python3 audit_write_gaps.py --check-live        # verify memory_ids in Oracle
     python3 audit_write_gaps.py --logs LOG_DIR      # read the plugin's loss WARNINGs
+    python3 audit_write_gaps.py --backlog FILE      # the plugin's local store of kept rows
     python3 audit_write_gaps.py --output report.txt # save the report to a file
 
 The text report prints no memory content: the content of every entry is in
@@ -166,8 +170,19 @@ LOG_LOSS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"on_skill_lifecycle: (?P<action>\S+) of '(?P<skill>[^']*)' failed: (?P<reason>.*)", re.DOTALL)),
     ("loss-summary", re.compile(
         r"oracle write loss at (?P<when>[^:]+): (?P<total>\d+) write\(s\) dropped or failed since this provider"
-        r" started \(write_drops: (?P<drops>[^;]*); write_failures=(?P<failures>\d+)\); session=(?P<session>\S+)")),
+        r" started \(write_drops: (?P<drops>[^;]*); write_failures=(?P<failures>\d+)\); session=(?P<session>\S+)"
+        r"(?: kept_for_retry=(?P<kept>\d+))?")),
+    # #63: the local store was full and its oldest kept row went, unwritten.
+    ("backlog-row-evicted", re.compile(
+        r"oracle write backlog: evicted the oldest waiting row to make room(?P<reason>.*)", re.DOTALL)),
 )
+# WARNINGs of the plugin's local store that report no lost row (#63), and are
+# therefore not read: a parked row stays in the store, and a store that
+# cannot be used is named by every row it could not keep (kept=no (...)).
+#   "oracle write backlog: row parked after ..."
+#   "oracle write backlog: the local store cannot be used and is left as it is ..."
+# A "background insert" line ends with kept=yes or kept=no (<why>) since #63.
+_LOG_KEPT_RE = re.compile(r"(?:^|\s)kept=(yes|no)(?: \(([^)]*)\))?")
 # The reasons the plugin states in fixed words. An error text is never copied
 # into the report (a driver error can name the DSN or the wallet): the report
 # carries one of these, and the ORA-/DPY- codes of the line.
@@ -187,7 +202,18 @@ LOG_REASONS: tuple[str, ...] = (
 LOG_NO_CONTENT_NOTE = (
     "These rows and events were written by the provider itself (turn capture, session notes, skill use, "
     "the memory mirror, skill events), not by a tool call. The log names them and never carries their "
-    "content, so there is no content to recover here: the report lists what was lost."
+    "content, so there is no content to recover here: the report lists what was lost. A row marked "
+    "kept=yes is in the plugin's local store, and the plugin writes it again on its own."
+)
+# The plugin's local store of kept rows (#63): its place next to state.db and
+# the schema version this script reads (PRAGMA user_version of the file).
+BACKLOG_RELATIVE_PATH = os.path.join("oracle_backlog", "backlog.db")
+BACKLOG_SCHEMA_VERSION = 1
+BACKLOG_NOTE = (
+    "Rows in the local store are not lost: the plugin writes the waiting ones again on its own once writes "
+    "work, each under the memory scope it was kept for. A parked row is not tried again on its own. "
+    "scripts/write_backlog.py of the plugin lists the store, writes it now or empties it. This report "
+    "reads identifiers and counts only, never a row's text."
 )
 _LOG_STAMP = r"(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)"
 _LOG_LINE_RES = (
@@ -1551,6 +1577,7 @@ def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: 
         return {
             "kind": kind, "when": groups["when"], "total": int(groups["total"]), "write_drops": drops,
             "write_failures": int(groups["failures"]), "session": None if session == "-" else session,
+            "kept_for_retry": int(groups["kept"]) if groups.get("kept") else None,
             "timestamp": stamp,
         }
     reason_text = (groups.get("reason") or "") + full[m.end():]
@@ -1559,6 +1586,7 @@ def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: 
     if not session and tag:
         session, session_from = tag, "log tag"
     attempt = re.findall(r"(?:^|[\s;])attempt=(\d+/\d+)", full)
+    kept = _LOG_KEPT_RE.findall(full)
     return {
         "kind": kind,
         "row_kind": _last_field(full, "kind"),
@@ -1570,6 +1598,10 @@ def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: 
         "target": _last_field(full, "target"),
         "skill": groups.get("skill"),
         "attempt": attempt[-1] if attempt else None,
+        # kept in the plugin's local store, to be written again (#63); None on
+        # a line that does not say (an older plugin, or a write never kept)
+        "kept": (kept[-1][0] == "yes") if kept else None,
+        "not_kept_reason": (kept[-1][1] or None) if kept and kept[-1][0] == "no" else None,
         "reason": next((r for r in LOG_REASONS if r in reason_text), None),
         "error_codes": sorted(set(_ERROR_CODE_RE.findall(reason_text))),
         "timestamp": stamp,
@@ -1656,29 +1688,95 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
                  "problems": problems},
         "events": events,
         "events_total": sum(by_kind.values()),
+        "events_kept": sum(e["count"] for e in events if e.get("kept")),
         "by_kind": dict(sorted(by_kind.items())),
         "by_session": dict(sorted(by_session.items())),
         "summaries": summaries,
     }
 
 
-def collect_background_losses(
-    log_paths: list[str] | None, sessions_by_id: dict[str, dict[str, Any]]
-) -> dict[str, Any] | None:
-    """What is known about the rows the provider lost on its own, from every
-    source that records them; None when none was read.
-
-    The log scan is the one source today. It is one input among several by
-    design: a local store of failed rows, if the plugin gains one (#63), is
-    read here as a second source, and its rows -- unlike a log line -- would
-    carry content to recover. Every event names its "source" for that."""
-    if not log_paths:
+def _iso(epoch: Any) -> str | None:
+    try:
+        return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
-    result = scan_logs(log_paths)
+
+
+def read_backlog_store(path: str) -> dict[str, Any] | None:
+    """What waits in the plugin's local store of kept rows (#63); None when
+    there is no such file. The file is opened read-only and only identifiers,
+    times, counts and error codes are selected: a row's text, its metadata,
+    its scope and its error line are never read. A file that cannot be read
+    is reported under "problem" and left as it is."""
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        return None
+    result: dict[str, Any] = {
+        "path": path, "problem": None, "rows": 0, "waiting": 0, "parked": 0, "bytes": 0,
+        "by_kind": {}, "by_error": {}, "with_scope": 0, "entries": [], "note": BACKLOG_NOTE,
+    }
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != BACKLOG_SCHEMA_VERSION:
+                result["problem"] = (f"schema version {version}; this script reads version "
+                                     f"{BACKLOG_SCHEMA_VERSION}")
+                return result
+            rows = conn.execute(
+                "SELECT memory_id, kind, session_id, scoped, kept_at, reason, error_code, replay_error, "
+                "attempts, parked, bytes FROM backlog ORDER BY seq"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        result["problem"] = f"cannot read the store: {type(e).__name__}"
+        return result
+    by_kind: Counter[str] = Counter()
+    by_error: Counter[str] = Counter()
+    for memory_id, kind, session, scoped, kept_at, reason, code, replay_error, attempts, parked, size in rows:
+        error = str(replay_error or code or reason or "?")
+        by_kind[str(kind)] += 1
+        by_error[error] += 1
+        result["entries"].append({
+            "memory_id": memory_id, "row_kind": kind, "session": session, "scoped": bool(scoped),
+            "kept_at": _iso(kept_at), "error": error, "attempts": int(attempts or 0), "parked": bool(parked),
+            "source": "store",
+        })
+        result["bytes"] += int(size or 0)
+        result["parked"] += 1 if parked else 0
+        result["with_scope"] += 1 if scoped else 0
+    result["rows"] = len(rows)
+    result["waiting"] = len(rows) - result["parked"]
+    result["by_kind"] = dict(sorted(by_kind.items()))
+    result["by_error"] = dict(sorted(by_error.items()))
+    return result
+
+
+def collect_background_losses(
+    log_paths: list[str] | None, sessions_by_id: dict[str, dict[str, Any]],
+    backlog_path: str | None = None,
+) -> dict[str, Any] | None:
+    """What is known about the rows the provider could not write on its own,
+    from every source that records them; None when none was read.
+
+    Two sources. The log scan (--logs) names every row and event that was
+    lost or kept; a log line never carries content. The plugin's local store
+    (#63, *backlog_path*) holds the rows that were kept to be written again:
+    it is listed under "backlog", by identifier. Those rows carry their
+    content, but the plugin writes them again itself, so this script neither
+    reads the content nor plans a recovery for them. Every event and entry
+    names its "source"."""
+    backlog = read_backlog_store(backlog_path) if backlog_path else None
+    if not log_paths and backlog is None:
+        return None
+    result = scan_logs(log_paths or [])
+    result["logs"]["read"] = bool(log_paths)
     for event in result["events"]:
         row = sessions_by_id.get(event["session"] or "")
         event["profile"] = (str(row.get("profile_name") or "") or None) if row else None
-    result["sources"] = ["logs"]
+    result["sources"] = [name for name, on in (("logs", bool(log_paths)), ("store", backlog is not None)) if on]
+    result["backlog"] = backlog
     result["recoverable"] = False
     result["note"] = LOG_NO_CONTENT_NOTE
     return result
@@ -1936,7 +2034,7 @@ def format_report(report: dict[str, Any]) -> str:
             f"tool repl{'y' if note['replies'] == 1 else 'ies'} (write_drops {drops}; "
             f"write_failures={note['write_failures']}); the log says which rows"
         )
-    if background is None:
+    if background is None or not background["logs"].get("read", True):
         lines.append("The logs were not read. Rows the provider writes on its own (turns, session notes, "
                      "skill use, the memory mirror, skill events) are not in state.db: the plugin reports "
                      "each lost one in its log. Read them with --logs DIR.")
@@ -1949,6 +2047,9 @@ def format_report(report: dict[str, Any]) -> str:
             lines.append("No loss WARNING of the plugin in these logs.")
         else:
             lines.append(f"Rows and events reported lost: {background['events_total']}")
+            if background.get("events_kept"):
+                lines.append(f"  of these kept in the plugin's local store, to be written again: "
+                             f"{background['events_kept']}")
             for kind, count in background["by_kind"].items():
                 lines.append(f"  {kind}: {count}")
             lines.append("By session:")
@@ -1967,6 +2068,8 @@ def format_report(report: dict[str, Any]) -> str:
                     fields.append("codes=" + ",".join(event["error_codes"]))
                 if event["reason"]:
                     fields.append(f"reason={event['reason']!r}")
+                if event.get("kept") is not None:
+                    fields.append("kept=yes" if event["kept"] else f"kept=no ({event['not_kept_reason'] or '?'})")
                 if event["count"] > 1:
                     fields.append(f"x{event['count']}")
                 lines.append("  " + " ".join(fields))
@@ -1978,8 +2081,32 @@ def format_report(report: dict[str, Any]) -> str:
                     f"Loss summary at {summary['when']} ({summary['timestamp'] or 'no time'}): "
                     f"{summary['total']} write(s); write_drops {drops}; "
                     f"write_failures={summary['write_failures']}; session={summary['session'] or '-'}"
+                    + (f"; kept for another try: {summary['kept_for_retry']}"
+                       if summary.get("kept_for_retry") is not None else "")
                 )
             lines.append(background["note"])
+    backlog = (background or {}).get("backlog")
+    if backlog is not None:
+        lines.append("")
+        lines.append(f"Local store of kept rows: {backlog['path']}")
+        if backlog["problem"]:
+            lines.append(f"  problem: {backlog['problem']} (the file was not changed)")
+        else:
+            lines.append(f"  rows waiting to be written again: {backlog['waiting']}, parked: {backlog['parked']}, "
+                         f"with a memory scope: {backlog['with_scope']}, bytes: {backlog['bytes']}")
+            for title, key in (("by kind", "by_kind"), ("by error", "by_error")):
+                if backlog[key]:
+                    lines.append(f"  {title}: " + ", ".join(f"{k}={v}" for k, v in backlog[key].items()))
+            for entry in backlog["entries"][:_TEXT_EVENT_LIMIT]:
+                lines.append(
+                    f"  {entry['kept_at'] or '(no time)'} kind={entry['row_kind']} memory_id={entry['memory_id']} "
+                    f"session={entry['session']} scope={'yes' if entry['scoped'] else 'no'} "
+                    f"error={entry['error']} attempts={entry['attempts']}"
+                    + (" parked" if entry["parked"] else "")
+                )
+            if len(backlog["entries"]) > _TEXT_EVENT_LIMIT:
+                lines.append(f"  ... {len(backlog['entries']) - _TEXT_EVENT_LIMIT} more in the JSON report")
+        lines.append(backlog["note"])
 
     plan = report["recovery_plan"]
     if plan:
@@ -2043,6 +2170,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--logs", action="append", default=None, metavar="DIR",
                         help="Read the plugin's drop and failure WARNINGs from the *.log files of this "
                              "directory and their rotations (repeatable; a file is read as it is)")
+    parser.add_argument("--backlog", default=None, metavar="FILE",
+                        help="The plugin's local store of rows kept to be written again (default: "
+                             "oracle_backlog/backlog.db next to state.db, when it exists); read-only, "
+                             "identifiers and counts only")
     parser.add_argument("--scope-id", action="append", default=None, metavar="SCOPE",
                         help="A memory scope to look under in the live check, e.g. u:<session key> "
                              "(repeatable): for user-scoped sessions the session data cannot identify")
@@ -2101,10 +2232,15 @@ def main(argv: list[str] | None = None) -> int:
 
     result = classify(write_calls, prose_mentions, failure_hits, live_status, offline, id_forms, unknown_ids)
     plan = recovery_plan(result["gaps"])
-    background = collect_background_losses(args.logs, sessions_by_id)
-    if background is not None:
+    backlog_path = args.backlog or os.path.join(os.path.dirname(os.path.abspath(db_path)), BACKLOG_RELATIVE_PATH)
+    if args.backlog and not os.path.isfile(os.path.expanduser(args.backlog)):
+        print(f"WARN: no file at --backlog {args.backlog}; the local store is not in the report", file=sys.stderr)
+    background = collect_background_losses(args.logs, sessions_by_id, backlog_path)
+    if background is not None and background["logs"]["read"]:
         print(f"  {background['logs']['files_read']} log files, {background['events_total']} rows or events "
               "reported lost by the plugin", file=sys.stderr)
+    if background is not None and background["backlog"] is not None:
+        print(f"  local store of kept rows: {background['backlog']['rows']} rows", file=sys.stderr)
     report = build_report(db_path, sessions, messages, write_calls, result, plan, offline, live_error,
                           scope_check, background, collect_write_loss_notes(paired, sessions_by_id),
                           history["rows"])

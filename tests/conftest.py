@@ -327,3 +327,63 @@ def _no_ambient_env():
     yield
     strip_ambient_env()
     _os.environ.update(removed)
+
+
+# ---------------------------------------------------------------------------
+# The local write backlog (#63) is a file in the profile's Hermes home, and a
+# provider replays what it finds there. No test may create, read or empty the
+# store of a real profile: a provider built here would keep a test's row in
+# it, or "write" the real rows into a mock and remove them. For the length of
+# every test a store path outside the temp dir resolves to no store at all
+# (the row is then lost as before the store existed), in every loaded copy of
+# the plugin, and sqlite3.connect refuses such a path whatever asks for it.
+# Tests that exercise the store use a temporary directory as the profile home.
+# ---------------------------------------------------------------------------
+import sqlite3 as _sqlite3
+
+_PLUGIN_SOURCE = _os.path.realpath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "__init__.py"))
+
+
+def _under_tmp(path) -> bool:
+    try:
+        resolved = _os.path.realpath(str(path))
+        tmp = _os.path.realpath(_tempfile.gettempdir())
+        return _os.path.commonpath([resolved, tmp]) == tmp
+    except (OSError, ValueError):
+        return False
+
+
+def _plugin_copies():
+    """Every loaded copy of the plugin module: the tests import it as
+    __init__, the scripts load it under a name of their own."""
+    for module in list(sys.modules.values()):
+        source = getattr(module, "__file__", None) if isinstance(module, types.ModuleType) else None
+        if (isinstance(source, str) and source.endswith("__init__.py")
+                and _os.path.realpath(source) == _PLUGIN_SOURCE
+                and callable(getattr(module, "_backlog_file", None))):
+            yield module
+
+
+@_pytest.fixture(autouse=True)
+def _no_backlog_outside_tmp(monkeypatch):
+    for module in _plugin_copies():
+        real = module._backlog_file
+
+        def guarded(home, _real=real):
+            path = _real(home)
+            return path if path is not None and _under_tmp(path) else None
+
+        monkeypatch.setattr(module, "_backlog_file", guarded)
+    real_connect = _sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        name = _os.fspath(database) if isinstance(database, (str, bytes, _os.PathLike)) else ""
+        name = name.decode("utf-8", "replace") if isinstance(name, bytes) else name
+        if name.startswith("file:"):  # a URI, as a read-only open uses
+            name = name[len("file:"):].split("?", 1)[0]
+        if _os.path.basename(_os.path.dirname(name)) == "oracle_backlog" and not _under_tmp(name):
+            raise _sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(_sqlite3, "connect", connect)
+    yield

@@ -845,7 +845,8 @@ def _plugin_warning_formats():
 
 
 # The message families the plugin reports a lost row or event with.
-_LOSS_FAMILIES = ("oracle background insert", "oracle memory mirror", "on_skill_lifecycle:", "oracle write loss")
+_LOSS_FAMILIES = ("oracle background insert", "oracle memory mirror", "on_skill_lifecycle:", "oracle write loss",
+                  "oracle write backlog")
 # Start of the format string -> the kind the scan reports it as.
 _KIND_OF_FORMAT = (
     ("oracle background insert dropped:", "background-insert-dropped"),
@@ -857,6 +858,7 @@ _KIND_OF_FORMAT = (
     ("on_skill_lifecycle: provider shutting down; dropping ", "lifecycle-event-dropped"),
     ("on_skill_lifecycle: %s of '%s' failed:", "lifecycle-write-failed"),
     ("oracle write loss at ", "loss-summary"),
+    ("oracle write backlog: evicted the oldest waiting row to make room", "backlog-row-evicted"),
 )
 # WARNINGs of the same families that report no lost row: nothing was dropped
 # (the write waits in the queue) or the skill text itself is at fault.
@@ -866,9 +868,13 @@ _NOT_A_LOSS = (
     "oracle memory mirror: a built-in memory write happened although oracle_only is on",
     "on_skill_lifecycle: skill '%s' has an invalid name",
     "on_skill_lifecycle: skill '%s' of host '%s' is stored from",
+    # #63: a parked row stays in the local store, and a store that cannot be
+    # used is named on the line of every row it could not keep.
+    "oracle write backlog: row parked after",
+    "oracle write backlog: the local store cannot be used",
 )
 _SAMPLES = {"kind": "turn", "memory_id": "turn_ab12cd34", "session": "sess-42", "action": "add",
-            "step": "insert", "target": "memory", "host": "host-a"}
+            "step": "insert", "target": "memory", "host": "host-a", "kept": "yes"}
 
 
 def _fill(fmt):
@@ -912,7 +918,7 @@ class TestLogScan(_AuditCase):
         # Built from the plugin's own format strings: a reworded WARNING, or a
         # new one in these families, fails here instead of going unseen.
         formats = [(n, f) for n, f in _plugin_warning_formats() if f.startswith(_LOSS_FAMILIES)]
-        self.assertGreaterEqual(len(formats), 15)
+        self.assertGreaterEqual(len(formats), 18)
         seen_kinds = set()
         for lineno, fmt in formats:
             with self.subTest(line=lineno, fmt=fmt[:60]):
@@ -945,6 +951,15 @@ class TestLogScan(_AuditCase):
                         self.assertEqual(event["row_kind"], fixed)
                 if "action=%s" in fmt:
                     self.assertEqual(event["action"], "add")
+                # #63: a background row's line says whether the row was kept.
+                if "kept=%s" in fmt:
+                    self.assertIs(event["kept"], True)
+                elif "kept=no (not built)" in fmt:
+                    self.assertEqual((event["kept"], event["not_kept_reason"]), (False, "not built"))
+                else:
+                    self.assertIsNone(event["kept"])
+                if fmt.startswith("oracle background insert"):
+                    self.assertIsNotNone(event["kept"], "a background row's line must say kept=")
                 if "for skill '%s'" in fmt or "of '%s'" in fmt:
                     self.assertRegex(event["skill"], r"^x\d$")
                 self.assertEqual(report["by_kind"], {kinds[0]: 1})
@@ -1216,6 +1231,194 @@ class TestLogScan(_AuditCase):
         report = self._run(build, "--logs", "@TD@/no-such-dir")
         self.assertEqual(report["background_losses"]["events"], [])
         self.assertEqual(len(report["background_losses"]["logs"]["problems"]), 1)
+
+
+class TestBacklogStore(_AuditCase):
+    """#63: the plugin keeps a row it could not write in a local store; the
+    audit lists what waits there. Built with the plugin's own store class,
+    so a change of its schema fails here."""
+
+    SECRET = "the vault code is 4471 and the courier is Marlow"
+
+    @staticmethod
+    def _plugin():
+        import tests.conftest  # noqa: F401
+        import __init__ as oracle_plugin
+
+        return oracle_plugin
+
+    def _keep(self, home, memory_id, *, scope=None, kind="turn", code="DPY-4005", session="sess-7"):
+        plugin = self._plugin()
+        plugin._WriteBacklog(plugin._backlog_file(home)).keep({
+            "memory_id": memory_id, "kind": kind, "session_id": session, "agent_id": "agent-a", "role": "turn",
+            "target": "memory", "metadata": json.dumps({"kind": kind, "note": "Marlow"}), "content": self.SECRET,
+            "scope_id": scope, "embed": False, "captured_at": 1796724000.0, "kept_at": 1796724000.0,
+            "reason": "failed", "error_code": code, "error_line": f"{code}: dbhost.example.invalid timed out",
+        })
+
+    def _store_file(self, td):
+        return td / "oracle_backlog" / "backlog.db"
+
+    def _scan(self, files):
+        """files: {name: text} of a log directory; returns the JSON report."""
+        def build(conn, td):
+            (td / "logs").mkdir()
+            for name, text in files.items():
+                (td / "logs" / name).write_text(text, encoding="utf-8")
+
+        return json.loads(self._run_raw(build, "--logs", "@TD@/logs")[0])
+
+    def test_the_script_reads_the_schema_version_the_plugin_writes(self):
+        self.assertEqual(self.mod.BACKLOG_SCHEMA_VERSION, self._plugin()._BACKLOG_SCHEMA_VERSION)
+        self.assertEqual(self.mod.BACKLOG_RELATIVE_PATH,
+                         os.path.join(self._plugin()._BACKLOG_DIR, self._plugin()._BACKLOG_FILE))
+
+    def test_no_store_and_no_logs_reads_nothing(self):
+        report = json.loads(self._run_raw(lambda conn, td: None)[0])
+        self.assertIsNone(report["background_losses"])
+
+    def test_the_store_next_to_state_db_is_listed_without_content(self):
+        def build(conn, td):
+            self._keep(td, "turn_0011", code="DPY-4005")
+            self._keep(td, "sess_0022", kind="session_end", code="ORA-12899", scope="u:telegram:4242")
+            raw = sqlite3.connect(str(self._store_file(td)))
+            raw.execute("UPDATE backlog SET parked = 1, replay_error = 'ORA-01400' WHERE memory_id = 'sess_0022'")
+            raw.commit()
+            raw.close()
+
+        for fmt in ("json", "text"):
+            with self.subTest(fmt=fmt):
+                text, err, _ = self._run_raw(build, fmt=fmt)
+                for secret in (self.SECRET, "vault", "Marlow", "4471", "u:telegram", "4242", "dbhost"):
+                    self.assertNotIn(secret, text)
+                    self.assertNotIn(secret, err)
+                self.assertIn("local store of kept rows: 2 rows", err)
+                if fmt == "text":
+                    self.assertIn("Local store of kept rows: ", text)
+                    self.assertIn("rows waiting to be written again: 1, parked: 1, with a memory scope: 1, bytes: ", text)
+                    self.assertIn("by kind: session_end=1, turn=1", text)
+                    self.assertIn("by error: DPY-4005=1, ORA-01400=1", text)
+                    self.assertIn("2026-12-08T10:00:00Z kind=turn memory_id=turn_0011 session=sess-7 scope=no "
+                                  "error=DPY-4005 attempts=0\n", text)
+                    self.assertIn("kind=session_end memory_id=sess_0022 session=sess-7 scope=yes "
+                                  "error=ORA-01400 attempts=0 parked\n", text)
+                    self.assertIn("The logs were not read.", text)
+                    self.assertIn("the plugin writes the waiting ones again on its own", text)
+                    continue
+                losses = json.loads(text)["background_losses"]
+                self.assertEqual(losses["sources"], ["store"])
+                self.assertEqual(losses["events"], [])
+                backlog = losses["backlog"]
+                self.assertIsNone(backlog["problem"])
+                self.assertEqual((backlog["rows"], backlog["waiting"], backlog["parked"], backlog["with_scope"]),
+                                 (2, 1, 1, 1))
+                self.assertEqual(backlog["by_kind"], {"session_end": 1, "turn": 1})
+                self.assertEqual(
+                    backlog["entries"][0],
+                    {"memory_id": "turn_0011", "row_kind": "turn", "session": "sess-7", "scoped": False,
+                     "kept_at": "2026-12-08T10:00:00Z", "error": "DPY-4005", "attempts": 0, "parked": False,
+                     "source": "store"},
+                )
+
+    def test_reading_leaves_the_store_as_it_is(self):
+        before = {}
+
+        def build(conn, td):
+            self._keep(td, "turn_0011")
+            before["bytes"] = self._store_file(td).read_bytes()
+            before["path"] = self._store_file(td)
+
+        real = self.mod.read_backlog_store
+
+        def read_and_compare(path):
+            result = real(path)
+            before["after"] = before["path"].read_bytes()
+            before["files"] = sorted(f.name for f in before["path"].parent.iterdir())
+            return result
+
+        with patch.object(self.mod, "read_backlog_store", read_and_compare):
+            self._run_raw(build)
+        self.assertEqual(before["after"], before["bytes"])
+        self.assertEqual(before["files"], ["backlog.db"])
+
+    def test_a_store_given_by_path_and_the_logs_are_two_sources(self):
+        def build(conn, td):
+            (td / "elsewhere").mkdir()
+            self._keep(td / "elsewhere", "turn_0011")
+            (td / "logs").mkdir()
+            (td / "logs" / "agent.log").write_text(_log_line(
+                "oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_0011 "
+                "session=sess-7 attempt=3/3 kept=yes") + _log_line(
+                "oracle background insert dropped: provider not initialized; kind=turn memory_id=turn_0099 "
+                "session=sess-7 kept=no (store locked)"), encoding="utf-8")
+
+        text, _, _ = self._run_raw(build, "--logs", "@TD@/logs", "--backlog", "@TD@/elsewhere/oracle_backlog/backlog.db")
+        losses = json.loads(text)["background_losses"]
+        self.assertEqual(losses["sources"], ["logs", "store"])
+        self.assertEqual([(e["memory_id"], e["kept"], e["not_kept_reason"]) for e in losses["events"]],
+                         [("turn_0011", True, None), ("turn_0099", False, "store locked")])
+        self.assertEqual((losses["events_total"], losses["events_kept"]), (2, 1))
+        self.assertEqual([e["memory_id"] for e in losses["backlog"]["entries"]], ["turn_0011"])
+        text, _, _ = self._run_raw(build, "--logs", "@TD@/logs", "--backlog",
+                                   "@TD@/elsewhere/oracle_backlog/backlog.db", fmt="text")
+        self.assertIn("Rows and events reported lost: 2\n  of these kept in the plugin's local store, "
+                      "to be written again: 1\n", text)
+        self.assertIn("memory_id=turn_0011 session=sess-7 attempt=3/3 codes=DPY-4005 kept=yes", text)
+        self.assertIn("kept=no (store locked)", text)
+
+    def test_a_store_path_that_does_not_exist_is_said(self):
+        text, err, _ = self._run_raw(lambda conn, td: None, "--backlog", "@TD@/nowhere/backlog.db")
+        self.assertIn("WARN: no file at --backlog", err)
+        self.assertIsNone(json.loads(text)["background_losses"])
+
+    def test_a_store_that_cannot_be_read_is_a_problem_and_is_left(self):
+        def not_a_database(conn, td):
+            self._store_file(td).parent.mkdir()
+            self._store_file(td).write_bytes(b"not a database " * 60)
+
+        def newer_schema(conn, td):
+            self._keep(td, "turn_0011")
+            raw = sqlite3.connect(str(self._store_file(td)))
+            raw.execute("PRAGMA user_version = 7")
+            raw.commit()
+            raw.close()
+
+        for build, problem in ((not_a_database, "cannot read the store: DatabaseError"),
+                               (newer_schema, "schema version 7; this script reads version 1")):
+            with self.subTest(problem=problem):
+                backlog = json.loads(self._run_raw(build)[0])["background_losses"]["backlog"]
+                self.assertEqual(backlog["problem"], problem)
+                self.assertEqual((backlog["rows"], backlog["entries"]), (0, []))
+                text = self._run_raw(build, fmt="text")[0]
+                self.assertIn(f"problem: {problem} (the file was not changed)", text)
+
+    def test_the_lines_the_provider_logs_say_whether_the_row_was_kept(self):
+        plugin = self._plugin()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            lines = []
+            for mid, folder in (("turn_00aa", home), ("turn_00bb", home / "gone")):
+                p = plugin.OracleMemoryProvider()
+                p._hermes_home, p._scope_bound = folder, True
+                with self.assertLogs(plugin.logger, level="WARNING") as logs:
+                    p._queue_background_insert(memory_id=mid, session_id="sess-7", role="turn",
+                                               content=self.SECRET, target="memory", metadata={"kind": "turn"})
+                lines.append(_log_line(logs.records[0].getMessage(), stamp=f"2026-12-02 10:00:0{len(lines)},000"))
+            p._drop_counts["background"] = 1
+            with self.assertLogs(plugin.logger, level="WARNING") as logs:
+                p._log_loss_summary("session end")
+            lines.append(_log_line(logs.records[0].getMessage(), stamp="2026-12-02 10:00:09,000"))
+        report = self._scan({"agent.log": "".join(lines)})["background_losses"]
+        self.assertEqual([(e["memory_id"], e["kept"], e["not_kept_reason"]) for e in report["events"]],
+                         [("turn_00aa", True, None), ("turn_00bb", False, "no profile folder")])
+        self.assertEqual(report["summaries"][0]["kept_for_retry"], 0)
+        self.assertEqual(report["summaries"][0]["session"], None)
+
+    def test_a_summary_line_of_an_older_plugin_is_still_read(self):
+        line = _log_line("oracle write loss at shutdown: 2 write(s) dropped or failed since this provider started "
+                         "(write_drops: background=1 lifecycle=0; write_failures=1); session=sess-7")
+        summary = self._scan({"agent.log": line})["background_losses"]["summaries"][0]
+        self.assertEqual((summary["total"], summary["session"], summary["kept_for_retry"]), (2, "sess-7", None))
 
 
 class TestGrouping(_AuditCase):

@@ -20,6 +20,8 @@ import os
 import queue
 import random
 import re
+import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -1673,6 +1675,399 @@ _BG_INSERT_RETRY_MAX_SECS = 4.0
 # The key a tool reply gains while its provider's write-loss counts are above
 # zero (#64, see _with_write_loss). Replies only: no schema, no prompt.
 _WRITE_LOSS_KEY = "write_loss"
+
+# The local write backlog (#63). A turn, session or skill-use row that failed
+# its ladder, or was dropped because no provider could write it, is kept in a
+# small SQLite file in the profile's Hermes home and written again by the
+# background writer once writes work (_keep_row, _replay_pass). The file holds
+# conversation text: its directory is 0700 and the file 0600, set at creation
+# and corrected when found wider. SQLite gives its rollback journal the mode
+# of the database file, and the journal is gone when a write ends; WAL mode is
+# not used (its side files stay, and hold row text until a checkpoint).
+_BACKLOG_DIR = "oracle_backlog"  # beside oracle_wallet in the Hermes home
+_BACKLOG_FILE = "backlog.db"
+_BACKLOG_SCHEMA_VERSION = 1  # PRAGMA user_version of the file
+# Bounds of the store. A turn row is at most about 3,000 characters, so a full
+# store of ordinary turns is near 15 MB; the byte bound holds for long text.
+# The bytes are those of the rows (text, ids, metadata), not the file's size.
+_BACKLOG_MAX_ROWS = 5000
+_BACKLOG_MAX_BYTES = 32 * 1024 * 1024
+# How long one store operation waits for another process's write to end.
+_BACKLOG_BUSY_TIMEOUT_SECS = 2.0
+# One replay pass: at most this many rows, oldest first.
+_BACKLOG_PASS_ROWS = 25
+# A pass claims its rows; a claim nobody refreshed for this long is free
+# again (the process that held it died). Longer than one row's write can take.
+_BACKLOG_CLAIM_LEASE_SECS = 900.0
+# A row whose replay failed this often for a reason of its own is parked.
+# Between two tries of such a row lies at least _BACKLOG_ROW_RETRY_SECS, so a
+# condition of the database that looks like the row's fault (a full
+# tablespace, say) has time to pass before the row is given up on; and a pass
+# in which _BACKLOG_PASS_FAILURES rows failed one after the other ends there,
+# since that many refusals in a row are seldom the rows' fault.
+_BACKLOG_PARK_AFTER = 3
+_BACKLOG_ROW_RETRY_SECS = 900.0
+_BACKLOG_PASS_FAILURES = 3
+# After a pass that a transient error stopped, the next one waits this long.
+_BACKLOG_RETRY_AFTER_SECS = 30.0
+_BACKLOG_SIDE_SUFFIXES = ("-journal", "-wal", "-shm")
+_BACKLOG_ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
+# Key of a queued background row that carries the time it was captured. The
+# writer takes it out before the insert; a kept row is stored with it.
+_CAPTURED_KEY = "captured_at"
+_BACKLOG_DDL = """CREATE TABLE backlog (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT,
+    target TEXT,
+    metadata TEXT NOT NULL,
+    content TEXT NOT NULL,
+    scoped INTEGER NOT NULL,
+    scope_id TEXT,
+    embed INTEGER NOT NULL,
+    captured_at REAL NOT NULL,
+    kept_at REAL NOT NULL,
+    reason TEXT NOT NULL,
+    error_code TEXT,
+    error_line TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    replay_error TEXT,
+    retry_at REAL,
+    parked INTEGER NOT NULL DEFAULT 0,
+    claim_owner TEXT,
+    claim_at REAL,
+    bytes INTEGER NOT NULL
+)"""
+_BACKLOG_COLUMNS = (
+    "memory_id, kind, session_id, agent_id, role, target, metadata, content, scoped, scope_id, embed, "
+    "captured_at, kept_at, reason, error_code, error_line, bytes"
+)
+
+
+class _BacklogUnavailable(RuntimeError):
+    """The local write backlog cannot take or give a row. str() is one of a
+    few fixed phrases: it goes into a WARNING and into health(), so it never
+    carries a path, an error text or anything of a row."""
+
+
+def _backlog_file(home: Any) -> Path | None:
+    """The store of the profile whose Hermes home is *home*; None without one."""
+    return Path(home) / _BACKLOG_DIR / _BACKLOG_FILE if home is not None else None
+
+
+def _backlog_reason(err: BaseException) -> str:
+    """Why the store failed, in fixed words (see _BacklogUnavailable)."""
+    if isinstance(err, _BacklogUnavailable):
+        return str(err)
+    text = str(err).lower()
+    if isinstance(err, sqlite3.OperationalError):
+        if "locked" in text or "busy" in text:
+            return "store locked"
+        if "full" in text:
+            return "disk full"
+        if "readonly" in text or "unable to open" in text:
+            return "store not writable"
+        return "store error"
+    if isinstance(err, sqlite3.DatabaseError):
+        return "store unreadable"  # not a database, or a damaged one
+    if isinstance(err, OSError):
+        import errno
+
+        if err.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            return "disk full"
+        if err.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return "store not writable"
+        if err.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "no profile folder"
+    return "store error"
+
+
+class _WriteBacklog:
+    """The SQLite file that holds background rows until they are written
+    (#63). One file per profile, shared by every process of that profile.
+
+    Every method opens its own connection and closes it: a call is one short
+    transaction (BEGIN IMMEDIATE), another process's write is waited for at
+    most _BACKLOG_BUSY_TIMEOUT_SECS, and no handle outlives the call. Every
+    failure is raised as _BacklogUnavailable. A file this version cannot read
+    (not a database, another program's, another schema version) is never
+    written to, replaced or removed.
+
+    scope: the memory scope a row belongs to; None is HERMES_ORACLE_SCOPE_MODE
+    off, which is a case of its own and matches no scope's rows."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def exists(self) -> bool:
+        """True when the file is there. One stat; opens and creates nothing."""
+        try:
+            return self.path.is_file()
+        except OSError:
+            return False
+
+    def _secure(self, create: bool) -> None:
+        """Owner-only modes: set when the directory and the file are created,
+        corrected when one of them, or a side file of SQLite, is found wider."""
+        folder = self.path.parent
+        if create:
+            if not folder.parent.is_dir():
+                raise _BacklogUnavailable("no profile folder")  # the home itself is never created
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+            os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+        if os.name != "posix":
+            return
+        wanted = [(folder, 0o700), (self.path, 0o600)]
+        wanted += [(Path(str(self.path) + suffix), 0o600) for suffix in _BACKLOG_SIDE_SUFFIXES]
+        for path, mode in wanted:
+            try:
+                found = stat.S_IMODE(os.stat(path).st_mode)
+            except FileNotFoundError:
+                continue
+            if found & 0o077:
+                os.chmod(path, mode)
+
+    def _open(self, create: bool) -> sqlite3.Connection | None:
+        """A connection to the store, its schema checked. None when the file
+        does not exist (or holds no schema yet) and *create* is false."""
+        if not create and not self.exists():
+            return None
+        conn: sqlite3.Connection | None = None
+        try:
+            if create:
+                self._secure(True)
+            conn = sqlite3.connect(str(self.path), timeout=_BACKLOG_BUSY_TIMEOUT_SECS, isolation_level=None)
+            if not create:
+                self._secure(False)
+            # A row that leaves the store leaves no text behind in the file.
+            conn.execute("PRAGMA secure_delete = ON")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]:
+                    raise _BacklogUnavailable("store unreadable")  # another program's file
+                if not create:
+                    conn.close()
+                    return None
+                conn.execute("PRAGMA auto_vacuum = FULL")
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA user_version").fetchone()[0] == 0:  # not created meanwhile
+                    conn.execute(_BACKLOG_DDL)
+                    conn.execute(f"PRAGMA user_version = {_BACKLOG_SCHEMA_VERSION}")
+                conn.execute("COMMIT")
+            elif version != _BACKLOG_SCHEMA_VERSION:
+                raise _BacklogUnavailable("store schema is not this version's")
+            return conn
+        except Exception as e:
+            if conn is not None:
+                conn.close()
+            raise _BacklogUnavailable(_backlog_reason(e)) from None
+
+    def _run(self, create: bool, work: Callable[[sqlite3.Connection], Any], empty: Any) -> Any:
+        """*work(conn)* in one write transaction; *empty* when there is no
+        store and none is to be created."""
+        try:
+            conn = self._open(create)
+        except _BacklogUnavailable:
+            raise
+        except Exception as e:
+            raise _BacklogUnavailable(_backlog_reason(e)) from None
+        if conn is None:
+            return empty
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = work(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            return result
+        except _BacklogUnavailable:
+            raise
+        except Exception as e:
+            raise _BacklogUnavailable(_backlog_reason(e)) from None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _scope_sql(scope: str | None) -> tuple[str, tuple[Any, ...]]:
+        return ("scoped = 0", ()) if scope is None else ("scoped = 1 AND scope_id = ?", (scope,))
+
+    def keep(self, row: dict[str, Any]) -> list[dict[str, Any]]:
+        """Store *row* (the columns of _BACKLOG_COLUMNS but "scoped" and
+        "bytes"; "scope_id" None for scoping off). A memory_id the store holds
+        already stays as it is. When the store is over a bound afterwards the
+        oldest waiting row goes, then the oldest parked one, until it fits;
+        the kind, memory_id and session of every row evicted are returned."""
+        memory_id, content = row.get("memory_id"), row.get("content")
+        if not isinstance(memory_id, str) or not memory_id or not isinstance(content, str):
+            raise _BacklogUnavailable("row not storable")
+        values = dict(row, scoped=int(row.get("scope_id") is not None), embed=int(bool(row.get("embed"))))
+        values["bytes"] = size = sum(
+            len(str(values.get(k) or "").encode("utf-8", "replace"))
+            for k in ("memory_id", "session_id", "agent_id", "metadata", "content", "scope_id", "error_line")
+        )
+        if size > _BACKLOG_MAX_BYTES:
+            raise _BacklogUnavailable("row larger than the store")
+        names = [n.strip() for n in _BACKLOG_COLUMNS.split(",")]
+
+        def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            cur = conn.execute(
+                f"INSERT OR IGNORE INTO backlog ({_BACKLOG_COLUMNS}) VALUES ({', '.join('?' * len(names))})",  # nosec B608
+                [values.get(n) for n in names],
+            )
+            evicted: list[dict[str, Any]] = []
+            if not cur.rowcount:
+                return evicted
+            new = cur.lastrowid
+            while True:
+                rows, total = conn.execute("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM backlog").fetchone()
+                if rows <= _BACKLOG_MAX_ROWS and total <= _BACKLOG_MAX_BYTES:
+                    return evicted
+                victim = conn.execute(
+                    "SELECT seq, kind, memory_id, session_id FROM backlog WHERE seq <> ? ORDER BY parked, seq LIMIT 1",
+                    (new,),
+                ).fetchone()
+                if victim is None:
+                    return evicted
+                conn.execute("DELETE FROM backlog WHERE seq = ?", (victim[0],))
+                evicted.append({"kind": victim[1], "memory_id": victim[2], "session_id": victim[3]})
+
+        return self._run(True, work, [])
+
+    def claim(self, scope: str | None, owner: str, limit: int, *, now: float | None = None) -> list[dict[str, Any]]:
+        """Take up to *limit* waiting rows of *scope* for *owner*, oldest
+        first: rows no pass holds, and rows whose claim ran out. Parked rows
+        are never taken, and a row whose replay failed is not taken before
+        its next try is due. Returns the rows, with every column."""
+        stamp = time.time() if now is None else now
+        scope_sql, scope_binds = self._scope_sql(scope)
+
+        def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(
+                f"SELECT * FROM backlog WHERE parked = 0 AND {scope_sql} "  # nosec B608
+                "AND (claim_owner IS NULL OR claim_at < ?) AND (retry_at IS NULL OR retry_at <= ?) "
+                "ORDER BY seq LIMIT ?",
+                (*scope_binds, stamp - _BACKLOG_CLAIM_LEASE_SECS, stamp, int(limit)),
+            )]
+            conn.executemany(
+                "UPDATE backlog SET claim_owner = ?, claim_at = ? WHERE seq = ?",
+                [(owner, stamp, r["seq"]) for r in rows],
+            )
+            return rows
+
+        return self._run(False, work, [])
+
+    def take(self, seq: int, owner: str) -> bool:
+        """True when *owner* still holds row *seq*: its claim is refreshed and
+        one more attempt is counted. Called right before the row is written."""
+        def work(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE backlog SET claim_at = ?, attempts = attempts + 1 "
+                "WHERE seq = ? AND claim_owner = ? AND parked = 0",
+                (time.time(), seq, owner),
+            )
+            return cur.rowcount == 1
+
+        return self._run(False, work, False)
+
+    def done(self, seq: int) -> None:
+        """Row *seq* is in the database: remove it from the store."""
+        self._run(False, lambda conn: conn.execute("DELETE FROM backlog WHERE seq = ?", (seq,)) and None, None)
+
+    def failed(self, seq: int, error: str) -> bool:
+        """The replay of row *seq* failed for a reason of its own (*error*: a
+        code or an exception name). Its claim ends and its next try is due
+        after _BACKLOG_ROW_RETRY_SECS; True when this failure parked the row."""
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute(
+                "UPDATE backlog SET failures = failures + 1, replay_error = ?, claim_owner = NULL, claim_at = NULL, "
+                "retry_at = ?, parked = CASE WHEN failures + 1 >= ? THEN 1 ELSE 0 END WHERE seq = ?",
+                (error, time.time() + _BACKLOG_ROW_RETRY_SECS, _BACKLOG_PARK_AFTER, seq),
+            )
+            row = conn.execute("SELECT parked FROM backlog WHERE seq = ?", (seq,)).fetchone()
+            return bool(row and row[0])
+
+        return self._run(False, work, False)
+
+    def release(self, owner: str) -> None:
+        """End every claim *owner* still holds."""
+        self._run(
+            False,
+            lambda conn: conn.execute(
+                "UPDATE backlog SET claim_owner = NULL, claim_at = NULL WHERE claim_owner = ?", (owner,)
+            ) and None,
+            None,
+        )
+
+    def stats(self) -> dict[str, int]:
+        """Rows waiting, rows parked and the bytes of all of them."""
+        def work(conn: sqlite3.Connection) -> dict[str, int]:
+            waiting, parked, size = conn.execute(
+                "SELECT COALESCE(SUM(parked = 0), 0), COALESCE(SUM(parked), 0), COALESCE(SUM(bytes), 0) FROM backlog"
+            ).fetchone()
+            return {"waiting": int(waiting), "parked": int(parked), "bytes": int(size)}
+
+        return self._run(False, work, {"waiting": 0, "parked": 0, "bytes": 0})
+
+    def listing(self) -> list[dict[str, Any]]:
+        """What is in the store, oldest first, for an operator: identifiers,
+        times, counts and codes. Never a row's text, its metadata, its scope
+        or an error line."""
+        def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute(
+                "SELECT seq, memory_id, kind, session_id, scoped, embed, captured_at, kept_at, reason, error_code, "
+                "attempts, failures, replay_error, parked, claim_owner IS NOT NULL AS claimed, bytes "
+                "FROM backlog ORDER BY seq"
+            )]
+
+        return self._run(False, work, [])
+
+    def count(self, scope: str | None, *, parked: bool = False) -> int:
+        """Rows of *scope* that wait (or, with *parked*, that are parked)."""
+        scope_sql, scope_binds = self._scope_sql(scope)
+        return self._run(
+            False,
+            lambda conn: int(conn.execute(
+                f"SELECT COUNT(*) FROM backlog WHERE parked = ? AND {scope_sql}",  # nosec B608
+                (int(parked), *scope_binds),
+            ).fetchone()[0]),
+            0,
+        )
+
+    def unpark(self, scope: str | None) -> int:
+        """Let the parked rows of *scope* be tried again; returns how many."""
+        scope_sql, scope_binds = self._scope_sql(scope)
+        return self._run(
+            False,
+            lambda conn: conn.execute(
+                f"UPDATE backlog SET parked = 0, failures = 0, retry_at = NULL WHERE parked = 1 AND {scope_sql}",  # nosec B608
+                scope_binds,
+            ).rowcount,
+            0,
+        )
+
+    def clear(self, *, parked_only: bool = False) -> int:
+        """Delete every row (or every parked row); returns how many."""
+        return self._run(
+            False,
+            lambda conn: conn.execute(
+                "DELETE FROM backlog" + (" WHERE parked = 1" if parked_only else "")
+            ).rowcount,
+            0,
+        )
 # Skill-corpus write transactions (#41): a lifecycle ingest/archive or one
 # skill of a bulk sync that fails with a transient lock or pool conflict
 # (_TRANSIENT_WRITE_MARKERS) is run again as a whole, at most
@@ -2683,8 +3078,24 @@ class OracleMemoryProvider(MemoryProvider):
         self._drop_counts = {"background": 0, "lifecycle": 0}
         self._write_failures = 0
         self._loss_reported: tuple[Any, ...] | None = None
+        # The local write backlog (#63). Counts since this provider was
+        # created: rows it kept, rows it wrote again, rows it found already
+        # stored, rows the bounds evicted, rows the store did not take.
+        self._backlog_counts = {"kept": 0, "written_again": 0, "already_stored": 0, "evicted": 0, "not_kept": 0}
+        # What the writer thread knows without looking at the file: rows of
+        # this provider's scope may be waiting; a pass is due; the time
+        # (monotonic) before which no pass starts; no pass is due or running.
+        self._backlog_pending = False
+        self._replay_due = False
+        self._backlog_not_before = 0.0
+        self._backlog_idle = threading.Event()
+        self._backlog_idle.set()
+        self._backlog_reported: set[str] = set()  # store troubles already stated
         # Memory scope, bound in initialize(). None = HERMES_ORACLE_SCOPE_MODE=off.
         self._scope_id: str | None = None
+        # True once initialize() derived a scope without an error. A provider
+        # that failed closed has no scope to keep a row under (#63).
+        self._scope_bound = False
         self._scope_key = ""  # the caller's session key the scope came from
         self._scope_inherited = False  # taken from the parent of a forked agent
         self._scope_ns: Any = ""
@@ -2759,16 +3170,19 @@ class OracleMemoryProvider(MemoryProvider):
         with self._counter_lock:
             drops = dict(self._drop_counts)
             failures = self._write_failures
+            kept = self._backlog_counts["kept"]
             state = (tuple(sorted(drops.items())), failures)
             total = sum(drops.values()) + failures
             if not total or state == self._loss_reported:
                 return
             self._loss_reported = state
+        # kept_for_retry (#63): how many of them are in the local store, to
+        # be written again. It comes last, so the line still begins as before.
         logger.warning(
             "oracle write loss at %s: %d write(s) dropped or failed since this provider started "
-            "(write_drops: %s; write_failures=%d); session=%s",
+            "(write_drops: %s; write_failures=%d); session=%s kept_for_retry=%d",
             when, total, " ".join(f"{k}={n}" for k, n in sorted(drops.items())), failures,
-            self._session_id or "-",
+            self._session_id or "-", kept,
         )
 
     def _transient_write_retry(self, err: BaseException, attempt: int, what: str) -> bool:
@@ -2814,7 +3228,9 @@ class OracleMemoryProvider(MemoryProvider):
         it still failed after the background writer's retries.
         _log_loss_summary states both keys in the log when a session ends or
         the provider shuts down, and _with_write_loss adds them to a tool
-        reply while one is above zero."""
+        reply while one is above zero.
+        write_backlog (#63) is the local store of rows kept to be written
+        again: see _backlog_health."""
         rows_count = 0
         if self._pool:
             try:
@@ -2844,6 +3260,7 @@ class OracleMemoryProvider(MemoryProvider):
             "vector_index": self._vector_index_kind,
             "write_drops": drops,
             "write_failures": failures,
+            "write_backlog": self._backlog_health(),
             # The mode only: the scope itself names a user.
             "scope": "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL,
         }
@@ -2944,6 +3361,7 @@ class OracleMemoryProvider(MemoryProvider):
         )
         self._scope_id, self._scope_key, self._scope_inherited = derived.scope, derived.key, derived.inherited
         self._scope_ns = ""
+        self._scope_bound = not derived.error
         if derived.error:
             self._fail_closed(derived.error)
             return
@@ -3004,6 +3422,8 @@ class OracleMemoryProvider(MemoryProvider):
                 password, current_fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s,
                 pool_min, pool_max, pool_increment,
             )
+        if self._pool is not None:
+            self._wake_backlog_replay()
 
     def _fail_closed(self, reason: str) -> None:
         """No usable scope: this provider must not read or write. An earlier
@@ -3015,6 +3435,7 @@ class OracleMemoryProvider(MemoryProvider):
             old_ref, self._pool_ref = self._pool_ref, None
             self._initialized = False
             self._pool_fingerprint = ""
+        self._scope_bound = False
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
@@ -4208,9 +4629,20 @@ class OracleMemoryProvider(MemoryProvider):
                 return
             reason = "provider shut down" if self._initialized else "provider not initialized"
             kind = (metadata or {}).get("kind") or role or "?"
+            # #63: the row is kept in the local store when there is one to
+            # keep it in, and the line says whether it was. This is the one
+            # place the caller's thread does file work, bounded by
+            # _BACKLOG_BUSY_TIMEOUT_SECS: the report below has to say it.
+            kept = self._keep_row(
+                {
+                    "memory_id": memory_id, "session_id": session_id, "role": role, "content": content,
+                    "target": target, "metadata": metadata, "embed": embed,
+                },
+                "dropped", reason,
+            )
             logger.warning(
-                "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s",
-                reason, kind, memory_id, session_id or "-",
+                "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
+                reason, kind, memory_id, session_id or "-", kept,
             )
             self._record_drop("background")
             return
@@ -4223,6 +4655,9 @@ class OracleMemoryProvider(MemoryProvider):
                 "target": target,
                 "metadata": metadata,
                 "embed": embed,
+                # When the row was captured (#63): kept with the row if it
+                # cannot be written, and never passed to the insert.
+                _CAPTURED_KEY: time.time(),
             }
         )
         self._ensure_write_worker()
@@ -4237,17 +4672,25 @@ class OracleMemoryProvider(MemoryProvider):
     def _write_worker_loop(self) -> None:
         while True:
             try:
-                item = self._write_queue.get(timeout=0.5)
+                # A replay of kept rows that is due (#63) runs when no row of
+                # the live session waits: the queue is emptied first.
+                item = self._write_queue.get_nowait() if self._replay_due else self._write_queue.get(timeout=0.5)
             except queue.Empty:
                 if self._write_stop.is_set():
+                    self._backlog_idle.set()
                     return
+                if self._replay_due:
+                    self._replay_backlog()
                 continue
             try:
-                self._write_item_with_retry(item)
+                if "replay" in item:  # initialize() found a store file (_wake_backlog_replay)
+                    self._request_replay()
+                elif self._write_item_with_retry(item):
+                    self._note_write_ok()
             finally:
                 self._write_queue.task_done()
 
-    def _write_item_with_retry(self, item: dict[str, Any]) -> None:
+    def _write_item_with_retry(self, item: dict[str, Any]) -> bool:
         """Insert one queued background row, retrying transient failures a
         bounded number of times with exponential backoff (#42: DPY-4005 pool
         timeouts arrive in bursts and the next attempt usually lands).
@@ -4260,16 +4703,23 @@ class OracleMemoryProvider(MemoryProvider):
 
         An item under "mirror" is a built-in memory mirror write (#64): the
         same ladder, each attempt running the whole unit
-        (_apply_memory_mirror), and its own WARNING line."""
+        (_apply_memory_mirror), and its own WARNING line.
+
+        #63: a row that still fails is kept in the local store, to be written
+        again once writes work, and its WARNING says whether it was kept. A
+        mirror unit is not kept: it is a delete and an insert, and replayed
+        after later edits it could bring back an entry the user removed.
+        Returns True when the write was stored."""
         mirror = item.get("mirror")
         kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+        row = {k: v for k, v in item.items() if k != _CAPTURED_KEY}
         for attempt in range(1, _BG_INSERT_ATTEMPTS + 1):
             try:
                 if mirror is not None:
                     self._apply_memory_mirror(mirror)
                 else:
-                    self._insert(**item)
-                return
+                    self._insert(**row)
+                return True
             except Exception as e:
                 if attempt >= _BG_INSERT_ATTEMPTS or self._write_stop.is_set():
                     if mirror is not None:
@@ -4279,16 +4729,302 @@ class OracleMemoryProvider(MemoryProvider):
                             mirror.get("target"), mirror.get("session_id") or "-",
                         )
                     else:
+                        kept = self._keep_row(item, "failed", e)
                         logger.warning(
-                            "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d",
+                            "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d "
+                            "kept=%s",
                             e, kind, item.get("memory_id"), item.get("session_id") or "-",
-                            attempt, _BG_INSERT_ATTEMPTS,
+                            attempt, _BG_INSERT_ATTEMPTS, kept,
                         )
                     with self._counter_lock:
                         self._write_failures += 1
-                    return
+                    return False
                 delay = min(_BG_INSERT_RETRY_BASE_SECS * (2 ** (attempt - 1)), _BG_INSERT_RETRY_MAX_SECS)
                 time.sleep(delay)
+        return False
+
+    # -- the local write backlog (#63) ---------------------------------------
+    def _backlog_store(self) -> "_WriteBacklog | None":
+        """The store of this provider's profile; None without a Hermes home."""
+        path = _backlog_file(self._hermes_home or _hermes_home_path())
+        return _WriteBacklog(path) if path is not None else None
+
+    def _backlog_scope_known(self) -> bool:
+        """True when this provider has a scope to keep and replay rows under
+        (scoping off is one): its last initialize() derived one. False before
+        initialize(), and for a provider that failed closed: it must neither
+        keep a row nor write one. An open pool does not make it true:
+        _revive_with_last_config opens one and derives no scope."""
+        return self._scope_bound
+
+    def _backlog_trouble(self, reason: str) -> None:
+        """Say once per provider and reason that the store cannot be used."""
+        if reason in self._backlog_reported:
+            return
+        self._backlog_reported.add(reason)
+        logger.warning("oracle write backlog: the local store cannot be used and is left as it is (%s)", reason)
+
+    def _keep_row(self, item: dict[str, Any], how: str, why: Any) -> str:
+        """Put a background row that could not be written into the local
+        store, with what the insert would have bound: the id, the session the
+        row names or this provider's, this provider's agent id and scope, the
+        embed flag, and the time the row was captured. *how* is "failed" (the
+        ladder ended; *why* is the error) or "dropped" (no provider could
+        write it; *why* is the reason in fixed words).
+
+        Returns what the caller's WARNING ends with: "yes", or "no (<why
+        not>)" when the store did not take the row, which is then lost as it
+        was before the store existed. Every row the bounds evicted to make
+        room is one WARNING and one count. Never raises."""
+        reason = ""
+        evicted: list[dict[str, Any]] = []
+        try:
+            if not self._backlog_scope_known():
+                raise _BacklogUnavailable("no memory scope")
+            store = self._backlog_store()
+            if store is None:
+                raise _BacklogUnavailable("no profile folder")
+            metadata = item.get("metadata") or {}
+            now = time.time()
+            captured = item.get(_CAPTURED_KEY)
+            code = _BACKLOG_ERROR_CODE_RE.search(str(why)) if isinstance(why, BaseException) else None
+            evicted = store.keep({
+                "memory_id": item.get("memory_id"),
+                "kind": str(metadata.get("kind") or item.get("role") or "?"),
+                "session_id": item.get("session_id") or self._session_id or "none",
+                "agent_id": self._agent_id,
+                "role": item.get("role"),
+                "target": item.get("target"),
+                "metadata": json.dumps(metadata),
+                "content": item.get("content"),
+                "scope_id": self._scope_id,
+                "embed": bool(item.get("embed", True)),
+                "captured_at": float(captured) if type(captured) in (int, float) else now,
+                "kept_at": now,
+                "reason": how,
+                "error_code": code.group(0) if code else None,
+                "error_line": _error_line(why) if isinstance(why, BaseException) else str(why),
+            })
+        except _BacklogUnavailable as e:
+            reason = str(e)
+        except Exception as e:
+            reason = "store error"
+            logger.debug("oracle write backlog: keeping a row failed: %s", type(e).__name__)
+        with self._counter_lock:
+            self._backlog_counts["not_kept" if reason else "kept"] += 1
+            self._backlog_counts["evicted"] += len(evicted)
+        for row in evicted:
+            logger.warning(
+                "oracle write backlog: evicted the oldest waiting row to make room; "
+                "kind=%s memory_id=%s session=%s",
+                row["kind"], row["memory_id"], row["session_id"] or "-",
+            )
+        if reason:
+            return f"no ({reason})"
+        self._backlog_pending = True
+        return "yes"
+
+    def _backlog_health(self) -> dict[str, Any]:
+        """health()["write_backlog"]: the store ("none" while no file exists,
+        "ok", or why it cannot be read), the rows waiting and parked in it
+        and their bytes (every scope of the profile; None when it cannot be
+        read), and this provider's counts since it was created. Counts only.
+        Reads the file when there is one; never creates it."""
+        with self._counter_lock:
+            counts = dict(self._backlog_counts)
+        state: str = "none"
+        stats: dict[str, Any] = {"waiting": 0, "parked": 0, "bytes": 0}
+        try:
+            store = self._backlog_store()
+            if store is not None and store.exists():
+                stats, state = store.stats(), "ok"
+        except _BacklogUnavailable as e:
+            state, stats = str(e), {"waiting": None, "parked": None, "bytes": None}
+        except Exception:
+            state, stats = "store error", {"waiting": None, "parked": None, "bytes": None}
+        return {"store": state, **stats, **counts}
+
+    def _wake_backlog_replay(self) -> None:
+        """initialize() has a pool: if the profile has a store file, have the
+        background writer look into it once. One stat on this thread; the
+        writer is started only when the file exists, so a profile that never
+        lost a row pays nothing. A sub agent's provider does not look: it
+        writes no capture rows, and every one of them would start a writer."""
+        if self._agent_context not in ("primary", ""):
+            return
+        try:
+            store = self._backlog_store()
+            if store is None or not store.exists():
+                return
+            self._write_queue.put({"replay": True})
+            self._ensure_write_worker()
+        except Exception as e:
+            logger.debug("oracle write backlog: replay not started: %s", type(e).__name__)
+
+    def _request_replay(self) -> None:
+        """Writer thread: a replay pass is due once the queue is empty."""
+        self._backlog_pending = True
+        self._backlog_idle.clear()
+        self._replay_due = True
+
+    def _note_write_ok(self) -> None:
+        """Writer thread: a background write was stored. If rows may be
+        waiting, and the last pass was not just stopped by a transient
+        error, a replay is due. No file is touched here."""
+        if self._backlog_pending and time.monotonic() >= self._backlog_not_before:
+            self._request_replay()
+
+    def _replay_backlog(self) -> None:
+        """Run one replay pass on the writer thread. Never raises into the
+        writer loop. When the pass wrote its fill and more rows may wait, or
+        it made way for a row of the live session, the next pass is due."""
+        self._replay_due = False
+        again = False
+        try:
+            again = self._replay_pass()
+        except _BacklogUnavailable as e:
+            if str(e) == "store locked":
+                # Another process is writing the file: not a fault of the
+                # store. The rows wait for a later pass.
+                self._backlog_not_before = time.monotonic() + _BACKLOG_RETRY_AFTER_SECS
+            else:
+                self._backlog_pending = False
+                self._backlog_trouble(str(e))
+        except Exception as e:
+            self._backlog_pending = False
+            self._backlog_trouble(f"replay error {type(e).__name__}")
+        if again and not self._write_stop.is_set():
+            self._replay_due = True
+        else:
+            self._backlog_idle.set()
+
+    def _replay_pass(self) -> bool:
+        """Write up to _BACKLOG_PASS_ROWS kept rows of this provider's scope
+        again, oldest first. True when another pass should follow at once.
+
+        Only rows kept under exactly this scope are taken (scoping off is its
+        own case), and only by a provider with a pool. The rows are claimed
+        in the store first, so a second process of the profile does not take
+        them; each claim is refreshed right before its row is written. The
+        pass ends early when shutdown begins, when a row of the live session
+        is queued (it goes first; the pass resumes after it), at the first
+        error that says the database or the connection is in trouble, and
+        after _BACKLOG_PASS_FAILURES rows in a row that the database refused.
+        A row is removed from the store only after its insert committed, or
+        after the table was found to hold its id."""
+        if self._pool is None or self._write_stop.is_set() or not self._backlog_scope_known():
+            return False
+        store = self._backlog_store()
+        if store is None or not store.exists():
+            self._backlog_pending = False
+            return False
+        owner = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
+        rows = store.claim(self._scope_id, owner, _BACKLOG_PASS_ROWS)
+        if not rows:
+            self._backlog_settle(store)
+            return False
+        counts = {"written_again": 0, "already_stored": 0, "failed": 0}
+        failed_in_a_row = 0
+        ended = ""
+        try:
+            for row in rows:
+                if self._write_stop.is_set() or self._pool is None:
+                    ended = "shutdown"
+                    break
+                if not self._write_queue.empty():
+                    ended = "live row"
+                    break
+                if not store.take(row["seq"], owner):
+                    continue  # the claim ran out and another pass has the row
+                outcome, error = self._replay_row(row)
+                if outcome == "stop":
+                    ended = "transient"
+                    break
+                if outcome in ("written_again", "already_stored"):
+                    counts[outcome] += 1
+                    failed_in_a_row = 0
+                    store.done(row["seq"])
+                    continue
+                counts["failed"] += 1
+                failed_in_a_row += 1
+                if store.failed(row["seq"], error):
+                    logger.warning(
+                        "oracle write backlog: row parked after %d failed attempts to write it again (%s); "
+                        "kind=%s memory_id=%s session=%s",
+                        _BACKLOG_PARK_AFTER, error, row["kind"], row["memory_id"], row["session_id"] or "-",
+                    )
+                if outcome == "failed, stop" or failed_in_a_row >= _BACKLOG_PASS_FAILURES:
+                    ended = "transient"
+                    break
+        finally:
+            try:
+                store.release(owner)
+            except _BacklogUnavailable:
+                pass  # the claims run out with their lease
+            with self._counter_lock:
+                self._backlog_counts["written_again"] += counts["written_again"]
+                self._backlog_counts["already_stored"] += counts["already_stored"]
+            if any(counts.values()):
+                logger.info(
+                    "oracle write backlog: %d kept row(s) written again, %d found already stored, %d failed",
+                    counts["written_again"], counts["already_stored"], counts["failed"],
+                )
+        if ended == "transient":
+            self._backlog_not_before = time.monotonic() + _BACKLOG_RETRY_AFTER_SECS
+            return False
+        if ended == "shutdown":
+            return False
+        if ended == "live row" or len(rows) >= _BACKLOG_PASS_ROWS:
+            return True
+        self._backlog_settle(store)
+        return False
+
+    def _backlog_settle(self, store: "_WriteBacklog") -> None:
+        """After a pass that found no more rows to take: is anything of this
+        scope still waiting (a row another pass holds, or one whose next try
+        is not due yet)? If so a later write looks again, though no sooner
+        than _BACKLOG_RETRY_AFTER_SECS from now; if not, nothing looks until
+        this provider keeps a row or starts again."""
+        self._backlog_pending = store.count(self._scope_id) > 0
+        if self._backlog_pending:
+            self._backlog_not_before = time.monotonic() + _BACKLOG_RETRY_AFTER_SECS
+
+    def _replay_row(self, row: dict[str, Any]) -> tuple[str, str]:
+        """Write one kept row through the normal insert, with the values it
+        was kept with. Returns (outcome, error): "written_again";
+        "already_stored" when the database answered the insert with its
+        unique-key error and the table holds the id (the insert went in
+        earlier: before a crash, or with an attempt that was reported as
+        failed); "stop" for an error that is not the row's fault (a pool or
+        lock conflict, a dead session, a timeout, no pool); "failed" for one
+        that is (the database refused the row), and "failed, stop" for an
+        error with no database code, which counts against the row and also
+        ends the pass, so that trouble of an unknown kind costs one row one
+        attempt. *error* is a code or an exception name, never a text."""
+        try:
+            self._insert(
+                memory_id=row["memory_id"], session_id=row["session_id"], role=row["role"],
+                content=row["content"], target=row["target"], metadata=json.loads(row["metadata"] or "{}"),
+                embed=bool(row["embed"]), agent_id=row["agent_id"],
+                age_secs=max(0.0, time.time() - float(row["captured_at"])),
+            )
+            return "written_again", ""
+        except Exception as e:
+            err: Exception = e
+        if "ORA-00001" in str(err):
+            try:
+                if self._memory_id_stored(row["memory_id"]):
+                    return "already_stored", ""
+            except Exception as e:
+                err = e
+        if self._pool is None or _is_transient_write_error(err) or _is_session_error(err):
+            return "stop", ""
+        code = _BACKLOG_ERROR_CODE_RE.search(str(err))
+        if code and code.group(0).startswith("ORA-"):
+            return "failed", code.group(0)
+        if isinstance(err, _PolicyError):
+            return "failed", type(err).__name__
+        return "failed, stop", code.group(0) if code else type(err).__name__
 
     def _queue_memory_mirror(self, unit: dict[str, Any]) -> None:
         """Enqueue one built-in memory mirror write (#64) for the single
@@ -4697,12 +5433,16 @@ class OracleMemoryProvider(MemoryProvider):
     )
     _INSERT_ROW_COLUMNS = ", turn_index, chunk_index, turn_id, conv_ref"
 
-    def _insert_sql(self, *, embed: bool, row_columns: bool) -> str:
+    def _insert_sql(self, *, embed: bool, row_columns: bool, aged: bool = False) -> str:
         """The INSERT for one row shape.
 
         embed: the database computes the embedding from a bound text;
         otherwise the embedding is NULL and the row is embedded later.
-        row_columns: also write turn_index, chunk_index, turn_id, conv_ref."""
+        row_columns: also write turn_index, chunk_index, turn_id, conv_ref.
+        aged: created_at is the database's time minus a bound number of
+        seconds, for a kept row written again (#63): the row gets the time it
+        was captured at, in the clock every other row's created_at is in. An
+        ordinary write (aged false) keeps its statement, to the byte."""
         n = itertools.count(1)
 
         def bind() -> str:
@@ -4710,7 +5450,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         values = [bind() for _ in range(5)]  # memory_id, session_id, agent_id, role, content
         values.append(f"VECTOR_EMBEDDING({self._onnx_model} USING {bind()} AS DATA)" if embed else "NULL")
-        values.append("SYSTIMESTAMP")
+        values.append(f"SYSTIMESTAMP - NUMTODSINTERVAL({bind()}, 'SECOND')" if aged else "SYSTIMESTAMP")
         values += [bind(), bind(), bind()]  # target, metadata, content_txt
         values += [bind() if embed else "NULL", "SYSTIMESTAMP"]  # embedding_model, embedding_updated_at
         columns = self._INSERT_COLUMNS
@@ -4728,17 +5468,21 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _insert_binds(self, row: dict[str, Any], *, embed_chars: int | None, row_columns: bool) -> tuple[Any, ...]:
         """The bind tuple for _insert_sql. *embed_chars* is how much of the
-        content goes to the embedding model; None is the NULL-embedding shape."""
+        content goes to the embedding model; None is the NULL-embedding shape.
+        A kept row written again (#63) names its own agent ("agent_id") and
+        its age in seconds ("age_secs", the bind of the aged statement)."""
         content = row.get("content")
         binds: list[Any] = [
             row.get("memory_id"),
             row.get("session_id") or self._session_id or "none",
-            self._agent_id,
+            row.get("agent_id") or self._agent_id,
             row.get("role"),
             content,
         ]
         if embed_chars is not None:
             binds.append(self._safe_embed_text(content, embed_chars))
+        if row.get("age_secs") is not None:
+            binds.append(row["age_secs"])
         binds += [row.get("target"), json.dumps(row.get("metadata") or {}), self._safe_varchar_bytes(content, 4000)]
         if embed_chars is not None:
             binds.append(self._onnx_model)
@@ -4750,6 +5494,7 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _insert_rows(
         self, rows: list[dict[str, Any]], run: Any, *, what: str, row_columns: bool, raise_duplicate: bool,
+        aged: bool = False,
     ) -> list[tuple[str, str]]:
         """Write *rows* through *run(sql, binds_list)*, embedding in the database.
 
@@ -4765,7 +5510,7 @@ class OracleMemoryProvider(MemoryProvider):
             return [self._insert_binds(r, embed_chars=embed_chars, row_columns=row_columns) for r in rows]
 
         def insert_null() -> list[tuple[str, str]]:
-            run(self._insert_sql(embed=False, row_columns=row_columns), binds(None))
+            run(self._insert_sql(embed=False, row_columns=row_columns, aged=aged), binds(None))
             return [(str(r["memory_id"]), str(r["content"])) for r in rows if r.get("memory_id") and r.get("content")]
 
         if not self._onnx_model:
@@ -4778,7 +5523,7 @@ class OracleMemoryProvider(MemoryProvider):
             logger.info("ONNX in cooldown; writing %d row(s) with NULL embeddings and queueing backfill", len(rows))
             return insert_null()
 
-        sql = self._insert_sql(embed=True, row_columns=row_columns)
+        sql = self._insert_sql(embed=True, row_columns=row_columns, aged=aged)
         try:
             run(sql, binds(_EMBED_TEXT_CHARS))
             return []
@@ -4856,10 +5601,18 @@ class OracleMemoryProvider(MemoryProvider):
         target: str,
         metadata: dict | None = None,
         embed: bool = True,
+        agent_id: str | None = None,
+        age_secs: float | None = None,
     ) -> None:
         """Insert one row and commit. A duplicate memory_id raises the
         database error (ORA-00001) unchanged; a memory_id longer than the
         table's MEMORY_ID column raises _IdTooLong before any statement (#77).
+
+        agent_id and age_secs are for a kept row that is written again (#63,
+        _replay_row): the agent the row was captured for instead of this
+        provider's, and how long ago it was captured, which becomes its
+        created_at. Without them the statement and its binds are those of
+        every other write.
 
         embed=False stores the row with a NULL embedding and leaves it that
         way: no in-database inference, no vector-index entry, no backfill. It
@@ -4884,13 +5637,20 @@ class OracleMemoryProvider(MemoryProvider):
             "memory_id": memory_id, "session_id": session_id, "role": role,
             "content": content, "target": target, "metadata": metadata,
         }
+        aged = age_secs is not None
+        if agent_id:
+            row["agent_id"] = agent_id
+        if aged:
+            row["age_secs"] = age_secs
         if not embed:
             run(
-                self._insert_sql(embed=False, row_columns=False),
+                self._insert_sql(embed=False, row_columns=False, aged=aged),
                 [self._insert_binds(row, embed_chars=None, row_columns=False)],
             )
             return
-        pending = self._insert_rows([row], run, what="insert", row_columns=False, raise_duplicate=True)
+        pending = self._insert_rows(
+            [row], run, what="insert", row_columns=False, raise_duplicate=True, aged=aged,
+        )
         for mid, text in pending:
             self._queue_embed_backfill(mid, text)
 
@@ -6393,7 +7153,7 @@ class OracleMemoryProvider(MemoryProvider):
             # row: report and count it, never DEBUG (#64).
             logger.warning(
                 "oracle background insert dropped: session note not built (%s); "
-                "kind=session_end memory_id=- session=%s",
+                "kind=session_end memory_id=- session=%s kept=no (not built)",
                 _error_line(e), self._session_id or "-",
             )
             self._record_drop("background")
@@ -7455,12 +8215,15 @@ class OracleMemoryProvider(MemoryProvider):
         with self._counter_lock:
             drops = dict(self._drop_counts)
             failures = self._write_failures
+            kept = self._backlog_counts["kept"]
         if not sum(drops.values()) + failures:
             return ""
         kinds = " ".join(f"{k}={n}" for k, n in sorted(drops.items()))
+        # The last sentence (#63): how many of them are in the local store.
         return (
             "Rows this session's memory provider writes in the background could not be stored. "
-            f"Counters since it started (not this call): write_drops {kinds}; write_failures={failures}."
+            f"Counters since it started (not this call): write_drops {kinds}; write_failures={failures}. "
+            f"Kept in a local store to be written again: {kept}."
         )
 
     def _with_write_loss(self, reply: str) -> str:

@@ -41,6 +41,8 @@ The script sits next to this file (`scripts/audit_write_gaps.py`). `--db` overri
 
 The log directory is the `logs` directory of the Hermes home, next to `state.db`.
 
+The plugin's local store of rows kept to be written again (`oracle_backlog/backlog.db` next to `state.db`) is listed whenever it exists; `--backlog FILE` names another one. See [Rows kept by the plugin](#rows-kept-by-the-plugin).
+
 ## What it scans
 
 | Source | Signal |
@@ -97,11 +99,22 @@ Rows the provider writes on its own (turns, session notes, skill use, the built-
 | `memory-mirror-dropped`, `memory-mirror-failed` | `oracle memory mirror dropped:` / `failed:` |
 | `lifecycle-event-dropped` | `on_skill_lifecycle: dropping`, `on_skill_lifecycle: provider closed; dropping`, `on_skill_lifecycle: provider shutting down; dropping` |
 | `lifecycle-write-failed` | `on_skill_lifecycle: <operation> of '<skill>' failed:` |
+| `backlog-row-evicted` | `oracle write backlog: evicted the oldest waiting row to make room;` |
 | loss summaries | `oracle write loss at session end:` / `at shutdown:` |
 
 Each event is reported by kind, session and `memory_id` where the line carries them, with the row kind, the skill and action, and the `ORA-`/`DPY-` codes of the error. The error text itself is not copied. A line in any other shape is ignored, never guessed at; a line found in two logs (`agent.log` and `errors.log` both receive every WARNING) is one event.
 
+A `background insert` line ends with `kept=yes` or `kept=no (<why>)`: whether the plugin put the row into its local store to write it again. The event carries it (`kept`, `not_kept_reason`), the report counts the kept ones apart, and a loss summary carries `kept_for_retry`. A line of an older plugin says neither, and its event has `kept` empty. Two WARNINGs of the store are not losses and are not read: `oracle write backlog: row parked after ...` (the row stays in the store) and `oracle write backlog: the local store cannot be used ...` (every row it could not keep says so on its own line).
+
 **These rows have no content to recover**: the log names them and never carries their content. The report says so and plans nothing for them. A tool reply that carried the provider's `write_loss` note is listed too: it says that such rows were lost in that session, and the log says which.
+
+## Rows kept by the plugin
+
+A turn, session or skill-use row the plugin could not write is kept in `oracle_backlog/backlog.db` in the Hermes home, and the plugin writes it again on its own once writes work. The audit lists what is there: rows waiting and parked, bytes, counts by kind and by error code, and one line per row with its kind, `memory_id`, session, whether it has a memory scope, the time it was kept and its attempts.
+
+- The file is opened read-only, and only identifiers, times, counts and codes are read. A row's text, its metadata, its scope and its error text are never read, in the text report and in the JSON report alike.
+- These rows are not gaps and get no recovery plan: the plugin replays them, each under the scope it was kept for. A parked row is one the database refused three times; `scripts/write_backlog.py` of the plugin lists the store, replays it (`replay --parked --apply` for parked rows) or empties it.
+- A file that cannot be read (damaged, or written by a plugin version with another schema) is reported as a problem and left as it is.
 
 ## Recovery (opt-in, user confirms)
 

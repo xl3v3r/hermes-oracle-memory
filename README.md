@@ -100,27 +100,62 @@ The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` name
 
 ### Write failures
 
-A row the provider writes on its own can be lost: the database is unreachable, the pool is busy past the retries, the provider never started or has shut down. The log reports it, with one WARNING per lost row and one summary line, and the session is told in its tool results (see below):
+A row the provider writes on its own can fail to reach the database: the database is unreachable, the pool is busy past the retries, the provider never started or has shut down. The log reports it, with one WARNING per row and one summary line, and the session is told in its tool results (see below). A turn, session or skill-use row is then kept on this machine and written again once writes work (see [Rows kept to be written again](#rows-kept-to-be-written-again)); the other writes are lost:
 
 | WARNING line starts with | Meaning | Count in `health()` |
 |---|---|---|
-| `oracle background insert dropped:` | a turn, session or skill-use row had no provider with an open pool to write it | `write_drops["background"]` |
-| `oracle background insert failed:` | a queued row still failed after its retries | `write_failures` |
+| `oracle background insert dropped:` | a turn, session or skill-use row had no provider with an open pool to write it. The line ends with `kept=yes`, or `kept=no (<why>)` | `write_drops["background"]` |
+| `oracle background insert failed:` | a queued row still failed after its retries. The line ends with `kept=yes`, or `kept=no (<why>)` | `write_failures` |
 | `oracle memory mirror dropped:` | a write of the built-in memory tool was not mirrored: no provider with an open pool to write it, or it could not be queued (`not queued`) | `write_drops["background"]` |
 | `oracle memory mirror failed:` | a queued mirror write still failed after its retries (`step=insert` or `step=delete` names the statement) | `write_failures` |
 | `on_skill_lifecycle: dropping` | a skill event reached no writer: no usable provider, a user-scoped provider with no provider beside it that writes skill events, skill roots not resolved, usage row not built, writer not started | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: provider closed; dropping`, `on_skill_lifecycle: provider shutting down; dropping` | a skill writer found the pool closed, or stopped with an event still waiting | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: <operation> of '<skill>' failed:` | a skill write still failed after its retries | `write_drops["lifecycle"]` |
-| `oracle write loss at session end:`, `oracle write loss at shutdown:` | the summary: the counts by kind | both keys |
+| `oracle write loss at session end:`, `oracle write loss at shutdown:` | the summary: the counts by kind, and `kept_for_retry=<n>`, how many of those rows are kept | both keys |
+| `oracle write backlog: evicted the oldest waiting row to make room;` | the local store was full: the oldest kept row was removed, unwritten, for a new one | `write_backlog["evicted"]` |
+| `oracle write backlog: row parked after 3 failed attempts to write it again` | a kept row the database refuses: it stays in the store and is not tried again on its own. Not a loss | `write_backlog["parked"]` |
+| `oracle write backlog: the local store cannot be used and is left as it is` | the store file cannot be read (damaged, another program's, written by a newer version). Stated once per provider. Not a loss in itself; the rows that could not be kept say so on their own lines | `write_backlog["store"]` |
 
 - Each line names what was lost: the row kind (`kind=turn`, `session_end`, `skill_usage`, `builtin`) and the session id, or the skill and the action, and the error when there was one. It never carries the row's content.
 - A provider whose start-up failed logs one `dropped` line for every turn it would have stored, for as long as the session runs. `HERMES_ORACLE_CAPTURE=none` stops the turn and session rows, and their lines.
 - The summary is logged when a session ends and when the provider shuts down, only if a count is above zero, and once per set of counts. The counts are the provider's totals since it was created, not one session's.
-- `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`.
-- While a count of a provider is above zero, every `oracle_*` tool reply that provider answers carries one more key, `write_loss`, on success and error replies alike: `"write_loss": "Rows this session's memory provider writes in the background could not be stored. Counters since it started (not this call): write_drops background=2 lifecycle=0; write_failures=1."` It holds the counts and fixed words only, and the counts are the provider's totals, as in the summary. A reply has no such key while every count is zero, and nothing is added to the prompt, a tool schema or a tool description.
+- `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`, and the local store under `write_backlog`.
+- While a count of a provider is above zero, every `oracle_*` tool reply that provider answers carries one more key, `write_loss`, on success and error replies alike: `"write_loss": "Rows this session's memory provider writes in the background could not be stored. Counters since it started (not this call): write_drops background=2 lifecycle=0; write_failures=1. Kept in a local store to be written again: 0."` It holds the counts and fixed words only, and the counts are the provider's totals, as in the summary. The last sentence says how many of the rows are kept; it does not go down when they are written again. A reply has no such key while every count is zero, and nothing is added to the prompt, a tool schema or a tool description.
 - A write of the built-in memory tool is mirrored by the background writer, after the tool has answered: the row appears a moment later, and a failed attempt is retried like a turn row's (three attempts in all). Mirror writes are applied in the order they were made. `oracle memory mirror: writer not started` means the write is queued and waits for the writer thread; it is not counted.
 - `oracle memory mirror: a built-in memory write happened although oracle_only is on` is not in the table: it reports a write that was mirrored, not one that was lost (see [Tools and the memory toolset](#tools-and-the-memory-toolset)).
-- A lost row is not kept and not written again later.
+
+#### Rows kept to be written again
+
+A turn, session or skill-use row that failed its retries, or had no provider to write it, is kept in a local store and written again by the provider itself, without asking, once writes work.
+
+- **Where.** `<Hermes home>/oracle_backlog/backlog.db`, one SQLite file per profile, next to `oracle_wallet`. **It holds conversation text**: the rows as they would have been stored. The directory is created with mode `0700` and the file with `0600`, and a wider mode is corrected whenever the provider opens the store. SQLite's rollback journal (`backlog.db-journal`) exists only while a write runs and has the file's mode; write-ahead logging is not used. A row that leaves the store is overwritten in the file. Nothing is created until a row has to be kept. Where the system has no POSIX file modes, the access rules of the folder apply and no mode is set.
+- **What is kept.** The row with what the insert would have bound: `memory_id`, session, agent, role, target, metadata, text, the memory scope, whether it is embedded, the time it was captured, the error code and the first line of the error.
+- **What is not kept**, and is lost as before:
+  - a write of the built-in memory tool (`oracle memory mirror ...`). A mirror write is a delete and an insert; replayed after later edits it could bring back an entry the user removed. The built-in memory file remains the source.
+  - a skill event (`on_skill_lifecycle: ...`). The `SKILL.md` on disk is the source and the next sync restores it.
+  - a row of a provider that has no memory scope: one that was refused in `required` mode, or was never started (`kept=no (no memory scope)`).
+  - a row the store could not take: `kept=no (no profile folder)`, `(store not writable)`, `(store locked)` after 2 seconds of waiting for another process, `(disk full)`, `(store unreadable)`, `(store schema is not this version's)`, `(row larger than the store)`, `(row not storable)`, `(store error)`. Such a row is counted under `write_backlog["not_kept"]`.
+  - a row still queued when the process ends before its writer reached it. `shutdown()` waits for the writer and leaves it running when it is still busy; nothing reports a row the process took with it.
+- **When rows are written again.** By the background writer, never by the thread that handles a turn: after a background write that succeeded, and once after a session's provider started with a database connection. A pass takes at most 25 rows, oldest first, and the next pass follows while rows remain. A new row of the running session goes first; a pass makes way for it after the row it is writing. A pass stops at the first error that says the database or the connection is in trouble (pool timeout, deadlock, dead session, call timeout), and after three rows in a row that the database refused; the next one starts no sooner than 30 seconds later, after the next write that succeeds. Sub-agent providers do not look into the store at start.
+- **With the values it was kept with.** A row is written through the normal insert with its own session, agent and embed flag, not those of the session that writes it. Its `created_at` is the time it was captured, not the time of the replay.
+- **Once.** A row whose `memory_id` is already in the table counts as done: the database answers the insert with its unique-key error (`ORA-00001`), the provider then reads the id, and the row is removed from the store without a second insert. A row is removed only after its insert was committed or its id was found. Several processes of one profile share the file: a pass claims its rows first, and a claim that was not refreshed for 15 minutes is free again.
+- **Scope.** A row is written again only by a provider whose memory scope is exactly the scope the row was kept under; `HERMES_ORACLE_SCOPE_MODE=off` is a case of its own. A user's row is never written by the operator's provider, by another user's, or with scoping off, and it never changes its scope. Rows of a scope that does not return stay until they are evicted or cleared. On a gateway that serves several users the capture rows are the operator's sessions' (a user-scoped session writes none), so in practice the store holds rows without a scope or of the scope `global`.
+- **Which database.** A row is written to the database and table the profile's provider is connected to when the replay runs. The store does not record where a row was first meant to go: empty the store before pointing a profile at another database if its kept rows must not follow.
+- **Parked.** A row the database refuses for a reason of its own (a value too long for its column, a constraint) is tried three times, at least 15 minutes apart, and then parked: it stays in the store, is not tried again on its own, is reported once in the log and counted in `health()`. The rows behind it are written. `scripts/write_backlog.py replay --parked --apply` tries parked rows again.
+- **Bounds.** At most 5,000 rows and 32 MB of row data (text, ids, metadata); the file can be somewhat larger. When a new row does not fit, the oldest waiting row is evicted, then the oldest parked one, each with one WARNING that names its kind, id and session.
+- **`health()["write_backlog"]`**: `store` (`none` while no file exists, `ok`, or why it cannot be read), `waiting`, `parked` and `bytes` (the whole file, every scope), and since the provider started: `kept`, `written_again`, `already_stored`, `evicted`, `not_kept`. Counts only.
+- **From a shell**: `scripts/write_backlog.py`, with `--home <Hermes home>` for a profile other than the active one.
+
+  ```bash
+  python3 scripts/write_backlog.py list                    # counts by kind, scope or none, age, error code; never row text
+  python3 scripts/write_backlog.py replay                  # dry run: how many rows this shell's scope would write
+  python3 scripts/write_backlog.py --env-file <path to the env file> replay --apply
+  python3 scripts/write_backlog.py --env-file <path to the env file> replay --parked --apply   # the parked rows as well
+  python3 scripts/write_backlog.py clear                   # dry run
+  python3 scripts/write_backlog.py clear --apply           # delete every kept row, unwritten
+  ```
+
+  `replay` and `clear` change nothing without `--apply`. A shell session has the operator's scope (none with scoping off, `global` otherwise), so `replay` writes those rows only. The `oracle-write-audit` skill lists the store as well.
 
 ### Memory rules in the system prompt
 
