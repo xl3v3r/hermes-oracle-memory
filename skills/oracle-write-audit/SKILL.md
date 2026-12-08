@@ -62,7 +62,8 @@ Writes with a `memory_id` are followed through the whole history, oldest first, 
 - **Deleted later.** A row whose last recorded call is an `oracle_delete` (or the purge of its session) is expected to be absent. A row that is still present after a delete is the gap.
 - **Staging rows.** A `wal_` row is expected to be absent once its final row exists: the final row (a later write of the same content under another id) is the one checked.
 - **Refused by design.** A write the plugin refused before any statement ran (a reserved `skill:` id, a read-only skill row, a caller of another scope, an id that does not fit, invalid arguments) is listed as refused. It is not lost, and it is not planned: the same call would be refused again.
-- **Retried.** A failed write followed by a stored write of the same id (or, without an id, of the same content in the same session) is not a gap.
+- **Retried.** A failed write followed by a stored write of the same id (or, without an id, of the same content in the same session) is not a gap. Only a write that is shown as stored clears a failure before it: a retry with no shown outcome (no result recorded, an empty one, a result pruned to a stub with no original) does not, and neither does a refused one.
+- **No shown outcome.** A write with a `memory_id` and no shown outcome is listed for verification, or checked live. A write without a `memory_id` has no id to verify, so it is reported at MEDIUM as "Outcome not shown", unless a write of the same content in the session is shown as stored.
 - **Quoted, not called.** A call quoted in conversation text is reported only when its id has no tool call anywhere in the history: an id with real calls is judged by them.
 
 Everything that was looked at and is not a gap is counted under `accounted_for` and `refused_writes` (text report: "ACCOUNTED FOR").
@@ -73,7 +74,7 @@ Everything that was looked at and is not a gap is counted under `accounted_for` 
 |---|---|
 | **CRITICAL** | `oracle_add`/`oracle_sync` whose own result is an error, or whose row is confirmed missing |
 | **HIGH** | `oracle_update` / `oracle_chunk` / `oracle_import` whose own result is an error, or whose row is confirmed missing |
-| **MEDIUM** | The row could not be decided: the live check did not reach the id, the session may be user-scoped in a way its data does not record, a staging row is absent with no final row in the history, or the row is present but its latest write failed. Also a call quoted in prose with a `memory_id` |
+| **MEDIUM** | The row could not be decided: the live check did not reach the id, the session may be user-scoped in a way its data does not record, a staging row is absent with no final row in the history, or the row is present but its latest write failed. Also a write without a `memory_id` whose outcome the store does not show, and a call quoted in prose with a `memory_id` |
 | **LOW** | A row still present after its `oracle_delete`, or a delete that reported an error; failure signatures in messages that are no call's result and not next to a failed call (one entry per session) |
 
 Writes whose own result is no error and that have no live confirmation are not gaps: their ids are listed under `verify_memory_ids` (text report: "VERIFY THESE … MEMORY_IDS") for `oracle_get` confirmation. A delete with no recorded result is listed under `verify_absent_ids`.
@@ -110,6 +111,8 @@ The script never writes. For CRITICAL/HIGH/MEDIUM gaps with recoverable content 
 2. Present each entry to the user; recover only what they confirm.
 3. Re-issue the confirmed calls through the `oracle_*` tools. Rows written with their original `memory_id` update in place, so a re-run is idempotent. An entry with a `scope_note` belongs to a session that may be user-scoped: re-issue it in a session of the same user.
 4. In offline mode, verify first with `oracle_get(memory_id='...')` per entry — the report lists the exact calls.
+
+An entry whose `note` says that the outcome of the original call is not shown may have been stored: it has no `memory_id`, a call that is issued again adds new rows, so search for its content first.
 
 A lost `oracle_chunk` is planned as `oracle_chunk`, with the whole document and its `max_words`/`overlap`, not as one `oracle_add` cut at a length limit. A document that was read from a file is planned with its `file_path`: its text is not in the session state. When the recorded call arguments end early, the entry says `truncated`, with the number of characters recovered; how many are missing is not recorded.
 

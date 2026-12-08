@@ -12,7 +12,10 @@ How a write is judged (#65):
   the session data has one, else by order within the session. A call whose
   result reports success is not a gap; a call whose result is an error is,
   with or without a caller-chosen memory_id. A failure signature elsewhere in
-  the session is never evidence against a call.
+  the session is never evidence against a call. Only a later write that is
+  shown as stored clears a failure: a retry with no recorded outcome does
+  not, and a write without a memory_id and without a shown outcome is
+  reported, because there is no id to verify.
 * Ids are classified before a gap is declared: a row deleted later in the
   same history is expected to be absent, a staging row (wal_) is expected to
   be absent once its final row exists (the final row is checked instead), and
@@ -1161,7 +1164,8 @@ def classify(
         expect = "present"
         last_write: dict[str, Any] | None = None    # latest write attempt
         good_write: dict[str, Any] | None = None    # latest write that did not fail
-        failed_write: dict[str, Any] | None = None  # set while the latest write is a failed one
+        failed_write: dict[str, Any] | None = None  # latest failed write with no stored write after it
+        older_write: dict[str, Any] | None = None   # the write before it that did not fail, if any
         failed_delete: dict[str, Any] | None = None
         last_delete: dict[str, Any] | None = None
         for call in calls:
@@ -1174,9 +1178,11 @@ def classify(
                 continue
             expect, last_write, last_delete, failed_delete = "present", call, None, None
             if outcome == "error":
-                failed_write = call
-            else:
+                failed_write, older_write = call, good_write
+            elif outcome == "success":
                 good_write, failed_write = call, None
+            else:
+                good_write = call  # no shown outcome: it clears no failure before it
         exists = presence(mid)
         attempts = len(calls)
 
@@ -1230,19 +1236,30 @@ def classify(
         fn = last_write["function_name"]
         if failed_write is not None:
             evidence = failed_write.get("result_evidence")
+            # a later write of the id with no shown outcome: the failure stands, and
+            # the latest attempt is the one reported and planned
+            retried = last_write is not failed_write
             if exists is True:
-                if fn != "oracle_update" and good_write is None:
+                if fn != "oracle_update" and older_write is None:
                     continue  # the row is there and no older version of it is known
                 failed_calls.append(failed_write)
+                what = ("a write reported an error and the later write has no shown outcome" if retried
+                        else "the latest write reported an error")
                 gaps.append(_gap(
-                    "MEDIUM", failed_write,
-                    "PRESENT in Oracle, but the latest write reported an error: the row may hold older content",
+                    "MEDIUM", last_write,
+                    f"PRESENT in Oracle, but {what}: the row may hold older content",
                     count=attempts, evidence=evidence))
                 continue
             failed_calls.append(failed_write)
-            status = ("MISSING from Oracle (verified); the tool result reported an error" if exists is False
-                      else "Tool result reports an error; presence unverified")
-            gaps.append(_gap(_write_level(fn), failed_write, status, count=attempts, evidence=evidence))
+            if retried:
+                status = ("MISSING from Oracle (verified); a tool result reported an error and the later write "
+                          "has no shown outcome" if exists is False else
+                          "A tool result reports an error and the later write of this id has no shown outcome; "
+                          "presence unverified")
+            else:
+                status = ("MISSING from Oracle (verified); the tool result reported an error" if exists is False
+                          else "Tool result reports an error; presence unverified")
+            gaps.append(_gap(_write_level(fn), last_write, status, count=attempts, evidence=evidence))
             continue
         if exists is True:
             continue  # verified present: not a gap
@@ -1270,7 +1287,10 @@ def classify(
 
     # Writes without a caller-chosen id: nothing to look up, so the call's own
     # result is all there is. The same content stored by a later call of the
-    # same session is a retry that landed.
+    # same session is a retry that landed, and only that clears the failures
+    # before it. A call with no shown outcome (no result recorded, an empty
+    # one, a stub with no original) clears nothing; it is reported itself,
+    # unless a call of the same content in the session is shown as stored.
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for call in without_id:
         fn = call["function_name"]
@@ -1290,19 +1310,35 @@ def classify(
         groups.setdefault(key, []).append(call)
     for calls in groups.values():
         failures: list[dict[str, Any]] = []
+        unknowns: list[dict[str, Any]] = []
+        stored = False
         for call in calls:
-            if call.get("outcome") == "error":
+            outcome = call.get("outcome", "unknown")
+            if outcome == "error":
                 failures.append(call)
+            elif outcome == "success":
+                failures, stored = [], True
             else:
-                failures = []
-        if not failures:
-            continue
-        latest = failures[-1]
-        failed_calls.append(latest)
-        gaps.append(_gap(
-            _write_level(latest["function_name"]), latest,
-            "Tool result reports an error; the call had no memory_id, so presence cannot be checked",
-            count=len(failures), evidence=[lbl for c in failures for lbl in c.get("result_evidence") or []]))
+                unknowns.append(call)
+        if failures:
+            latest = failures[-1]
+            failed_calls.append(latest)
+            gaps.append(_gap(
+                _write_level(latest["function_name"]), latest,
+                "Tool result reports an error; the call had no memory_id, so presence cannot be checked",
+                count=len(failures), evidence=[lbl for c in failures for lbl in c.get("result_evidence") or []]))
+        if unknowns and not stored:
+            latest = unknowns[-1]
+            why = ("its tool result was pruned to a stub and no original is stored" if latest.get("result_pruned")
+                   else "no tool result is recorded for it, or an empty one")
+            # MEDIUM, like a write with an id that the live check could not decide. The
+            # content is planned once: a failed call of the group already carries it.
+            gaps.append({
+                **_gap("MEDIUM", latest,
+                       f"Outcome not shown: {why}; the call had no memory_id, so presence cannot be checked",
+                       count=len(unknowns), plannable=not failures),
+                "outcome_unknown": True,
+            })
 
     refused_ids = {entry["memory_id"] for entry in refused.values()}
     for mention in prose_mentions:
@@ -1371,8 +1407,9 @@ def analyze(
     offline: bool,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Build the gap list: one entry per memory_id that is not where its
-    history says it should be, one per failed write without an id, plus one
-    per prose mention and per failure mention with no failed call behind it.
+    history says it should be, one per failed write without an id and one per
+    write without an id whose outcome is not shown, plus one per prose
+    mention and per failure mention with no failed call behind it.
 
     Returns (gaps, verify_ids). A write whose presence could not be checked
     and whose own result is no error is NOT a gap: its memory_id goes into
@@ -1431,6 +1468,10 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 f"truncated: the recorded call arguments end early. {len(content)} characters were recovered; "
                 "how many are missing is not recorded in the session state"
             )
+        if gap.get("outcome_unknown"):
+            entry["note"] = (entry["note"] + "; " if entry.get("note") else "") + (
+                "the outcome of the original call is not shown: it may have been stored. Without a memory_id "
+                "a call that is issued again adds new rows, so search for the content first")
         if gap.get("scoped_session"):
             entry["scope_note"] = (
                 "written in a session with a session key or user id: if that session was user-scoped, "
@@ -1686,7 +1727,7 @@ def build_report(
             if event.get("profile"):
                 bucket(event["profile"])["background_losses"] += event["count"]
 
-    hidden = ("recovery_content", "plannable", "scoped_session")
+    hidden = ("recovery_content", "plannable", "scoped_session", "outcome_unknown")
     return {
         "state_db": db_path,
         "sessions_scanned": len(sessions),

@@ -2125,6 +2125,248 @@ class TestArchivedRows(_AuditCase):
         self.assertEqual(folded["rows_read"]["copies_counted_once"], 1)
 
 
+class TestOutcomeNotShown(_AuditCase):
+    """Only a write whose own result is success clears a failure before it.
+    A retry whose outcome the store does not show (no result recorded, an
+    empty one, a stub with no original) clears nothing, and a write without a
+    memory_id that has no shown outcome is reported: there is no id to verify."""
+
+    BODY = "a fact with no id"
+    STUB = "[oracle_add] content=a fact with no id (312 chars result)"
+    REFUSED = "Oracle memory refused this call: the session's memory scope was bound for a different caller"
+
+    def _history(self, conn, *steps, memory_id=None, fn="oracle_add"):
+        """steps: (content, result) per call, oldest first; result None = no
+        result recorded. With memory_id every call names that id."""
+        self.assertIn("Oracle memory refused this call", PLUGIN_SOURCE.read_text(encoding="utf-8"))
+        for n, (content, result) in enumerate(steps):
+            args = {"content": content, **({"memory_id": memory_id} if memory_id else {})}
+            _add_message(conn, mid=n * 2 + 1, tool_calls=_call(fn, f"tc{n}", **args), ts=100.0 + n * 10)
+            if result is not None:
+                _add_message(conn, mid=n * 2 + 2, role="tool", tool_name=fn, content=result, ts=101.0 + n * 10)
+
+    def _report(self, *steps, **kw):
+        live = kw.pop("live", None)
+        return self._run(lambda conn: self._history(conn, *steps, **kw), live=live)
+
+    def _unavailable(self, *steps, **kw):
+        """The live check ran and decided no id."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "state.db"
+            conn = _make_state_db(str(db))
+            self._history(conn, *steps, **kw)
+            conn.close()
+            out = Path(td) / "report.json"
+            with patch.object(self.mod, "live_check", lambda ids, args: ({}, None)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.mod.main(["--db", str(db), "--format", "json", "--output", str(out), "--check-live"])
+            return json.loads(out.read_text(encoding="utf-8"))
+
+    # -- writes without a memory_id ------------------------------------------------
+
+    def test_failed_write_then_retry_with_a_stub_only_result_is_a_gap_and_an_unknown(self):
+        report = self._report((self.BODY, _error(DPY_4005)), (self.BODY, self.STUB))
+        self.assertEqual([(g["level"], g["memory_id"], g["op_type"], g["call_count"]) for g in report["gaps"]],
+                         [("CRITICAL", None, "oracle_add", 1), ("MEDIUM", None, "oracle_add", 1)])
+        failed, unknown = report["gaps"]
+        self.assertIn("dpy-driver-error", failed["failure_evidence"])
+        self.assertIn("reports an error", failed["status"])
+        self.assertEqual(unknown["failure_evidence"], [])
+        self.assertIn("Outcome not shown", unknown["status"])
+        self.assertIn("pruned to a stub", unknown["status"])
+        self.assertIn("no memory_id, so presence cannot be checked", unknown["status"])
+        self.assertEqual(report["write_calls"], {"total": 2, "stored": 0, "failed": 1, "refused": 0, "no_result": 1})
+        # the content is planned once: the failed call's entry carries it
+        self.assertEqual([(p["gap_level"], p["content"]) for p in report["recovery_plan"]],
+                         [("CRITICAL", self.BODY)])
+
+    def test_retry_without_a_recorded_result_does_not_clear_the_failure(self):
+        for name, steps in (("failure first", ((self.BODY, _error(DPY_4005)), (self.BODY, None))),
+                            ("failure last", ((self.BODY, None), (self.BODY, _error(DPY_4005))))):
+            with self.subTest(order=name):
+                report = self._report(*steps)
+                self.assertEqual([g["level"] for g in report["gaps"]], ["CRITICAL", "MEDIUM"])
+                self.assertEqual(len(report["recovery_plan"]), 1)
+
+    def test_failed_write_then_refused_retry_is_a_gap_and_a_refusal(self):
+        report = self._report((self.BODY, _error(DPY_4005)), (self.BODY, _error(self.REFUSED)))
+        self.assertEqual([(g["level"], g["memory_id"], g["call_count"]) for g in report["gaps"]],
+                         [("CRITICAL", None, 1)])
+        self.assertEqual([(r["op_type"], r["refusal"], r["call_count"]) for r in report["refused_writes"]],
+                         [("oracle_add", "scope-caller-mismatch", 1)])
+        self.assertEqual(report["write_calls"], {"total": 2, "stored": 0, "failed": 1, "refused": 1, "no_result": 0})
+
+    def test_only_a_later_success_clears_what_came_before_it(self):
+        for name, steps in (
+                ("error, success", ((self.BODY, _error(DPY_4005)), (self.BODY, _stored("fact_0011223344556677")))),
+                ("error, no result, success", ((self.BODY, _error(DPY_4005)), (self.BODY, None),
+                                               (self.BODY, _stored("fact_0011223344556677")))),
+                ("no result, success", ((self.BODY, None), (self.BODY, _stored("fact_0011223344556677"))))):
+            with self.subTest(history=name):
+                report = self._report(*steps)
+                self.assertEqual(report["gaps"], [])
+                self.assertEqual(report["recovery_plan"], [])
+
+    def test_single_write_without_a_shown_outcome_is_surfaced_as_unknown(self):
+        cases = {"no result recorded": (None, "no tool result is recorded"),
+                 "an empty result": ("  ", "no tool result is recorded"),
+                 "a stub-only result": (self.STUB, "pruned to a stub")}
+        for name, (result, wording) in cases.items():
+            with self.subTest(result=name):
+                report = self._report((self.BODY, result))
+                self.assertEqual([(g["level"], g["memory_id"], g["op_type"], g["source"]) for g in report["gaps"]],
+                                 [("MEDIUM", None, "oracle_add", "tool_call")])
+                gap = report["gaps"][0]
+                self.assertIn("Outcome not shown", gap["status"])
+                self.assertIn(wording, gap["status"])
+                self.assertIn("no memory_id, so presence cannot be checked", gap["status"])
+                self.assertNotIn("error", gap["status"])
+                self.assertEqual(gap["failure_evidence"], [])
+                self.assertNotIn("outcome_unknown", gap)
+                # not failed and not stored
+                self.assertEqual(report["write_calls"],
+                                 {"total": 1, "stored": 0, "failed": 0, "refused": 0, "no_result": 1})
+                self.assertNotIn("CRITICAL", report["summary"])
+                self.assertEqual(report["verify_memory_ids"], [])
+                # planned like an id-keyed write that could not be checked, with a word on the risk
+                self.assertEqual([(p["action"], p["memory_id"], p["content"]) for p in report["recovery_plan"]],
+                                 [("oracle_add", None, self.BODY)])
+                self.assertIn("may have been stored", report["recovery_plan"][0]["note"])
+
+    def test_text_report_names_the_write_without_a_shown_outcome(self):
+        text = self._text(lambda conn: self._history(conn, (self.BODY, None)))
+        self.assertIn("[MEDIUM] Gap #1", text)
+        self.assertIn("Outcome not shown", text)
+        self.assertIn("may have been stored", text)
+        self.assertNotIn(self.BODY, text)
+
+    def test_unknown_write_of_content_that_is_shown_stored_is_not_reported(self):
+        for name, steps in (("stored first", ((self.BODY, _stored("fact_0011223344556677")), (self.BODY, None))),
+                            ("stored first, stub later", ((self.BODY, _stored("fact_0011223344556677")),
+                                                          (self.BODY, self.STUB)))):
+            with self.subTest(history=name):
+                report = self._report(*steps)
+                self.assertEqual(report["gaps"], [])
+                self.assertEqual(report["recovery_plan"], [])
+
+    def test_stored_write_of_other_content_does_not_cover_an_unknown_one(self):
+        report = self._report(("another fact", _stored("fact_0011223344556677")), (self.BODY, None))
+        self.assertEqual([(g["level"], g["content_chars"]) for g in report["gaps"]], [("MEDIUM", len(self.BODY))])
+
+    def test_unknown_writes_of_one_content_are_one_entry(self):
+        report = self._report((self.BODY, None), (self.BODY, self.STUB))
+        self.assertEqual([(g["level"], g["call_count"]) for g in report["gaps"]], [("MEDIUM", 2)])
+        self.assertIn("pruned to a stub", report["gaps"][0]["status"])  # the latest call's reason
+        self.assertEqual(len(report["recovery_plan"]), 1)
+
+    def test_document_without_a_shown_outcome_is_planned_as_oracle_chunk(self):
+        doc = "word " * 300
+        report = self._report((doc, None), fn="oracle_chunk")
+        self.assertEqual([(g["level"], g["op_type"]) for g in report["gaps"]], [("MEDIUM", "oracle_chunk")])
+        plan = report["recovery_plan"][0]
+        self.assertEqual((plan["action"], plan["content"]), ("oracle_chunk", doc.strip()))
+        self.assertIn("may have been stored", plan["note"])
+
+    def test_document_from_a_file_without_a_shown_outcome_keeps_both_notes(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_call("oracle_chunk", "tc1", file_path="notes/export.json"),
+                         ts=100.0)
+
+        plan = self._run(build)["recovery_plan"][0]
+        self.assertEqual((plan["action"], plan["file_path"]), ("oracle_chunk", "notes/export.json"))
+        self.assertIn("not in the session state", plan["note"])
+        self.assertIn("may have been stored", plan["note"])
+
+    # -- writes with a memory_id: the same rule --------------------------------------
+
+    def test_failed_write_of_an_id_with_no_later_write_reads_as_before(self):
+        report = self._report(("v1", _error(DPY_4005)), memory_id="fact_twice_1")
+        self.assertEqual([(g["level"], g["status"]) for g in report["gaps"]],
+                         [("CRITICAL", "Tool result reports an error; presence unverified")])
+        missing = self._report(("v1", _error(DPY_4005)), memory_id="fact_twice_1", live=set())
+        self.assertEqual(missing["gaps"][0]["status"],
+                         "MISSING from Oracle (verified); the tool result reported an error")
+
+    def test_retry_of_an_id_without_a_shown_outcome_does_not_clear_its_failure(self):
+        for name, retry in (("no result recorded", None), ("a stub-only result", STUB_SIZE_ONLY)):
+            with self.subTest(retry=name):
+                report = self._report(("v1", _error(DPY_4005)), ("v2", retry), memory_id="fact_twice_1")
+                self.assertEqual([(g["level"], g["memory_id"], g["call_count"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_twice_1", 2)])
+                gap = report["gaps"][0]
+                self.assertIn("dpy-driver-error", gap["failure_evidence"])
+                self.assertIn("reports an error", gap["status"])
+                self.assertIn("no shown outcome", gap["status"])
+                self.assertEqual(report["verify_memory_ids"], [])
+                # the latest attempt wins for the content
+                self.assertEqual([(p["memory_id"], p["content"]) for p in report["recovery_plan"]],
+                                 [("fact_twice_1", "v2")])
+
+    def test_retry_of_an_id_that_was_stored_clears_its_failure(self):
+        report = self._report(("v1", _error(DPY_4005)), ("v1", None), ("v1", _stored("fact_twice_1")),
+                              memory_id="fact_twice_1")
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["verify_memory_ids"], ["fact_twice_1"])
+
+    def test_refused_retry_of_an_id_does_not_clear_its_failure(self):
+        report = self._report(("v1", _error(DPY_4005)), ("v1", _error(self.REFUSED)), memory_id="fact_twice_1")
+        self.assertEqual([(g["level"], g["memory_id"], g["call_count"]) for g in report["gaps"]],
+                         [("CRITICAL", "fact_twice_1", 1)])
+        self.assertEqual([(r["memory_id"], r["refusal"]) for r in report["refused_writes"]],
+                         [("fact_twice_1", "scope-caller-mismatch")])
+        self.assertEqual(report["verify_memory_ids"], [])
+
+    def test_failure_before_an_unknown_retry_is_reported_when_the_live_check_decides_nothing(self):
+        steps = (("v1", _error(DPY_4005)), ("v2", None))
+        report = self._unavailable(*steps, memory_id="fact_twice_1")
+        self.assertFalse(report["offline_mode"])
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_twice_1")])
+        self.assertIn("reports an error", report["gaps"][0]["status"])
+        # without a failure before it, the same write is the undecided case
+        alone = self._unavailable(("v2", None), memory_id="fact_twice_1")
+        self.assertEqual([(g["level"], g["status"]) for g in alone["gaps"]],
+                         [("MEDIUM", "Oracle check unavailable for this id")])
+        self.assertEqual(len(alone["recovery_plan"]), 1)
+
+    def test_failure_before_an_unknown_retry_and_what_the_live_check_finds(self):
+        steps = (("v1", _error(DPY_4005)), ("v2", None))
+        present = self._report(*steps, memory_id="fact_twice_1", live={"fact_twice_1"})
+        self.assertEqual(present["gaps"], [])  # the row is there and no older version of it is known
+        missing = self._report(*steps, memory_id="fact_twice_1", live=set())
+        self.assertEqual([(g["level"], g["memory_id"]) for g in missing["gaps"]], [("CRITICAL", "fact_twice_1")])
+        self.assertIn("MISSING from Oracle (verified)", missing["gaps"][0]["status"])
+        self.assertIn("reported an error", missing["gaps"][0]["status"])
+        self.assertEqual(missing["recovery_plan"][0]["content"], "v2")
+
+    def test_present_row_after_a_failed_and_an_unknown_write_may_hold_older_content(self):
+        cases = {
+            "update, update": ((("v1", _error(DPY_4005)), ("v2", None)), "oracle_update"),
+            "stored, failed, unknown": ((("v0", _stored("fact_twice_1")), ("v1", _error(DPY_4005)), ("v2", None)),
+                                        "oracle_add"),
+        }
+        for name, (steps, fn) in cases.items():
+            with self.subTest(history=name):
+                report = self._report(*steps, memory_id="fact_twice_1", fn=fn, live={"fact_twice_1"})
+                self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]],
+                                 [("MEDIUM", "fact_twice_1")])
+                status = report["gaps"][0]["status"]
+                self.assertIn("older content", status)
+                self.assertIn("no shown outcome", status)
+                self.assertNotIn("the latest write reported an error", status)
+                self.assertEqual(report["recovery_plan"][0]["content"], "v2")
+
+    def test_delete_after_a_failed_write_still_expects_the_row_absent(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", memory_id="fact_gone_2", content="c"),
+                         ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=101.0)
+            _add_message(conn, mid=3, tool_calls=_call("oracle_delete", "tc2", memory_id="fact_gone_2"), ts=110.0)
+
+        report = self._run(build)
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["verify_absent_ids"], ["fact_gone_2"])
+
+
 class TestReportFile(_AuditCase):
     """The JSON report holds memory content: the file is the owner's only."""
 
