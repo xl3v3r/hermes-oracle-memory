@@ -1805,7 +1805,12 @@ class _WriteBacklog:
     def _run(self, create: bool, work: Callable[[sqlite3.Connection], Any], empty: Any) -> Any:
         """*work(conn)* in one write transaction; *empty* when there is no
         store and none is to be created."""
-        conn = self._open(create)
+        try:
+            conn = self._open(create)
+        except _BacklogUnavailable:
+            raise
+        except Exception as e:
+            raise _BacklogUnavailable(_backlog_reason(e)) from None
         if conn is None:
             return empty
         try:
@@ -4599,9 +4604,9 @@ class OracleMemoryProvider(MemoryProvider):
                     ended = "transient"
                     break
                 if outcome in ("written_again", "already_stored"):
-                    store.done(row["seq"])
                     counts[outcome] += 1
                     failed_in_a_row = 0
+                    store.done(row["seq"])
                     continue
                 counts["failed"] += 1
                 failed_in_a_row += 1

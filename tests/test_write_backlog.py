@@ -484,6 +484,38 @@ class TestStoreFailures(_Home):
         self.assertTrue(_messages(cm)[0].endswith(" attempt=3/3 kept=no (store error)"))
         self.assertEqual(p.health()["write_failures"], 1)
 
+    def test_a_full_disk_is_named(self):
+        import errno
+
+        p = self.provider(pool=False)
+        # While the file is created, and while SQLite writes it.
+        for where, error in (("_secure", OSError(errno.ENOSPC, "No space left on device")),
+                             ("_open", sqlite3.OperationalError("database or disk is full"))):
+            with self.subTest(where=where), \
+                    patch.object(oracle_plugin._WriteBacklog, where, side_effect=error):
+                messages = self._dropped(p)
+                self.assertTrue(messages[0].endswith(" kept=no (disk full)"), messages[0])
+
+    def test_the_reasons_are_fixed_words(self):
+        import errno
+
+        cases = (
+            (sqlite3.OperationalError("database is locked"), "store locked"),
+            (sqlite3.OperationalError("attempt to write a readonly database"), "store not writable"),
+            (sqlite3.OperationalError("unable to open database file"), "store not writable"),
+            (sqlite3.OperationalError(f"near {SECRET}"), "store error"),
+            (sqlite3.DatabaseError("file is not a database"), "store unreadable"),
+            (sqlite3.DatabaseError("database disk image is malformed"), "store unreadable"),
+            (PermissionError(errno.EACCES, "Permission denied"), "store not writable"),
+            (FileNotFoundError(errno.ENOENT, "No such file or directory"), "no profile folder"),
+            (OSError(errno.EIO, f"Input/output error {SECRET}"), "store error"),
+            (ValueError(SECRET), "store error"),
+            (oracle_plugin._BacklogUnavailable("store locked"), "store locked"),
+        )
+        for error, words in cases:
+            with self.subTest(error=repr(error)[:50]):
+                self.assertEqual(oracle_plugin._backlog_reason(error), words)
+
     def test_a_row_without_text_is_not_kept(self):
         p = self.provider(pool=False)
         messages = self._dropped(p, content=None)
