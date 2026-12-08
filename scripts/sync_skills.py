@@ -1766,12 +1766,13 @@ def relabel_profile_rows(
                 if verdict is not None:
                     continue  # a skill that stays is left whole: no chunk of it moves
                 taken.add(new_id)
+                # Exactly the binds the UPDATE names: the driver refuses a
+                # value without a placeholder (DPY-4008).
                 plan_rows.append({
                     "old_id": mid,
                     "new_id": new_id,
                     "new_ref": f"skill:{p['new_host']}:{m.group(1)}",
                     "host": p["new_host"],
-                    "old_ref": conv_ref,
                 })
                 moved_names.setdefault(str(p["profile"]), set()).add(m.group(1))
                 continue

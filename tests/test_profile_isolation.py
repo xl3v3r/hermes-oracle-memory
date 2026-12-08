@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -578,7 +579,17 @@ class _FakeTable:
         assert like.endswith("%"), like
         return like[:-1].replace("\\_", "_").replace("\\%", "%").replace("\\\\", "\\")
 
+    @staticmethod
+    def _check_binds(sql, binds):
+        """What the driver does with named binds: a value whose name is not a
+        placeholder of the statement is refused (DPY-4008), and so is a
+        placeholder without a value (DPY-4010)."""
+        named = set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", re.sub(r"'[^']*'", "''", sql)))
+        if set(binds) != named:
+            raise ValueError(f"binds {sorted(binds)} do not match the placeholders {sorted(named)}")
+
     def execute(self, sql, binds=None):
+        self._check_binds(sql, binds or {})
         self.statements.append((sql, binds))
         head = sql.lstrip().upper()
         assert head.startswith("SELECT"), f"single-row write the fake does not know: {sql}"
@@ -599,6 +610,8 @@ class _FakeTable:
         head = sql.lstrip().upper()
         kind = "UPDATE" if head.startswith("UPDATE") else "DELETE" if head.startswith("DELETE") else None
         assert kind, sql
+        for b in binds:
+            self._check_binds(sql, b)
         hook = self.before_write.get(kind)
         if hook:
             hook()
@@ -767,6 +780,16 @@ class TestDropSuperseded(unittest.TestCase):
             {"old_id": f"skill:testhost:alpha:c{i}", "path": path, "target": "skill:testhost-work:alpha:c0"}
             for i in (0, 1, 2)
         ])
+
+    def test_binds_of_the_update_are_its_placeholders(self):
+        # A bind the statement does not name is refused by the driver: with
+        # one, --apply failed on every database before it wrote a row.
+        t = _FakeTable(self.copy("testhost", "alpha", self.work, [0, 1]))
+        self.run_relabel(t, dry_run=False)
+        (sql, binds), = t.sent("UPDATE")
+        self.assertEqual([sorted(b) for b in binds], [["host", "new_id", "new_ref", "old_id"]] * 2)
+        for name in ("host", "new_id", "new_ref", "old_id"):
+            self.assertIn(f":{name}", sql)
 
     def test_only_drops_and_no_move_is_still_written(self):
         t = _FakeTable(self.copy("testhost-work", "alpha", self.work, [0])
