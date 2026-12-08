@@ -267,6 +267,219 @@ def _reset_api_per_chat_warning() -> None:
         _API_PER_CHAT_WARNED = False
 
 
+# Platforms whose sessions get no memory from this plugin. Hermes gives the
+# sessions of some platforms no `memory` toolset, because what they are sent
+# is third-party content, and the plugin follows that for everything it does:
+# no recall, no capture, no standing instructions, no oracle_* tool that
+# works, and nothing of such a session is handed to another provider of the
+# process. initialize() decides it from the platform Hermes passes, before
+# the scope rules, so it holds in every scope mode and does not depend on how
+# Hermes resolves toolsets.
+#
+# HERMES_ORACLE_NO_MEMORY_PLATFORMS replaces the default list: platform names
+# separated by commas, or the word none for an empty list. Entries are
+# compared in lower case; blanks around an entry and empty entries are
+# dropped; a repeated name counts once. Any other value is not valid, and
+# then every session is refused: nobody can say which platform a broken entry
+# was meant to name.
+_NO_MEMORY_SETTING = "HERMES_ORACLE_NO_MEMORY_PLATFORMS"
+_NO_MEMORY_DEFAULT = ("webhook", "msgraph_webhook")
+_NO_MEMORY_NONE = "none"
+_NO_MEMORY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# The texts of the refusal: one fixed sentence each, in the prompt block, in
+# every tool error and in health()["init_error"]. The platform in the first
+# one is an entry of the list; nothing in them comes from a session.
+_NO_MEMORY_REFUSAL = (
+    "Oracle memory is off here: platform '{platform}' is on the plugin's no-memory list "
+    f"({_NO_MEMORY_SETTING}), so nothing is recalled, stored or searched for its sessions or the agents they "
+    "start, and only the operator can change that."
+)
+_NO_MEMORY_INVALID = (
+    f"Oracle memory is off for every session: {_NO_MEMORY_SETTING} is not valid ({{why}}), so nothing is "
+    "recalled, stored or searched until the operator corrects it."
+)
+_NO_MEMORY_UNKNOWN = (
+    "Oracle memory is off for this call: this process no longer keeps track of every session it refused "
+    f"under the plugin's no-memory list ({_NO_MEMORY_SETTING}), and this session has no memory provider of "
+    "its own and is not known as the sub-agent of a session that has one. Restarting Hermes ends this."
+)
+# The ids of the sessions refused in this process, each with its sentence:
+# what a tool call or a skill event is checked against when it reaches a
+# provider other than the session's own (the handlers of the plugin's toolset
+# and the skill hook are bound to one provider of the process). A refused
+# session's sub-agents and forks are added as Hermes announces them
+# (_no_memory_learn).
+#
+# At most _NO_MEMORY_SESSIONS_MAX ids are kept. When one more arrives the
+# oldest is dropped and _NO_MEMORY_FORGOT is set for the rest of the process:
+# a session id that is not kept can then be a refused one. From then on a
+# call that names a session is served only where the session is known to be
+# a served one: it has a live provider of its own, or Hermes announced it as
+# the sub-agent of such a session (_NO_MEMORY_SERVED, bounded the same way;
+# an id dropped from it is refused). Reaching the bound never lets a refused
+# session's call be served; it costs a call for a session that has ended, or
+# for a sub-agent Hermes did not announce, its answer until Hermes restarts.
+_NO_MEMORY_SESSIONS_MAX = 50000
+_NO_MEMORY_SESSIONS: "OrderedDict[str, str]" = OrderedDict()
+_NO_MEMORY_SERVED: "OrderedDict[str, None]" = OrderedDict()
+_NO_MEMORY_SESSIONS_LOCK = threading.Lock()
+_NO_MEMORY_FORGOT = False
+# Lines that are logged once per process, by their key.
+_NO_MEMORY_LOGGED: set[Any] = set()
+
+
+def _reset_no_memory_state() -> None:
+    """Forget the refused sessions and the lines already logged (tests;
+    Hermes never calls this)."""
+    global _NO_MEMORY_FORGOT
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_SESSIONS.clear()
+        _NO_MEMORY_SERVED.clear()
+        _NO_MEMORY_LOGGED.clear()
+        _NO_MEMORY_FORGOT = False
+
+
+def _no_memory_list() -> tuple[tuple[str, ...], str, bool]:
+    """The no-memory list in force, as (platforms, error, set): the platforms
+    whose sessions are refused, why the setting is not valid ("" when it is),
+    and whether the list comes from the setting. An error is fixed words and
+    the position of the entry, never the value."""
+    parts = [part.strip().lower() for part in _setting(_NO_MEMORY_SETTING).split(",")]
+    if parts == [""]:
+        return _NO_MEMORY_DEFAULT, "", False
+    names = [part for part in parts if part]
+    if not names:
+        return (), "it names no platform; write none for an empty list", True
+    if _NO_MEMORY_NONE in names:
+        if set(names) != {_NO_MEMORY_NONE}:
+            return (), "none cannot stand beside platform names", True
+        return (), "", True
+    for position, name in enumerate(names, 1):
+        if not _NO_MEMORY_NAME_RE.fullmatch(name):
+            return (), f"entry {position} is not a platform name (letters, digits, '_' and '-')", True
+    return tuple(dict.fromkeys(names)), "", True
+
+
+def _no_memory_refusal(platform: Any, listing: tuple[tuple[str, ...], str, bool] | None = None) -> str:
+    """The sentence a session of *platform* is refused with, "" when the
+    platform is served. *listing* is what _no_memory_list() returned, for a
+    caller that has read it already."""
+    platforms, error, _ = listing or _no_memory_list()
+    if error:
+        return sys.intern(_NO_MEMORY_INVALID.format(why=error))
+    name = platform.strip().lower() if isinstance(platform, str) else ""
+    return sys.intern(_NO_MEMORY_REFUSAL.format(platform=name)) if name in platforms else ""
+
+
+def _no_memory_once(key: Any) -> bool:
+    """True for the first caller with *key* in this process."""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        due = key not in _NO_MEMORY_LOGGED
+        _NO_MEMORY_LOGGED.add(key)
+    return due
+
+
+def _no_memory_note(session_id: Any, refusal: str) -> None:
+    """Keep *session_id* as refused with *refusal*. See _NO_MEMORY_SESSIONS
+    for the bound and what reaching it means."""
+    global _NO_MEMORY_FORGOT
+    if not isinstance(session_id, str) or not session_id:
+        return
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_SERVED.pop(session_id, None)
+        _NO_MEMORY_SESSIONS[session_id] = refusal
+        if len(_NO_MEMORY_SESSIONS) <= _NO_MEMORY_SESSIONS_MAX:
+            return
+        _NO_MEMORY_SESSIONS.popitem(last=False)
+        first, _NO_MEMORY_FORGOT = not _NO_MEMORY_FORGOT, True
+    if first:
+        logger.error(
+            "Oracle memory: more than %d sessions were refused under the plugin's no-memory list (%s) since "
+            "this process started, and the oldest of them is no longer kept track of. From now on a tool call "
+            "or a skill event that names a session is served only where the session has a live memory provider "
+            "of its own or was announced as the sub-agent of one that has; any other is refused, because it "
+            "cannot be told from a refused one. Restart Hermes to end this. This is logged once per process.",
+            _NO_MEMORY_SESSIONS_MAX, _NO_MEMORY_SETTING,
+        )
+
+
+def _no_memory_forget(session_id: Any) -> None:
+    """Hermes gave *session_id* to a provider that serves its session: the
+    session is that provider's from now on."""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_SESSIONS.pop(session_id, None)
+
+
+def _no_memory_known(session_id: Any) -> str:
+    """The sentence *session_id* was refused with, "" when it is not kept."""
+    if not isinstance(session_id, str):
+        return ""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        return _NO_MEMORY_SESSIONS.get(session_id, "")
+
+
+def _no_memory_served(session_id: Any) -> bool:
+    """True when *session_id* is known to be a served session: it has a live
+    provider of its own (a refused provider is never live), or it was
+    announced as the sub-agent of such a session."""
+    if not isinstance(session_id, str):
+        return False
+    with _NO_MEMORY_SESSIONS_LOCK:
+        if session_id in _NO_MEMORY_SERVED:
+            return True
+    return _live_provider_of_session(session_id) is not None
+
+
+def _no_memory_session(session_id: Any) -> str:
+    """Why a call that names *session_id* is refused, "" when it is served.
+    A session that was refused has its sentence. Once an id had to be
+    dropped (_NO_MEMORY_FORGOT), a session that is not known to be served is
+    refused as well. A call that names no session is not one of a session."""
+    known = _no_memory_known(session_id)
+    if known or not _NO_MEMORY_FORGOT or not isinstance(session_id, str) or not session_id:
+        return known
+    return "" if _no_memory_served(session_id) else _NO_MEMORY_UNKNOWN
+
+
+def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> str:
+    """What Hermes says about a session when it starts a sub-agent or a turn:
+    its id, its parent and, for a turn, its platform (*by_platform* is the
+    sentence that platform is refused with, "" when it is served). Returns
+    the sentence the session is refused with, "" when it is not refused.
+
+    A session that is refused already, whose parent is, or whose platform is
+    on the no-memory list is kept as refused. It often has no memory provider
+    of its own to refuse it (a sub-agent has none by default), so its tool
+    calls and skill events are refused by this id. The sub-agent of a served
+    session is kept as served, for the time after the bound of
+    _NO_MEMORY_SESSIONS was reached."""
+    refusal = _no_memory_known(session_id) or _no_memory_known(parent_id) or by_platform
+    if refusal:
+        _no_memory_note(session_id, refusal)
+        live = _live_provider_of_session(session_id)
+        if live is not None:
+            # A provider that was started before Hermes said whose sub-agent
+            # its session is, or before the list changed: it stops serving here.
+            live._no_memory = refusal
+            live._refuse_no_memory(refusal, own=False, invalid=False)
+    elif isinstance(session_id, str) and session_id and _no_memory_served(parent_id):
+        with _NO_MEMORY_SESSIONS_LOCK:
+            _NO_MEMORY_SERVED[session_id] = None
+            if len(_NO_MEMORY_SERVED) > _NO_MEMORY_SESSIONS_MAX:
+                _NO_MEMORY_SERVED.popitem(last=False)
+    return refusal
+
+
+def _on_subagent_start(*args: Any, **kwargs: Any) -> None:
+    """Hook: Hermes started a sub-agent. The sub-agent of a refused session
+    is refused as well (_no_memory_learn)."""
+    data = args[0] if args and isinstance(args[0], dict) else {}
+    _no_memory_learn(
+        kwargs.get("child_session_id") or data.get("child_session_id"),
+        kwargs.get("parent_session_id") or data.get("parent_session_id"),
+    )
+
+
 def _scope_key(value: Any) -> str:
     """A caller's session key, or "" when there is none. A key whose user
     part is empty ("owui:") names nobody and counts as missing."""
@@ -721,9 +934,17 @@ def _make_registry_tool_handler(name: str) -> Callable[..., str]:
     def _handler(args: Any, *, session_id: Any = None, task_id: Any = None, user_task: Any = None) -> str:
         if not isinstance(args, dict):
             args = {}
+        # A session without memory (its platform is on the no-memory list, or
+        # it is the fork of such a session) is answered here: its own
+        # provider is not live, and no other provider answers for it.
+        refusal = _no_memory_session(session_id)
+        if refusal:
+            return json.dumps({"error": refusal})
         provider = _live_provider_of_session(session_id)
         if provider is None and _REGISTRY_PROVIDER is not None:
             provider = _REGISTRY_PROVIDER._live_provider_for(session_id) or _REGISTRY_PROVIDER
+        if provider is not None and provider._no_memory:
+            provider = None  # the registering provider is a refused one: its sentence is its own session's
         if provider is None:
             return json.dumps(
                 {
@@ -3141,6 +3362,13 @@ class OracleMemoryProvider(MemoryProvider):
         self._write_lock = threading.Lock()
         self._write_stop = threading.Event()
         self._init_error = ""
+        # The sentence this provider's session is refused with while its
+        # platform is on the no-memory list (or it is the fork of such a
+        # session, or the setting is not valid); "" for a session that is
+        # served. Set by every initialize(), with the list it was decided by
+        # (what _no_memory_list() returned; None before the first one).
+        self._no_memory = ""
+        self._no_memory_listing: tuple[tuple[str, ...], str, bool] | None = None
         self._agent_context = "primary"
         # The platform initialize() was given, and whether the oracle_* tools
         # reach this session (#71): None = not resolved yet, "" = they do (or
@@ -3245,7 +3473,12 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _record_drop(self, kind: str) -> None:
         """Count one write this provider could not deliver (#40/#42). The
-        caller reports it at WARNING every time; health() surfaces the count."""
+        caller reports it at WARNING every time; health() surfaces the count.
+        A provider whose session has no memory counts none: it writes for
+        nobody, and an event of another session that it could not pass on is
+        not a loss of its own session."""
+        if self._no_memory:
+            return
         with self._counter_lock:
             self._drop_counts[kind] = self._drop_counts.get(kind, 0) + 1
 
@@ -3444,6 +3677,29 @@ class OracleMemoryProvider(MemoryProvider):
         self._schema_policy = _setting("HERMES_ORACLE_SCHEMA_POLICY").upper()
         self._tuning = _read_tuning()
 
+        # The no-memory list comes first: a session of a platform on it has
+        # no memory in any scope mode, and neither has a fork of one.
+        listing = self._no_memory_listing = _no_memory_list()
+        missing = [name for name in _NO_MEMORY_DEFAULT if name not in listing[0]]
+        if not listing[1] and missing and _no_memory_once(("lacks", *missing)):
+            logger.warning(
+                "Oracle memory: %s is set and the list in force lacks %s: sessions of these platforms get "
+                "memory because the setting says so. This is logged once per process.",
+                _NO_MEMORY_SETTING, ", ".join(missing),
+            )
+        own = _no_memory_refusal(self._platform, listing)
+        parent_id = kwargs.get("parent_session_id")
+        refusal = own or _no_memory_known(parent_id)
+        if not refusal and _NO_MEMORY_FORGOT and _is_fork(kwargs) and not _no_memory_served(parent_id):
+            # Not every refused session is kept any more (_NO_MEMORY_SESSIONS):
+            # a fork is served only where its parent is known to be served.
+            refusal = _NO_MEMORY_UNKNOWN
+        self._no_memory = refusal
+        if refusal:
+            self._refuse_no_memory(refusal, own=bool(own), invalid=bool(listing[1]))
+            return
+        _no_memory_forget(self._session_id)
+
         # Bind the memory scope before anything can reach the database.
         parent = None
         if _is_fork(kwargs):
@@ -3518,11 +3774,13 @@ class OracleMemoryProvider(MemoryProvider):
         if self._pool is not None:
             self._wake_backlog_replay()
 
-    def _fail_closed(self, reason: str) -> None:
+    def _fail_closed(self, reason: str, *, log: bool = True) -> None:
         """No usable scope: this provider must not read or write. An earlier
-        pool of this instance is retired so no call can use it."""
+        pool of this instance is retired so no call can use it. *log* is
+        False for a caller that reports the reason itself."""
         self._init_error = reason
-        logger.error("Oracle memory: %s", reason)
+        if log:
+            logger.error("Oracle memory: %s", reason)
         with self._pool_lock:
             old_pool, self._pool = self._pool, None
             old_ref, self._pool_ref = self._pool_ref, None
@@ -3532,6 +3790,28 @@ class OracleMemoryProvider(MemoryProvider):
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
+
+    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool) -> None:
+        """This session gets no memory (its platform is on the no-memory
+        list, it is the fork of such a session, or the setting is not valid):
+        the provider fails closed, without a scope, and the session id is
+        kept so that no other provider of the process answers or stores for
+        it. self._no_memory holds the sentence from here on; what it switches
+        off is at each place that reads it.
+
+        The report is one line. For a platform on the list it is logged once
+        per process and platform, at WARNING: every delivery is a session of
+        its own and the line would be the same each time. An invalid setting
+        is an ERROR for every session, as an invalid scope mode is. A session
+        refused through its parent (*own* is False) logs nothing: the line of
+        the parent's platform is the report."""
+        self._scope_id, self._scope_key, self._scope_inherited, self._scope_ns = None, "", False, ""
+        self._fail_closed(refusal, log=False)
+        _no_memory_note(self._session_id, refusal)
+        if invalid:
+            logger.error("Oracle memory: %s", refusal)
+        elif own and _no_memory_once(refusal):
+            logger.warning("Oracle memory: %s This is logged once per process for this platform.", refusal)
 
     # -- scope ---------------------------------------------------------------
     def _user_scoped(self) -> bool:
@@ -4235,6 +4515,9 @@ class OracleMemoryProvider(MemoryProvider):
         )
 
     def system_prompt_block(self) -> str:
+        if self._no_memory:
+            # No rules and no standing instructions: the sentence alone.
+            return f"# Oracle 26ai Memory\n{self._no_memory}"
         optional = self._tune("optional_rules")
         # Under oracle_only the user's standing instructions follow the rules
         # (#72). "" without oracle_only, and when no row carries the tags.
@@ -4701,6 +4984,11 @@ class OracleMemoryProvider(MemoryProvider):
 
         embed=False stores the row without an embedding (see _insert).
         """
+        if self._no_memory:
+            # A session without memory: its rows are not queued, not handed
+            # to another provider, not kept in the local store, and are no
+            # loss to report or count.
+            return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
             # this row with "pool not initialized". Hand it to a live provider
@@ -5129,7 +5417,12 @@ class OracleMemoryProvider(MemoryProvider):
         this scope, else it is reported and counted. The peer must also have
         this provider's agent id: a mirror is matched by agent id and content,
         so another agent's provider would store the row where its removal
-        never finds it, and delete that agent's mirror instead."""
+        never finds it, and delete that agent's mirror instead.
+
+        A session without memory has no mirror: nothing is queued, handed
+        over, reported or counted for it."""
+        if self._no_memory:
+            return
         if self._pool is None or self._write_stop.is_set():
             live = self._live_provider_for(unit["session_id"]) if self._initialized else None
             if live is not None and live is not self and live._agent_id == self._agent_id:
@@ -7164,8 +7457,8 @@ class OracleMemoryProvider(MemoryProvider):
 
         Under oracle_only the write is mirrored all the same and reported
         with one WARNING (#72, _report_builtin_write_under_oracle_only)."""
-        if action not in ("add", "replace", "remove"):
-            return
+        if action not in ("add", "replace", "remove") or self._no_memory:
+            return  # a session without memory has no mirror, and nothing is reported for it
         tgt = target if target in ("memory", "user") else "memory"
         self._report_builtin_write_under_oracle_only(action, tgt)
         try:
@@ -7312,6 +7605,12 @@ class OracleMemoryProvider(MemoryProvider):
     ) -> None:
         if isinstance(new_session_id, str) and new_session_id:
             self._session_id = new_session_id
+            # The no-memory rule goes with the provider: a refused one stays
+            # refused under its new session id, and a served one serves it.
+            if self._no_memory:
+                _no_memory_note(new_session_id, self._no_memory)
+            else:
+                _no_memory_forget(new_session_id)
         if reset:
             self._tools_state = None  # a new session resolves its toolsets anew (#71)
 
@@ -7367,6 +7666,18 @@ class OracleMemoryProvider(MemoryProvider):
         platform = kwargs.get("platform") or data.get("platform") or ""
         if not isinstance(platform, str) or not platform:
             platform = "cli"
+        session_id = kwargs.get("session_id") or data.get("session_id")
+        # A session without memory gets no rules and no standing instructions
+        # here either. Every turn of every agent passes here with its session,
+        # its parent and its platform, so this is also where a session that
+        # has no provider of its own to refuse it is learned: the fork of a
+        # refused session, and a session of a platform on the list
+        # (_no_memory_learn). The list is the one this provider was started
+        # with, as the rules below are: a hook does not read the settings.
+        listing = self._no_memory_listing
+        by_platform = _no_memory_refusal(platform, listing) if listing else ""
+        if _no_memory_learn(session_id, kwargs.get("parent_session_id") or data.get("parent_session_id"), by_platform):
+            return None
         if kwargs.get("is_first_turn", data.get("is_first_turn", False)) is not True:
             return None
         if not _memory_block_withheld(platform):
@@ -7377,7 +7688,6 @@ class OracleMemoryProvider(MemoryProvider):
             rules = ""
         if not rules:
             return None
-        session_id = kwargs.get("session_id") or data.get("session_id")
         # With oracle_only the user's standing instructions go with the rules
         # on this path too (#72); "" otherwise.
         try:
@@ -7508,17 +7818,23 @@ class OracleMemoryProvider(MemoryProvider):
         # them is eligible, whatever its scope (#40). User-scoped providers
         # are not, this one included: their own hook skips skill writes by
         # design, so only the event of its own session ends at one (#66).
+        if _no_memory_session(sid):
+            # The event of a session without memory: it is not stored through
+            # any provider, and it is no loss to report or count.
+            return
         target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
         user_scoped = self._user_scoped()
         if target is None and not user_scoped and self._revive_with_last_config():
             target = self
         if target is None:
-            logger.warning(
-                "on_skill_lifecycle: dropping %s event for skill '%s': %s",
-                action or "?", skill_name or "?",
+            why = (
                 "this provider is user-scoped and no provider that writes skill events is live in this process"
-                if user_scoped else "no usable Oracle provider in this process",
+                if user_scoped else "no usable Oracle provider in this process"
             )
+            if self._no_memory:  # the event of another session, which this provider cannot pass on
+                why = ("the provider this event reached serves a session without memory and no other provider "
+                       "is live in this process")
+            logger.warning("on_skill_lifecycle: dropping %s event for skill '%s': %s", action or "?", skill_name or "?", why)
             self._record_drop("lifecycle")
             return
         target._on_skill_lifecycle_impl(*args, **kwargs)
@@ -7537,6 +7853,8 @@ class OracleMemoryProvider(MemoryProvider):
         provider (#66). A provider revived here is registered as live again
         and keeps its pool reference until the process ends: the agent that
         owned it is gone, so nothing calls its shutdown()."""
+        if self._no_memory:
+            return False  # refused for its platform: it opens no pool, whatever it was started with before
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:
@@ -8356,7 +8674,11 @@ class OracleMemoryProvider(MemoryProvider):
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         """Answer one oracle_* tool call. Every reply of this provider leaves
         here -- the registry copy of the tools routes through this method too
-        -- so this is the one place the write-loss note is added (#64)."""
+        -- so this is the one place the write-loss note is added (#64). A
+        session without memory gets the sentence of its refusal for every
+        tool, and nothing else."""
+        if self._no_memory:
+            return json.dumps({"error": self._no_memory})
         return self._with_write_loss(self._answer_tool_call(tool_name, args, **kwargs))
 
     def _write_loss_note(self) -> str:
@@ -9183,6 +9505,10 @@ def register(ctx) -> None:
             ctx.register_hook("pre_tool_call", provider.pre_tool_call)
         except Exception as exc:
             logger.debug("Failed to register pre_tool_call hook: %s", exc)
+        try:
+            ctx.register_hook("subagent_start", _on_subagent_start)
+        except Exception as exc:
+            logger.debug("Failed to register subagent_start hook: %s", exc)
     # Registry copy of the eight oracle_* tools under the plugin's own
     # toolset (#38): Hermes only surfaces memory-provider tools while the
     # 'memory' toolset is enabled, which an oracle_only deployment turns off

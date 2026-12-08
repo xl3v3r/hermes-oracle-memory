@@ -105,10 +105,11 @@ class TestSkillLifecycleHook(unittest.TestCase):
         oracle_plugin.register(mock_ctx)
         mock_ctx.register_memory_provider.assert_called_once()
         # on_skill_lifecycle must stay the FIRST hook registration: the skill-usage
-        # tests pick the first callback (#38 added pre_llm_call and pre_tool_call).
+        # tests pick the first callback (#38 added pre_llm_call and pre_tool_call;
+        # subagent_start came with the no-memory list).
         self.assertEqual(
             [c[0][0] for c in mock_ctx.register_hook.call_args_list],
-            ["on_skill_lifecycle", "pre_llm_call", "pre_tool_call"],
+            ["on_skill_lifecycle", "pre_llm_call", "pre_tool_call", "subagent_start"],
         )
         cb = mock_ctx.register_hook.call_args_list[0][0][1]
         self.assertTrue(callable(cb))

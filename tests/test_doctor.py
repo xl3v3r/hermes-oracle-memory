@@ -201,10 +201,12 @@ class TestToolsetsPerPlatform(unittest.TestCase):
             code, out, _ = run_doctor()
         fix = oracle_plugin._oracle_tools_fix("disabled")
         self.assertIn("platform_toolsets.<platform>", fix)
+        # `webhook` is on the plugin's no-memory list: it is not a platform the tools do not reach
+        self.assertEqual(line_of(out, "to get the tools back on "), f"to get the tools back on cli, telegram: {fix}")
         self.assertEqual(
-            line_of(out, "to get the tools back on "), f"to get the tools back on cli, telegram, webhook: {fix}"
+            last_line(out),
+            "doctor: ATTENTION: no oracle_* tool reaches cli, telegram; everything else that was checked is fine",
         )
-        self.assertRegex(last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches cli, telegram, webhook\b")
         self.assertEqual(code, 0)
 
     def test_no_fix_line_where_every_platform_has_its_tools(self):
@@ -223,7 +225,8 @@ class TestToolsetsPerPlatform(unittest.TestCase):
         with fake_hermes({"platform_toolsets": {"matrix": ["terminal", "memory"]}}):
             _, out, _ = run_doctor()
         listed = re.findall(r"(?m)^platform (\S+) ", out)
-        self.assertEqual(listed, ["cli", "matrix", "telegram", "webhook"])
+        # and every platform of the plugin's no-memory list, which Hermes's registry need not hold
+        self.assertEqual(listed, ["cli", "matrix", "msgraph_webhook", "telegram", "webhook"])
         self.assertTrue(line_of(out, "platform matrix ").endswith("memory on, oracle off; the oracle_* tools reach it: yes"))
 
     def test_a_key_of_the_saved_lists_that_is_no_platform_name_is_not_echoed(self):
@@ -275,14 +278,23 @@ class TestToolsetsPerPlatform(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+NO_MEMORY = "HERMES_ORACLE_NO_MEMORY_PLATFORMS"
+ON_THE_LIST = f"no memory for a session of this platform: it is on the plugin's no-memory list ({NO_MEMORY})"
+
+
 class TestWhereThePluginAnswersDifferently(unittest.TestCase):
     """A platform whose defaults have no `memory` toolset: Hermes resolves it
     as off, the plugin's own check does not count that as switched off. The
-    doctor reports what Hermes resolves, and says where the plugin differs."""
+    doctor reports what Hermes resolves, and says where the plugin differs.
+    `webhook` is such a platform, and it is on the plugin's no-memory list by
+    default (TestPlatformsWithoutMemory); here the list is emptied, so that
+    its sessions are served."""
+
+    ENV = dict(SETTINGS, **{NO_MEMORY: "none"})
 
     def test_the_facts_are_what_hermes_resolves(self):
         with fake_hermes({}):
-            code, out, _ = run_doctor()
+            code, out, _ = run_doctor(env=self.ENV)
             self.assertFalse(oracle_plugin._toolset_off("webhook", "memory"))  # the plugin: not off
         line = line_of(out, "platform webhook ")
         self.assertTrue(line.endswith("memory off, oracle on; the oracle_* tools reach it: only through the tool catalog"))
@@ -291,17 +303,16 @@ class TestWhereThePluginAnswersDifferently(unittest.TestCase):
 
     def test_one_line_says_that_the_plugin_differs_and_what_a_session_gets(self):
         with fake_hermes({}):
-            _, out, _ = run_doctor()
+            _, out, _ = run_doctor(env=self.ENV)
         lines = out.splitlines()
         note = lines[lines.index(line_of(out, "platform webhook ")) + 1]
-        self.assertTrue(note.startswith("  note: "), note)
-        self.assertIn("`memory`", note)
+        self.assertTrue(note.startswith("  note: Hermes resolves no `memory` toolset here"), note)
         self.assertIn("no rules digest", note)
-        self.assertEqual(out.count("  note: "), 1, out)  # cli and telegram agree
+        self.assertEqual(out.count("  note: Hermes resolves no"), 1, out)  # cli and telegram agree
 
     def test_without_the_oracle_toolset_such_a_platform_has_no_tools(self):
         with fake_hermes({"agent": {"disabled_toolsets": ["oracle"]}}):
-            code, out, _ = run_doctor()
+            code, out, _ = run_doctor(env=self.ENV)
         self.assertTrue(line_of(out, "platform webhook ").endswith("memory off, oracle off; the oracle_* tools reach it: no"))
         self.assertTrue(line_of(out, "platform cli ").endswith("memory on, oracle off; the oracle_* tools reach it: yes"))
         self.assertRegex(last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches webhook\b")
@@ -311,8 +322,181 @@ class TestWhereThePluginAnswersDifferently(unittest.TestCase):
         for memory, oracle, _, _ in TestToolsetsPerPlatform.CASES:
             with self.subTest(memory=memory, oracle=oracle):
                 with fake_hermes(toolset_config(memory, oracle, saved=True), platforms=("cli",)):
-                    _, out, _ = run_doctor()
-                self.assertNotIn("note:", out)
+                    _, out, _ = run_doctor(env=self.ENV)
+                self.assertNotIn("note: Hermes resolves no", out)
+
+
+class TestPlatformsWithoutMemory(unittest.TestCase):
+    """The plugin's no-memory list: the doctor prints the list in force and
+    where it comes from, and says for each platform on it that its sessions
+    get no memory. Both are asked of the plugin's own code."""
+
+    def run_with(self, value=None, config=None, **kwargs):
+        env = dict(SETTINGS) if value is None else dict(SETTINGS, **{NO_MEMORY: value})
+        with fake_hermes({} if config is None else config, **kwargs):
+            return run_doctor(env=env)
+
+    def test_the_default_list(self):
+        code, out, err = self.run_with()
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            f"platforms without memory: webhook, msgraph_webhook (the default list; {NO_MEMORY} is not set here)",
+        )
+        self.assertEqual(line_of(out, "platform webhook "),
+                         f"platform webhook (no saved list): memory off, oracle on; {ON_THE_LIST}")
+        # a platform of the list that Hermes's registry does not hold has its line too
+        self.assertEqual(line_of(out, "platform msgraph_webhook "),
+                         f"platform msgraph_webhook (no saved list): memory off, oracle off; {ON_THE_LIST}")
+        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+        # nothing is said about tools that reach such a platform, and the note about `memory` is not printed for it
+        self.assertNotIn("note:", out)
+        self.assertNotIn("the oracle_* tools reach it", line_of(out, "platform webhook "))
+        self.assertEqual((code, err, last_line(out)), (0, "", "doctor: OK"))
+        self.assertLess(out.index("platforms without memory: "), out.index("toolsets, as Hermes resolves them"))
+
+    def test_the_list_is_the_one_the_provider_applies(self):
+        for value in (None, "none", "email", "Telegram, CLI", "webhook,msgraph_webhook,telegram"):
+            with self.subTest(value=value):
+                _, out, _ = self.run_with(value)
+                with patch.dict(os.environ, {} if value is None else {NO_MEMORY: value}):
+                    platforms, error, _ = oracle_plugin._no_memory_list()
+                    self.assertEqual(error, "")
+                    shown = line_of(out, "platforms without memory: ").split(": ", 1)[1].split(" (")[0]
+                    self.assertEqual(shown, ", ".join(platforms) or "none")
+                    for name in re.findall(r"(?m)^platform (\S+) ", out):
+                        refused = bool(oracle_plugin._no_memory_refusal(name))
+                        self.assertEqual(line_of(out, f"platform {name} ").endswith(ON_THE_LIST), refused, name)
+                        self.assertEqual("the oracle_* tools reach it" in line_of(out, f"platform {name} "), not refused)
+
+    def test_the_list_is_read_once_and_every_platform_is_judged_by_it(self):
+        # the first reading names telegram; a second one would name cli
+        answers = iter([(("telegram",), "", True)])
+        with fake_hermes({}), patch.object(
+                oracle_plugin, "_no_memory_list", side_effect=lambda: next(answers, (("cli",), "", True))):
+            _, out, _ = run_doctor()
+        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: telegram (from {NO_MEMORY})")
+        self.assertTrue(line_of(out, "platform telegram ").endswith(ON_THE_LIST))
+        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+
+    def test_a_platform_on_the_list_is_not_one_the_tools_do_not_reach(self):
+        # with the `oracle` toolset off, `webhook` has no tools by its toolsets; the list is the reason it has none
+        code, out, _ = self.run_with(config={"agent": {"disabled_toolsets": ["oracle"]}})
+        self.assertEqual(line_of(out, "platform webhook "),
+                         f"platform webhook (no saved list): memory off, oracle off; {ON_THE_LIST}")
+        self.assertNotIn("to get the tools back", out)
+        self.assertEqual((code, last_line(out)), (0, "doctor: OK"))
+
+    def test_a_saved_list_with_the_memory_toolset_changes_nothing_for_such_a_platform(self):
+        _, out, _ = self.run_with(config={"platform_toolsets": {"webhook": ["terminal", "memory", "oracle"]}})
+        self.assertEqual(line_of(out, "platform webhook "),
+                         f"platform webhook (saved list): memory on, oracle on; {ON_THE_LIST}")
+
+    def test_an_emptied_list(self):
+        code, out, err = self.run_with("none")
+        lines = out.splitlines()
+        at = lines.index(f"platforms without memory: none (from {NO_MEMORY})")
+        self.assertEqual(
+            lines[at + 1],
+            "  note: the default list has webhook, msgraph_webhook: sessions of them get memory because the setting says so",
+        )
+        self.assertTrue(line_of(out, "platform webhook ").endswith("the oracle_* tools reach it: only through the tool catalog"))
+        self.assertNotIn("platform msgraph_webhook ", out)  # not on the list, and not a platform this Hermes lists
+        self.assertNotIn("no memory for a session", out)
+        self.assertEqual((code, err, last_line(out)), (0, "", "doctor: OK"))
+
+    def test_one_more_platform(self):
+        code, out, _ = self.run_with("webhook, msgraph_webhook, Telegram")
+        lines = out.splitlines()
+        at = lines.index(f"platforms without memory: webhook, msgraph_webhook, telegram (from {NO_MEMORY})")
+        self.assertFalse(lines[at + 1].startswith("  note:"), lines[at + 1])
+        self.assertEqual(line_of(out, "platform telegram "),
+                         f"platform telegram (no saved list): memory on, oracle on; {ON_THE_LIST}")
+        self.assertTrue(line_of(out, "platform webhook ").endswith(ON_THE_LIST))
+        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+        self.assertEqual((code, last_line(out)), (0, "doctor: OK"))
+
+    def test_a_list_that_lacks_one_default_platform_says_which(self):
+        _, out, _ = self.run_with("webhook,email")
+        lines = out.splitlines()
+        at = lines.index(f"platforms without memory: webhook, email (from {NO_MEMORY})")
+        self.assertEqual(
+            lines[at + 1],
+            "  note: the default list has msgraph_webhook: sessions of it get memory because the setting says so",
+        )
+        self.assertTrue(line_of(out, "platform email ").endswith(ON_THE_LIST))
+
+    def test_tui_and_desktop_follow_their_own_names(self):
+        # the provider is told the platform of the session, so a list that names cli does not name tui
+        _, out, _ = self.run_with("cli", platforms=("cli", "tui"))
+        self.assertTrue(line_of(out, "platform cli ").endswith(ON_THE_LIST))
+        self.assertTrue(line_of(out, "platform tui ").endswith("the oracle_* tools reach it: yes"))
+
+    def test_an_invalid_value_is_a_problem(self):
+        code, out, err = self.run_with("webhook, tele gram")
+        why = "entry 2 is not a platform name (letters, digits, '_' and '-')"
+        self.assertEqual(line_of(out, "platforms without memory: "),
+                         f"platforms without memory: every platform: {NO_MEMORY} is not valid ({why})")
+        for name in ("cli", "telegram", "webhook"):
+            self.assertTrue(line_of(out, f"platform {name} ").endswith(
+                f"no memory for a session of this platform: {NO_MEMORY} is not valid"), name)
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            err,
+            f"PROBLEM: {NO_MEMORY} is not valid ({why}), so no session of any platform gets memory: correct it in "
+            "the profile's .env and restart Hermes\n",
+        )
+        self.assertEqual(last_line(out), "doctor: FAILED: 1 problem, see the PROBLEM line")
+        self.assertNotIn("tele gram", out + err)
+
+    def test_the_list_is_reported_without_hermes_too(self):
+        with no_hermes():
+            _, out, _ = run_doctor(env=dict(SETTINGS, **{NO_MEMORY: "email"}))
+        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: email (from {NO_MEMORY})")
+        self.assertNotRegex(out, r"(?m)^platform ")
+
+    def test_a_list_that_cannot_be_read_is_not_checked(self):
+        with fake_hermes({}), patch.object(oracle_plugin, "_no_memory_list", side_effect=RuntimeError("SECRET")):
+            code, out, err = run_doctor()
+        self.assertEqual(line_of(out, "platforms without memory: "), "platforms without memory: NOT READ (RuntimeError)")
+        self.assertNotIn("SECRET", out + err)
+        self.assertEqual(code, 3)
+        self.assertIn("the platforms without memory", last_line(out))
+        # the platforms are still reported, by their toolsets alone
+        self.assertTrue(line_of(out, "platform webhook ").endswith("only through the tool catalog"))
+
+    def test_the_list_is_the_one_of_the_copy_hermes_loads(self):
+        other = types.ModuleType("another_oracle_plugin_with_its_own_list")
+        other.__version__ = "9.9.9"
+        other.__file__ = str(REPO / "elsewhere" / "__init__.py")
+        other._no_memory_list = lambda: (("matrix",), "", True)
+        other._NO_MEMORY_SETTING, other._NO_MEMORY_DEFAULT = NO_MEMORY, ("matrix",)
+
+        class Provider:
+            pass
+
+        Provider.__module__ = other.__name__
+        with patch.dict(sys.modules, {other.__name__: other}), fake_hermes({}, provider=Provider()):
+            _, out, _ = run_doctor()
+        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: matrix (from {NO_MEMORY})")
+
+    def test_a_loaded_copy_without_the_list_is_not_answered_from_this_script(self):
+        older = types.ModuleType("older_oracle_plugin_without_the_list")
+        older.__version__ = "1.1.302"
+        older.__file__ = str(REPO / "elsewhere" / "__init__.py")
+
+        class Provider:
+            pass
+
+        Provider.__module__ = older.__name__
+        with patch.dict(sys.modules, {older.__name__: older}), fake_hermes({}, provider=Provider()):
+            code, out, _ = run_doctor()
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            "platforms without memory: NOT CHECKED: the plugin Hermes loads has no such list "
+            "(another version of the plugin)",
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("the platforms without memory", last_line(out))
 
 
 class TestConfigurationNotRead(unittest.TestCase):

@@ -8,6 +8,7 @@ provides_hooks:
   - on_skill_lifecycle
   - pre_llm_call
   - pre_tool_call
+  - subagent_start
 pip_dependencies:
   - oracledb>=26.1.0
 

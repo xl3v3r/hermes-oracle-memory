@@ -150,6 +150,11 @@ HERMES_ORACLE_ONNX_MODEL=BGE_BASE_EN_V1_5
 # =============================================================================
 # HERMES_ORACLE_SCOPE_MODE=required          # off | auto | required
 # HERMES_ORACLE_SCOPE_API_SESSION=owui       # API-server sessions: owui (Open WebUI) or re:<pattern>
+
+# =============================================================================
+# Platforms without memory (optional — see "Platforms without memory" in the README)
+# =============================================================================
+# HERMES_ORACLE_NO_MEMORY_PLATFORMS=webhook,msgraph_webhook   # the default; the value replaces it; none = no platform
 ```
 
 With `HERMES_ORACLE_SCOPE_MODE=required`, a chat that comes in through the Hermes API server (Open WebUI and the like) has no memory until `HERMES_ORACLE_SCOPE_API_SESSION` is set: the provider refuses the session and names the setting in the log, in the session's system prompt and in every memory tool error. With `auto`, such a chat gets a scope of its own and the provider logs one WARNING per process. In both modes an API-server session that reaches the provider without a session key gets no memory.
@@ -226,7 +231,7 @@ The suite also drops an inherited `HERMES_HOME` when it starts (the Hermes Deskt
 
 ### 3. Check the Deployment with the Doctor
 
-`scripts/doctor.py` checks in one run what a session depends on: the driver, the settings, a `SELECT 1` against the database, `memory.provider`, both built-in memory switches, the optional rules in force and, per platform, whether the `oracle_*` tools reach a session. Run it with the interpreter Hermes itself runs on, from the plugin's directory (`$HERMES_HOME/plugins/oracle`):
+`scripts/doctor.py` checks in one run what a session depends on: the driver, the settings, a `SELECT 1` against the database, `memory.provider`, both built-in memory switches, the optional rules in force, the platforms without memory and, per platform, whether the `oracle_*` tools reach a session. Run it with the interpreter Hermes itself runs on, from the plugin's directory (`$HERMES_HOME/plugins/oracle`):
 
 ```bash
 <directory>/bin/python scripts/doctor.py --env-file <path to the env file>
@@ -285,6 +290,15 @@ python3 scripts/memory_cli.py --env-file <path to the env file> search "preferre
 ---
 
 ## Step 6: Upgrades & Embedding Maintenance
+
+> **Upgrade note — webhook sessions get no memory.** Hermes treats what a webhook delivers as untrusted third-party content and gives that platform no `memory` toolset. The plugin now follows that: a session of the platforms `webhook` and `msgraph_webhook` (Microsoft Graph change notifications), and any agent such a session starts, gets no recall, no capture of its turns and no `oracle_*` tool that works. Before this change such a session was served like any other. An install that relies on memory in these sessions has to switch it back on in the profile's `.env` and restart Hermes:
+>
+> ```bash
+> HERMES_ORACLE_NO_MEMORY_PLATFORMS=none      # every platform gets memory, as before
+> HERMES_ORACLE_NO_MEMORY_PLATFORMS=webhook   # or: only Microsoft Graph notification sessions get it back
+> ```
+>
+> What it gives up by doing so is what the rule is for: sessions that work on third-party content then read and write the same memory as every other session. The doctor (Step 5) prints the list in force. The README section "Platforms without memory" has the value syntax and what such a session is told.
 
 `scripts/reembed_embeddings.py` checks and repairs the embeddings in the memory table. It uses the in-database model only; no text leaves the database.
 
