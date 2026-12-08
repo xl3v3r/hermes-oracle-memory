@@ -73,7 +73,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_POOL_INCREMENT` | `1` | Sessions added each time the pool grows (at most `HERMES_ORACLE_POOL_MAX`) |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
-| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user. `required` mode refuses API-server sessions without it — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
@@ -179,12 +179,41 @@ By default (`off`) every session that uses the table reads and writes the same r
 | Mode | Session has an identity | Session has none |
 |---|---|---|
 | `off` | no scoping | no scoping |
-| `auto` | the caller's own rows | the operator's rows (`global`) |
+| `auto` | the caller's own rows | the operator's rows (`global`); an API-server session gets no memory |
 | `required` | the caller's own rows | the operator's rows on `cli`, `tui` and `cron`; on any other platform the provider refuses to start |
 
 The identity is what Hermes passes to the provider: the gateway session key, or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
 
-On Hermes 0.23.3 and later an API-server session reaches the provider with the session **route** as its gateway session key — `agent:<agent>:api_server:dm:<session id>` — not the value of the `X-Hermes-Session-Key` header. The route carries the frontend's session id, so without help every chat gets its own scope and one user's facts do not carry across their chats; sending `X-Hermes-Session-Key` alone does not change this on those versions. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. It takes a named preset or a custom pattern, and the first capture group is the user:
+API-server sessions (a chat that comes in through the Hermes API server, for example from a web chat frontend) have rules of their own, below. Two things hold for all of them: the user id is never their identity, because Hermes passes the same constant for every API caller, and none of them is given the operator's rows.
+
+#### API-server sessions
+
+What Hermes passes as the session key of an API-server session depends on its version and on how the API server runs (read from the Hermes source, 0.21.6 to 0.23.6):
+
+- Hermes 0.22.1, and 0.22.3 and later, when the gateway serves API sessions through its session authority: the session **route**, `agent:<agent>:api_server:dm:<session id>`, and not the value of the `X-Hermes-Session-Key` header. Sending that header alone does not change the scope there.
+- Hermes up to 0.22.0, Hermes 0.22.2, and an API server of a later version that runs without the session authority: the value of the `X-Hermes-Session-Key` header as it is, and no key when the client sends none.
+
+| Session key | `HERMES_ORACLE_SCOPE_API_SESSION` | `auto` | `required` |
+|---|---|---|---|
+| none, or one with an empty user part | set or unset | no memory | refused |
+| the header value (not a route) | set or unset | the scope of that key | the scope of that key |
+| a route | unset | a scope per chat, and one WARNING per process | refused; the message names the setting |
+| a route whose session id names a user | set | the user's scope | the user's scope |
+| a route whose session id names no user | set | a scope per chat | refused |
+
+"Refused" and "no memory" are the same outcome: the chat runs, no connection is opened for the session, the system prompt says that memory is unavailable and why, and every memory tool call returns that error. The reason is logged at ERROR. It names the mode and what is missing, never a session id, a route, a key or a user id. A session with no key gets no memory in `auto` mode as well, because nobody can be named for it: it is not given the operator's rows and not a scope it would share with every other API caller. An invalid value of the setting refuses every API-server session in both modes.
+
+A route carries the frontend's session id, so the route alone gives every chat a scope of its own and one user's facts do not carry across their chats. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. `required` mode needs it for a session that comes with a route: without it there is no user to bind, and the session is refused until it is set. `auto` mode keeps the scope per chat and logs one WARNING per process that says so and names the setting.
+
+> **Upgrade note — `required` mode with an API-server frontend.** Before this change, `HERMES_ORACLE_SCOPE_MODE=required` without `HERMES_ORACLE_SCOPE_API_SESSION` gave every API-server chat a scope of its own. Now those sessions are refused: they run, but they have no memory until the setting is set. For Open WebUI, add this line to the profile's `.env` and restart the gateway:
+>
+> ```
+> HERMES_ORACLE_SCOPE_API_SESSION=owui
+> ```
+>
+> For another frontend, use `re:<pattern>` (below). Rows the per-chat scopes wrote earlier stay in the table under those scopes and are not moved, so a user starts with an empty scope of their own. In `auto` mode nothing changes for a session that comes with a key. A session that comes without one had the operator's rows before, or one scope shared by every API caller when Hermes passed a user id, and has no memory now; in `required` mode it was refused or had that shared scope, and is refused now.
+
+The setting takes a named preset or a custom pattern, and the first capture group is the user:
 
 | Value | Session id | Scope |
 |---|---|---|
@@ -193,8 +222,8 @@ On Hermes 0.23.3 and later an API-server session reaches the provider with the s
 
 - The preset `owui` matches the Open WebUI session id `owui-<user uuid>-…` and scopes the user under `owui:`. A custom pattern `re:<regular expression>` is matched from the start of the session id; its first capture group — or a group named `user` — is the user, scoped under `api:`. An unknown preset name, an invalid pattern, a pattern longer than 200 characters and a pattern with no capture group all fail closed.
 - The scope **key stays the full route**, so a tool call (whose caller key is the route) keeps matching; only the stored rows are grouped per user. Rows written earlier under per-chat scopes stay in the table under their old scope and are not moved.
-- With the setting unset, API-server sessions keep today's per-session (per-chat) scope. With it set, a session whose id names no user is refused in `required` mode — the chat runs, memory stays off, and every memory tool call returns the error — and falls back to the per-chat scope in `auto` mode.
-- Everything that is not an API-server route — other platforms, `cli`, `tui`, `cron`, and forks — is unaffected.
+- With the setting set, a session whose id names no user is refused in `required` mode and falls back to the per-chat scope in `auto` mode.
+- Other platforms, `cli`, `tui`, `cron` and forks are unaffected by the setting and by the rules above. A fork of an API-server session takes its parent's scope, and has no memory when its parent has none.
 
 In a scoped session:
 

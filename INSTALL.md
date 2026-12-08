@@ -144,7 +144,15 @@ HERMES_ORACLE_ONNX_MODEL=BGE_BASE_EN_V1_5
 # HERMES_ORACLE_POOL_IDLE_TIMEOUT=300        # idle session lifetime (s)
 # HERMES_ORACLE_PREFETCH_WAIT=3              # per-turn recall wait (s, 0.1-7)
 # HERMES_ORACLE_INGEST_TIMEOUT=600           # bulk ingest / write budget (s)
+
+# =============================================================================
+# Per-user memory scope (optional — off by default; see "Per-user scope" in the README)
+# =============================================================================
+# HERMES_ORACLE_SCOPE_MODE=required          # off | auto | required
+# HERMES_ORACLE_SCOPE_API_SESSION=owui       # API-server sessions: owui (Open WebUI) or re:<pattern>
 ```
+
+With `HERMES_ORACLE_SCOPE_MODE=required`, a chat that comes in through the Hermes API server (Open WebUI and the like) has no memory until `HERMES_ORACLE_SCOPE_API_SESSION` is set: the provider refuses the session and names the setting in the log, in the session's system prompt and in every memory tool error. With `auto`, such a chat gets a scope of its own and the provider logs one WARNING per process. In both modes an API-server session that reaches the provider without a session key gets no memory.
 
 > Upgrading from 1.1.1.2 or older: if your `.env` pins `HERMES_ORACLE_SEARCH_TIMEOUT_MS=13000`, that value now actually takes effect. Remove it (or set `30000`) to use the new default.
 
