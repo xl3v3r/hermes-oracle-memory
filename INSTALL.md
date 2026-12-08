@@ -282,17 +282,20 @@ either way.
   with `hermes config set agent.disabled_toolsets '["oracle"]'` where that list
   is otherwise empty. It applies to every platform.
 - **To get the tools back** for a session that has none: where the toolset is
-  switched off, add `oracle` to the list `platform_toolsets.<platform>` in the Hermes config.yaml and keep it out of `agent.disabled_toolsets`, then start a new session.
+  switched off, take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.<platform>` exists, add `oracle` to it, then start a new session.
   Where it did not register, run `hermes tools enable memory --platform <platform>`, then start a new session.
+  This is the operator's decision: the texts a session receives say who can
+  make the change, and that the agent does not make it on its own.
   The README section "If the `oracle_*` tools are missing" has the details.
 - **Never silent**: if the rules block is withheld and the `oracle_*` tools
   cannot reach the session anyway — the `oracle` toolset is off too, or this
   Hermes build exposes no `PluginContext.register_tool` — the first-turn rules
-  digest carries an explicit warning instead: it names the situation, says what
-  brings the tools back, and tells the agent not to fall back to a side-process
-  import or to `MEMORY.md`. The same warning goes to `agent.log`, and a partial
-  registry failure is logged at load time naming the tools affected. From the
-  second turn on, recall carries the same state in its skills heading.
+  digest carries an explicit warning instead: it names the situation, says who
+  can bring the tools back and how, and tells the agent not to fall back to a
+  side-process import or to `MEMORY.md`. A warning with the plain instruction
+  goes to `agent.log`, and a partial registry failure is logged at load time
+  naming the tools affected. From the second turn on, recall carries the same
+  state in its skills heading.
 
 Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and

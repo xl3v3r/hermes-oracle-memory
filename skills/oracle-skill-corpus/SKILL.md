@@ -28,9 +28,9 @@ The corpus holds the skills that every Hermes host and profile connected to the 
 
 ## If the `oracle_*` tools are missing
 
-A session can be without them: the `memory` toolset is off for its platform, and the plugin's own `oracle` toolset is off too or did not register. Recall then lists matching skills for reference only (its heading says so), and nothing in this skill can be called from that session.
+A session can be without them: the `memory` toolset is off for its platform, and the plugin's own `oracle` toolset is off too or did not register. That can be the operator's choice. Recall then lists matching skills for reference only (its heading says so), and nothing in this skill can be called from that session.
 
-- **To get them back**: add `oracle` to the list `platform_toolsets.<platform>` in the Hermes config.yaml and keep it out of `agent.disabled_toolsets`, then start a new session. Where the plugin's toolset did not register: run `hermes tools enable memory --platform <platform>`, then start a new session.
+- **Who can get them back**: An operator or the user can switch the tools back on: where the plugin's `oracle` toolset is switched off, by taking `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.<platform>` exists, adding `oracle` to it; where it did not register, by running `hermes tools enable memory --platform <platform>`. A session started after that has them. Do not make this change yourself: tell the user when the missing tools matter for what they asked, and change the Hermes configuration only if the user asks you to.
 - **What not to do**: do not import the plugin in a side process to reach the database, and do not write the facts to `MEMORY.md` instead. Say what is missing and stop.
 
 ## How to Use `oracle_load_skill`

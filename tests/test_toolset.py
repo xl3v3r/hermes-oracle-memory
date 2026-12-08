@@ -4,6 +4,7 @@ pre_llm_call / pre_tool_call hooks. No database."""
 
 import json
 import os
+import re
 import sys
 import types
 import unittest
@@ -18,10 +19,17 @@ import tests.conftest  # noqa: E402,F401
 import __init__ as oracle_plugin  # noqa: E402
 
 
-def _install_hermes_cli(platform_toolsets=None, enabled=None, load_config_raises=False, reads=None):
+def _install_hermes_cli(platform_toolsets=None, enabled=None, load_config_raises=False, reads=None,
+                        defaults=None, disabled=None):
     """Fake hermes_cli.config.load_config + hermes_cli.tools_config._get_platform_tools
     so _memory_block_withheld can be exercised without a Hermes install. *reads*,
-    a list, receives one entry per config read (#71)."""
+    a list, receives one entry per config read (#71).
+
+    *defaults* (#71) makes the fake resolve a platform WITHOUT a saved list the
+    way Hermes does: the platform's default toolsets (a dict by platform; a
+    platform Hermes has no defaults for gets next to nothing) minus what
+    agent.disabled_toolsets (*disabled*) names. A platform with a saved list
+    resolves to *enabled*, as before."""
     config_mod = types.ModuleType("hermes_cli.config")
     tools_config_mod = types.ModuleType("hermes_cli.tools_config")
 
@@ -30,10 +38,16 @@ def _install_hermes_cli(platform_toolsets=None, enabled=None, load_config_raises
             reads.append("load_config")
         if load_config_raises:
             raise RuntimeError("no config")
-        return {"platform_toolsets": platform_toolsets}
+        config = {"platform_toolsets": platform_toolsets}
+        if disabled is not None:
+            config["agent"] = {"disabled_toolsets": disabled}
+        return config
 
     def _get_platform_tools(config, platform, include_default_mcp_servers=True):
-        return enabled
+        if defaults is None or (config.get("platform_toolsets") or {}).get(platform) is not None:
+            return enabled
+        off = (config.get("agent") or {}).get("disabled_toolsets") or []
+        return set(defaults.get(platform, {"oracle"})) - set(off)
 
     config_mod.load_config = load_config
     tools_config_mod._get_platform_tools = _get_platform_tools
@@ -334,8 +348,10 @@ class TestPreLlmCallHook(unittest.TestCase):
         # Loud, actionable: names the situation, the fix, and what not to do.
         self.assertIn("WARNING: no oracle_* tool is offered", context)
         self.assertIn("'oracle' toolset is disabled for this platform", context)
-        # #71: the fix is the one Hermes resolves, not the command it refuses.
-        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli"), context)
+        # #71: what Hermes resolves, not the command it refuses, and worded as
+        # what an operator or the user can do, not as an order to the agent.
+        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli", audience="agent"), context)
+        self.assertNotIn(oracle_plugin._oracle_tools_fix("disabled", "cli"), context)
         self.assertNotIn("hermes tools enable oracle", context)
         self.assertIn("MEMORY.md", context)
         self.assertTrue(any("no oracle_* tool can reach this session" in line for line in logs.output),
@@ -541,8 +557,15 @@ class TestGatedSessionSimulation(unittest.TestCase):
                 result = provider.pre_llm_call(platform="cli", is_first_turn=True)
             self.assertIn("WARNING: no oracle_* tool is offered", result["context"])
             # #71: `hermes tools enable oracle` is refused by Hermes ("Unknown
-            # toolset 'oracle'"); the warning names the config entry instead.
-            self.assertIn("add `oracle` to the list `platform_toolsets.cli`", result["context"])
+            # toolset 'oracle'"); the warning names the config entries instead,
+            # as something an operator or the user can do.
+            self.assertIn(
+                "An operator or the user can switch the tools back on by taking `oracle` out of "
+                "`agent.disabled_toolsets` in the Hermes config.yaml and, where the list "
+                "`platform_toolsets.cli` exists, adding `oracle` to it",
+                result["context"],
+            )
+            self.assertIn("Do not make this change yourself", result["context"])
             self.assertNotIn("hermes tools enable oracle", result["context"])
         finally:
             _restore_modules(saved)
@@ -628,7 +651,37 @@ _MASTER_SKILLS_ONLY = "\n".join(("## Oracle 26ai Memory", _MASTER_HEADING, _MAST
 _MASTER_MEMORY_ONLY = "\n".join(("## Oracle 26ai Memory", _MASTER_MEMORY_LINE))
 
 _GATED = {"cli": ["browser", "file", "web"]}  # a saved list without 'memory'
-_TOOL_NAME_RE = __import__("re").compile(r"oracle_[a-z*]")
+_TOOL_NAME_RE = re.compile(r"oracle_[a-z*]")
+# What a fix names: a configuration key, the file, or a command. A sentence the
+# model reads that carries one of these must say whose change it is.
+_FIX_MARKS = ("platform_toolsets", "disabled_toolsets", "config.yaml", "hermes tools", "hermes config")
+# The texts the tests below pin, word for word.
+_WHO = "An operator or the user can switch the tools back on"
+_NOT_YOURS = (
+    "Do not make this change yourself: tell the user when the missing tools matter for what they asked, "
+    "and change the Hermes configuration only if the user asks you to."
+)
+_POINTER = "the operator can switch the tools back on, not you: see this session's first note or the README"
+_HEADING_WITHOUT_TOOLS = (
+    "### Skills in the shared corpus that may apply (listed for reference: they cannot be loaded in this "
+    f"session; {_POINTER})"
+)
+_ROWS_LINE = (
+    "(No Oracle memory tool is offered in this session: these rows are cut to a fixed length and cannot be "
+    "opened in full.)"
+)
+_ROWS_LINE_WITH_POINTER = _ROWS_LINE[:-2] + f"; {_POINTER}.)"
+# Hermes's defaults for a platform without a saved list, as far as these tests
+# need them: the built-in 'memory' toolset and the plugin's own toolset are on.
+_DEFAULTS = {
+    "cli": {"browser", "file", "web", "memory", "oracle"},
+    "telegram": {"browser", "file", "web", "memory", "oracle"},
+}
+
+
+def _sentences(text):
+    flat = " ".join(text.split())
+    return [part.strip() for part in re.split(r"(?<=[.!?])\s+(?=[A-Z(#-])", flat) if part.strip()]
 
 
 def _session_provider(platform="cli", session_id="sess-71"):
@@ -654,16 +707,23 @@ class _ToolsetCase(unittest.TestCase):
         with oracle_plugin._LIVE_PROVIDERS_LOCK:
             oracle_plugin._LIVE_PROVIDERS.clear()
 
+    def _install(self, **kwargs):
+        if self._saved is not None:
+            _restore_modules(self._saved)
+        self._saved = _install_hermes_cli(**kwargs)
+
     def _hermes(self, *, memory=False, oracle=True, registered=True, reads=None, raises=False):
         """A fake Hermes whose cli platform has a saved list; 'memory' and
         'oracle' resolve as the arguments say."""
         enabled = {"browser", "file", "web"} | ({"memory"} if memory else set()) | ({"oracle"} if oracle else set())
         saved_list = dict(_GATED) if not memory else {"cli": ["browser", "file", "web", "memory"]}
-        if self._saved is not None:
-            _restore_modules(self._saved)
-        self._saved = _install_hermes_cli(
-            platform_toolsets=saved_list, enabled=enabled, load_config_raises=raises, reads=reads
-        )
+        self._install(platform_toolsets=saved_list, enabled=enabled, load_config_raises=raises, reads=reads)
+        oracle_plugin._TOOLSET_REGISTERED = registered
+
+    def _no_saved_list(self, disabled, *, registered=True, reads=None):
+        """A fake Hermes with no saved toolset list at all: every platform
+        resolves to its defaults minus what agent.disabled_toolsets names."""
+        self._install(platform_toolsets={}, enabled=None, defaults=_DEFAULTS, disabled=disabled, reads=reads)
         oracle_plugin._TOOLSET_REGISTERED = registered
 
 
@@ -692,54 +752,53 @@ class TestRecallNamesAToolOnlyWhenItReachesTheSession(_ToolsetCase):
         # The resolution cannot run.
         self._hermes(memory=False, oracle=False, raises=True)
         self.assertEqual(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
-        # A platform without a saved list: the defaults carry 'memory'.
-        self._hermes(memory=False, oracle=False)
+        # A platform Hermes has no defaults for (a sub-agent's): it resolves
+        # to next to nothing, and that is not "off".
+        self._no_saved_list(["memory", "oracle"])
         self.assertEqual(
-            _session_provider(platform="telegram")._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH
+            _session_provider(platform="subagent")._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH
         )
 
-    def _assert_unreachable(self, out, fix):
-        self.assertNotIn("oracle_load_skill", out)
+    def _assert_unreachable(self, out):
         self.assertIsNone(_TOOL_NAME_RE.search(out), out)  # no oracle_* tool is named at all
         lines = out.split("\n")
         self.assertEqual(lines[0], "## Oracle 26ai Memory")
         heading = [line for line in lines if line.startswith("### Skills in the shared corpus that may apply")]
-        self.assertEqual(len(heading), 1, out)
-        self.assertIn("listed for reference", heading[0])
-        self.assertIn("cannot be loaded in this session", heading[0])
-        self.assertIn(fix, heading[0])
+        self.assertEqual(heading, [_HEADING_WITHOUT_TOOLS], out)
+        # Sent on every turn: no configuration key, file or command in it.
+        for mark in _FIX_MARKS:
+            self.assertNotIn(mark, out)
         # The rows are the same lines as before; only the heading and one note differ.
-        self.assertIn(_MASTER_MEMORY_LINE, lines)
-        self.assertIn(_MASTER_SKILL_LINE, lines)
+        self.assertEqual(lines, ["## Oracle 26ai Memory", _ROWS_LINE, _MASTER_MEMORY_LINE,
+                                 _HEADING_WITHOUT_TOOLS, _MASTER_SKILL_LINE])
 
     def test_toolset_disabled_for_the_platform(self):
         self._hermes(memory=False, oracle=False)
-        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
-        self._assert_unreachable(out, oracle_plugin._oracle_tools_fix("disabled", "cli"))
-        self.assertIn("add `oracle` to the list `platform_toolsets.cli`", out)
-        self.assertIn("keep it out of `agent.disabled_toolsets`", out)
-        self.assertNotIn("hermes tools enable oracle", out)
+        self._assert_unreachable(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]))
 
     def test_toolset_not_registered(self):
         self._hermes(memory=False, oracle=True, registered=False)
-        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
-        self._assert_unreachable(out, oracle_plugin._oracle_tools_fix("unregistered", "cli"))
-        self.assertIn("hermes tools enable memory --platform cli", out)
-        self.assertNotIn("platform_toolsets", out)
+        self._assert_unreachable(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]))
 
-    def test_desktop_is_told_the_cli_list(self):
-        self._hermes(memory=False, oracle=False)
-        out = _session_provider(platform="desktop")._render_recall([], [_SKILL_ROW])
-        self.assertIn("`platform_toolsets.cli`", out)
+    def test_no_saved_list_and_both_toolsets_in_agent_disabled_toolsets(self):
+        self._no_saved_list(["memory", "oracle"])
+        self._assert_unreachable(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]))
+        self._assert_unreachable(_session_provider(platform="telegram")._render_recall([_MEMORY_ROW], [_SKILL_ROW]))
+
+    def test_the_per_turn_text_is_short(self):
+        self.assertEqual(oracle_plugin._oracle_tools_fix(audience="pointer"), _POINTER)
+        # The heading was 292 characters when it carried the configuration key
+        # (first round); the rows line with the fix in it was 288.
+        self.assertLess(len(_HEADING_WITHOUT_TOOLS), 210)
+        self.assertLess(len(_ROWS_LINE), 130)
+        self.assertLess(len(_ROWS_LINE_WITH_POINTER), 220)
 
     def test_rows_that_cannot_be_opened_are_said_so_once_in_one_line(self):
         self._hermes(memory=False, oracle=False)
         out = _session_provider()._render_recall([_MEMORY_ROW, dict(_MEMORY_ROW, memory_id="fact_2")], [_SKILL_ROW])
         notes = [line for line in out.split("\n") if "cannot be opened in full" in line]
-        self.assertEqual(len(notes), 1, out)
-        self.assertEqual(out.split("\n")[1], notes[0])  # right under the block heading
-        self.assertLess(len(notes[0]), 130)
-        self.assertIn("cut to a fixed length", notes[0])
+        self.assertEqual(notes, [_ROWS_LINE], out)
+        self.assertEqual(out.split("\n")[1], _ROWS_LINE)  # right under the block heading
 
     def test_the_cut_itself_is_unchanged(self):
         long_row = dict(_MEMORY_ROW, content="A" * 400)
@@ -767,22 +826,20 @@ class TestRecallNamesAToolOnlyWhenItReachesTheSession(_ToolsetCase):
             self._hermes(**kwargs)
             self.assertEqual(_session_provider()._render_recall([], []), "", kwargs)
 
-    def test_rows_only_without_the_tools_gain_the_one_line_and_the_fix(self):
-        # No skills heading follows, so the note is the one place left for the fix.
+    def test_rows_only_without_the_tools_gain_the_one_line_with_the_pointer(self):
+        # No skills heading follows, so the note is the one place left for it.
         self._hermes(memory=False, oracle=False)
         out = _session_provider()._render_recall([_MEMORY_ROW], [])
-        lines = out.split("\n")
-        self.assertEqual(len(lines), 3, out)
-        self.assertEqual(lines[0], "## Oracle 26ai Memory")
-        self.assertIn("cannot be opened in full", lines[1])
-        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli"), lines[1])
-        self.assertEqual(lines[2], _MASTER_MEMORY_LINE)
+        self.assertEqual(out.split("\n"), ["## Oracle 26ai Memory", _ROWS_LINE_WITH_POINTER, _MASTER_MEMORY_LINE])
         self.assertIsNone(_TOOL_NAME_RE.search(out), out)
+        for mark in _FIX_MARKS:
+            self.assertNotIn(mark, out)
 
-    def test_the_fix_is_named_once_per_block(self):
+    def test_the_pointer_is_given_once_per_block(self):
         self._hermes(memory=False, oracle=False)
-        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
-        self.assertEqual(out.count(oracle_plugin._oracle_tools_fix("disabled", "cli")), 1, out)
+        p = _session_provider()
+        for rows, skills in (([_MEMORY_ROW], [_SKILL_ROW]), ([_MEMORY_ROW], []), ([], [_SKILL_ROW])):
+            self.assertEqual(p._render_recall(rows, skills).count(_POINTER), 1)
 
 
 class TestRecallReadsNoConfigPerTurn(_ToolsetCase):
@@ -830,17 +887,21 @@ class TestRecallReadsNoConfigPerTurn(_ToolsetCase):
 
     def test_a_session_the_check_did_not_see_resolves_once(self):
         # A resumed session has no first turn in this process.
-        reads: list = []
-        self._hermes(memory=False, oracle=False, reads=reads)
-        p = _session_provider()
-        p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
-        after_first_recall = len(reads)
-        self.assertGreater(after_first_recall, 0)
-        self.assertLessEqual(after_first_recall, 2)  # the two mirrors of #38/#52, one read each
-        for _ in range(6):
-            p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
-            p._render_recall([_MEMORY_ROW], [])
-        self.assertEqual(len(reads), after_first_recall)
+        for install in (
+            lambda reads: self._hermes(memory=False, oracle=False, reads=reads),
+            lambda reads: self._no_saved_list(["memory", "oracle"], reads=reads),
+        ):
+            reads: list = []
+            install(reads)
+            p = _session_provider()
+            self.assertIn("listed for reference", p._render_recall([_MEMORY_ROW], [_SKILL_ROW]))
+            after_first_recall = len(reads)
+            self.assertGreater(after_first_recall, 0)
+            self.assertLessEqual(after_first_recall, 2)  # the two mirrors of #38/#52, one read each
+            for _ in range(6):
+                p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+                p._render_recall([_MEMORY_ROW], [])
+            self.assertEqual(len(reads), after_first_recall)
 
     def test_nothing_recalled_reads_nothing(self):
         reads: list = []
@@ -852,7 +913,7 @@ class TestRecallReadsNoConfigPerTurn(_ToolsetCase):
         self._hermes(memory=False, oracle=False)
         p = _session_provider()
         self.assertIn("listed for reference", p._render_recall([], [_SKILL_ROW]))
-        # The operator adds 'oracle' to the list. Hermes gives a running
+        # The operator switches the toolset back on. Hermes gives a running
         # session no new tools, and the heading keeps saying so.
         self._hermes(memory=False, oracle=True)
         self.assertIn("listed for reference", p._render_recall([], [_SKILL_ROW]))
@@ -873,10 +934,145 @@ class TestRecallReadsNoConfigPerTurn(_ToolsetCase):
         self.assertIsNone(p._tools_state)
 
 
+class TestNoSavedListFollowsAgentDisabledToolsets(_ToolsetCase):
+    """#71: with no saved toolset list for the platform Hermes resolves the
+    platform's defaults minus what agent.disabled_toolsets names. The two
+    mirrors used to answer "not off" as soon as there was no list, so a session
+    that had lost a toolset that way was told nothing."""
+
+    def test_both_toolsets_named(self):
+        self._no_saved_list(["memory", "oracle"])
+        self.assertTrue(oracle_plugin._memory_block_withheld("cli"))
+        self.assertTrue(oracle_plugin._oracle_toolset_disabled("cli"))
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            result = _session_provider().pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71")
+        self.assertIn("WARNING: no oracle_* tool is offered in this session", result["context"])
+        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli", audience="agent"), result["context"])
+        self.assertTrue(any(oracle_plugin._oracle_tools_fix("disabled", "cli") in line for line in logs.output))
+
+    def test_only_memory_named_the_plugins_toolset_carries_the_tools(self):
+        self._no_saved_list(["memory"])
+        self.assertTrue(oracle_plugin._memory_block_withheld("cli"))
+        self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"))
+        p = _session_provider()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            result = p.pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71")
+        # The rules digest is sent (it was not before), with the healthy note.
+        self.assertIn("# Oracle 26ai Memory Rules", result["context"])
+        self.assertNotIn("WARNING", result["context"])
+        self.assertIn("still available through the plugin's own 'oracle' toolset", result["context"])
+        self.assertEqual(p._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+
+    def test_only_memory_named_and_the_plugins_toolset_did_not_register(self):
+        self._no_saved_list(["memory"], registered=False)
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            result = _session_provider().pre_llm_call(platform="cli", is_first_turn=True)
+        self.assertIn("WARNING: no oracle_* tool is offered in this session", result["context"])
+        self.assertIn("did not register in this process", result["context"])
+
+    def test_only_oracle_named_the_memory_toolset_carries_the_tools(self):
+        self._no_saved_list(["oracle"])
+        self.assertFalse(oracle_plugin._memory_block_withheld("cli"))
+        self.assertTrue(oracle_plugin._oracle_toolset_disabled("cli"))  # true, and nothing asks
+        p = _session_provider()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            self.assertIsNone(p.pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71"))
+        self.assertEqual(p._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+
+    def test_nothing_named_is_as_before(self):
+        for disabled in (None, [], ["web"]):
+            self._no_saved_list(disabled)
+            self.assertFalse(oracle_plugin._memory_block_withheld("cli"), disabled)
+            self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"), disabled)
+            self.assertIsNone(_session_provider().pre_llm_call(platform="cli", is_first_turn=True), disabled)
+
+    def test_a_platform_hermes_has_no_defaults_for_is_not_off(self):
+        # Hermes resolves a sub-agent's or an empty platform name to next to
+        # nothing, with or without agent.disabled_toolsets. Such a session has
+        # its toolsets from elsewhere: unknown is not off.
+        for disabled in ([], ["memory"], ["memory", "oracle"]):
+            self._no_saved_list(disabled)
+            for platform in ("subagent", "no-such-platform", ""):
+                self.assertFalse(oracle_plugin._memory_block_withheld(platform), (platform, disabled))
+            for platform in ("subagent", "no-such-platform"):  # the hook takes "" as cli
+                self.assertIsNone(
+                    _session_provider(platform=platform).pre_llm_call(platform=platform, is_first_turn=True)
+                )
+
+    def test_the_defaults_are_asked_without_touching_the_loaded_configuration(self):
+        seen = []
+        self._no_saved_list(["memory", "oracle"])
+        real = sys.modules["hermes_cli.tools_config"]._get_platform_tools
+        loaded = sys.modules["hermes_cli.config"].load_config()
+        sys.modules["hermes_cli.config"].load_config = lambda: loaded
+
+        def spy(config, platform, include_default_mcp_servers=True):
+            seen.append((config is loaded, list((config.get("agent") or {}).get("disabled_toolsets") or [])))
+            return real(config, platform, include_default_mcp_servers)
+
+        sys.modules["hermes_cli.tools_config"]._get_platform_tools = spy
+        self.assertTrue(oracle_plugin._memory_block_withheld("cli"))
+        self.assertEqual(seen, [(True, ["memory", "oracle"]), (False, [])])
+        self.assertEqual(loaded["agent"]["disabled_toolsets"], ["memory", "oracle"])  # not edited in place
+
+    def test_a_failure_of_the_second_resolution_answers_false(self):
+        self._no_saved_list(["memory", "oracle"])
+        real = sys.modules["hermes_cli.tools_config"]._get_platform_tools
+        calls = []
+
+        def flaky(config, platform, include_default_mcp_servers=True):
+            calls.append(platform)
+            if len(calls) % 2 == 0:
+                raise RuntimeError("cannot resolve the defaults")
+            return real(config, platform, include_default_mcp_servers)
+
+        sys.modules["hermes_cli.tools_config"]._get_platform_tools = flaky
+        self.assertFalse(oracle_plugin._memory_block_withheld("cli"))
+        self.assertFalse(oracle_plugin._oracle_toolset_disabled("cli"))
+        self.assertEqual(len(calls), 4)
+
+    def test_a_saved_list_is_answered_as_before(self):
+        # The cases the mirrors already answered: what Hermes resolves from
+        # the saved list, whatever agent.disabled_toolsets says, with one
+        # resolution each and no second look at the defaults.
+        for listed, enabled, memory_off, oracle_off in (
+            (["file", "web"], {"file", "web", "oracle"}, True, False),
+            (["file", "web"], {"file", "web"}, True, True),
+            (["file", "memory"], {"file", "memory"}, False, True),
+            (["file", "memory", "oracle"], {"file", "memory", "oracle"}, False, False),
+            ([], set(), True, True),
+        ):
+            for disabled in (None, ["memory", "oracle"]):
+                self._install(platform_toolsets={"cli": listed}, enabled=enabled, disabled=disabled,
+                              defaults=_DEFAULTS)
+                calls = []
+                real = sys.modules["hermes_cli.tools_config"]._get_platform_tools
+
+                def counting(config, platform, include_default_mcp_servers=True, _real=real, _calls=calls):
+                    _calls.append(platform)
+                    return _real(config, platform, include_default_mcp_servers)
+
+                sys.modules["hermes_cli.tools_config"]._get_platform_tools = counting
+                self.assertEqual(oracle_plugin._memory_block_withheld("cli"), memory_off, (listed, disabled))
+                self.assertEqual(oracle_plugin._oracle_toolset_disabled("cli"), oracle_off, (listed, disabled))
+                self.assertEqual(calls, ["cli", "cli"])
+
+    def test_the_terminal_ui_resolves_the_cli_list_like_the_desktop_app(self):
+        # Hermes runs a terminal-UI session as platform "tui" on the toolsets
+        # of the cli list (run on 0.21.6 and 0.23.6), as it does for "desktop".
+        self._hermes(memory=False, oracle=False)
+        for platform in ("tui", "desktop", "cli"):
+            self.assertTrue(oracle_plugin._memory_block_withheld(platform), platform)
+            self.assertTrue(oracle_plugin._oracle_toolset_disabled(platform), platform)
+        self._no_saved_list(["memory", "oracle"])
+        self.assertTrue(oracle_plugin._memory_block_withheld("tui"))
+        self.assertTrue(oracle_plugin._oracle_toolset_disabled("tui"))
+
+
 class TestDigestAndTheOneFixText(_ToolsetCase):
     """#71 points 2 and 3: the healthy digest says the tools may be in the
     deferred catalog; every text that says how to get the tools back takes it
-    from one place."""
+    from one place, and a text the model reads says whose change that is."""
 
     def test_healthy_digest_carries_the_catalog_clause(self):
         self._hermes(memory=False, oracle=True)
@@ -890,62 +1086,172 @@ class TestDigestAndTheOneFixText(_ToolsetCase):
         # The rules themselves are not changed.
         self.assertEqual(context.rsplit("\n\n", 1)[0], oracle_plugin._prompt_body(frozenset()))
 
-    def test_warning_digest_and_its_log_line_carry_the_fix_from_the_one_place(self):
-        for kwargs, state in (
-            ({"memory": False, "oracle": False}, "disabled"),
-            ({"memory": False, "oracle": True, "registered": False}, "unregistered"),
-        ):
-            self._hermes(**kwargs)
+    def _warning(self, state, platform="cli"):
+        if state == "disabled":
+            self._hermes(memory=False, oracle=False)
+        else:
+            self._hermes(memory=False, oracle=True, registered=False)
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+            result = _session_provider(platform).pre_llm_call(platform=platform, is_first_turn=True)
+        return result["context"].rsplit("\n\n", 1)[1], logs.output
+
+    def test_the_log_line_keeps_the_plain_instruction(self):
+        for state in ("disabled", "unregistered"):
+            note, log_lines = self._warning(state)
             fix = oracle_plugin._oracle_tools_fix(state, "cli")
-            with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
-                result = _session_provider().pre_llm_call(platform="cli", is_first_turn=True)
-            self.assertIn(fix, result["context"], state)
-            self.assertTrue(any(fix in line for line in logs.output), logs.output)
-            for text in (result["context"], *logs.output):
+            self.assertTrue(any(line.endswith(f"Fix: {fix}.") for line in log_lines), log_lines)
+            for text in (note, *log_lines):
                 self.assertNotIn("tools enable oracle", text)
 
-    def test_the_fix_names_what_hermes_resolves(self):
-        fix = oracle_plugin._oracle_tools_fix("disabled", "telegram")
-        self.assertIn("add `oracle` to the list `platform_toolsets.telegram` in the Hermes config.yaml", fix)
-        self.assertIn("`agent.disabled_toolsets`", fix)
-        self.assertTrue(fix.endswith("then start a new session"), fix)
+    def test_the_warning_says_whose_change_it_is(self):
+        for state in ("disabled", "unregistered"):
+            note, _ = self._warning(state)
+            self.assertIn(oracle_plugin._oracle_tools_fix(state, "cli", audience="agent"), note, state)
+            # Not the instruction as the operator gets it.
+            self.assertNotIn(oracle_plugin._oracle_tools_fix(state, "cli"), note, state)
+            self.assertIn("A toolset that is off can be the operator's choice.", note)
+            # What #52 already said stays.
+            self.assertIn("Do not work around this by importing the plugin in a side process", note)
+            self.assertIn("do not write facts to MEMORY.md", note)
+            self.assertIn("they cannot be searched, stored, or opened in full", note)
+
+    def test_the_warning_as_it_reads(self):
+        note, _ = self._warning("disabled")
         self.assertEqual(
-            oracle_plugin._oracle_tools_fix("unregistered", "telegram"),
+            note,
+            "WARNING: no oracle_* tool is offered in this session. The 'memory' toolset is disabled for this "
+            "platform and the plugin's own 'oracle' toolset is disabled for this platform. A toolset that is "
+            "off can be the operator's choice. Do not work around this by importing the plugin in a side "
+            "process, and do not write facts to MEMORY.md. An operator or the user can switch the tools back "
+            "on by taking `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the "
+            "list `platform_toolsets.cli` exists, adding `oracle` to it; a session started after that has "
+            "them. Do not make this change yourself: tell the user when the missing tools matter for what "
+            "they asked, and change the Hermes configuration only if the user asks you to. Any Oracle rows "
+            "recalled into this conversation are read-only context until then: they cannot be searched, "
+            "stored, or opened in full.",
+        )
+
+    def test_a_desktop_or_terminal_ui_session_is_told_the_cli_list(self):
+        for platform in ("desktop", "tui"):
+            note, log_lines = self._warning("disabled", platform)
+            self.assertIn("`platform_toolsets.cli`", note)
+            self.assertTrue(any("`platform_toolsets.cli`" in line for line in log_lines))
+
+    def test_no_model_facing_text_orders_a_configuration_change(self):
+        """Every sentence the model reads that names a configuration key, the
+        configuration file or a command is framed as what an operator or the
+        user can do, and the text says in the same breath that the agent does
+        not make the change itself."""
+        texts = {}
+        for state in ("disabled", "unregistered"):
+            texts[f"warning ({state})"], _ = self._warning(state)
+            p = _session_provider()
+            for name, rows, skills in (
+                ("both", [_MEMORY_ROW], [_SKILL_ROW]), ("rows", [_MEMORY_ROW], []), ("skills", [], [_SKILL_ROW]),
+            ):
+                texts[f"recall ({state}, {name})"] = p._render_recall(rows, skills)
+        for path in sorted((Path(root_dir) / "skills").glob("*/SKILL.md")):
+            text = path.read_text(encoding="utf-8")
+            start = text.index("## If the `oracle_*` tools are missing")
+            end = text.find("\n## ", start + 1)
+            texts[f"skill {path.parent.name}"] = text[start: end if end != -1 else len(text)]
+        self.assertEqual(len(texts), 2 + 6 + 3)
+        order = re.compile(
+            r"(?:^|[.;:(]\s*|\band\s+|\bthen\s+|\*\*\s*)"
+            r"(?:add|take|put|set|edit|remove|run|enable|restore|re-enable|switch)\b",
+            re.IGNORECASE,
+        )
+        for name, text in texts.items():
+            flat = " ".join(text.split())
+            # Never the instruction as the operator gets it.
+            for state in ("disabled", "unregistered"):
+                for platform in ("cli", "<platform>"):
+                    self.assertNotIn(oracle_plugin._oracle_tools_fix(state, platform), flat, name)
+            named = [s for s in _sentences(text) if any(mark in s for mark in _FIX_MARKS)]
+            for sentence in named:
+                self.assertIn(_WHO, sentence, f"{name}: {sentence}")
+                self.assertIsNone(order.search(sentence), f"{name}: {sentence}")
+            if named:
+                # ... and right after it, that this is not the agent's change.
+                self.assertIn(_NOT_YOURS, flat, name)
+                self.assertLess(flat.index(_WHO), flat.index(_NOT_YOURS), name)
+                between = flat[flat.index(_WHO):flat.index(_NOT_YOURS)]
+                self.assertLessEqual(len(_sentences(between)), 2, f"{name}: {between}")
+            else:
+                self.assertTrue(name.startswith("recall"), name)
+                self.assertIn("the operator can switch the tools back on, not you", flat, name)
+
+    def test_the_texts_word_for_word(self):
+        fix = oracle_plugin._oracle_tools_fix
+        self.assertEqual(oracle_plugin._TOOLS_FIX_WHO, _WHO)
+        self.assertEqual(oracle_plugin._TOOLS_FIX_NOT_YOURS, _NOT_YOURS)
+        # For the operator: the log line, README, INSTALL.
+        self.assertEqual(
+            fix("disabled", "telegram"),
+            "take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list "
+            "`platform_toolsets.telegram` exists, add `oracle` to it, then start a new session",
+        )
+        self.assertEqual(
+            fix("unregistered", "telegram"),
             "run `hermes tools enable memory --platform telegram`, then start a new session",
         )
-        # desktop sessions resolve the cli list; a platform that is not a
-        # plain name is not echoed into a prompt.
-        self.assertIn("platform_toolsets.cli`", oracle_plugin._oracle_tools_fix("disabled", "desktop"))
-        self.assertIn("platform_toolsets.<platform>`", oracle_plugin._oracle_tools_fix("disabled", "x y`; rm"))
-        self.assertIn("platform_toolsets.<platform>`", oracle_plugin._oracle_tools_fix("disabled"))
-        # One form for every text: an entry in the list is not enough while
-        # agent.disabled_toolsets names the toolset, so each of them says both.
+        # For the model: who can do it, how, and that it is not the agent's change.
         self.assertEqual(
-            oracle_plugin._oracle_tools_fix("disabled", "cli"),
-            "add `oracle` to the list `platform_toolsets.cli` in the Hermes config.yaml "
-            "and keep it out of `agent.disabled_toolsets`, then start a new session",
+            fix("disabled", "telegram", audience="agent"),
+            f"{_WHO} by taking `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where "
+            "the list `platform_toolsets.telegram` exists, adding `oracle` to it; a session started after that "
+            f"has them. {_NOT_YOURS}",
         )
+        self.assertEqual(
+            fix("unregistered", "telegram", audience="agent"),
+            f"{_WHO} by running `hermes tools enable memory --platform telegram`; a session started after that "
+            f"has them. {_NOT_YOURS}",
+        )
+        # The clause alone, for a text that lists the cases under one framing (the skills).
+        self.assertEqual(
+            fix("unregistered", audience="how"), "by running `hermes tools enable memory --platform <platform>`"
+        )
+        for state in ("disabled", "unregistered"):
+            self.assertTrue(
+                fix(state, "cli", audience="agent").startswith(f"{_WHO} {fix(state, 'cli', audience='how')};")
+            )
+        # The pointer of the recall block is the same in every state.
+        self.assertEqual(fix("disabled", "cli", audience="pointer"), _POINTER)
+        self.assertEqual(fix("unregistered", "telegram", audience="pointer"), _POINTER)
+        with self.assertRaises(ValueError):
+            fix("disabled", "cli", audience="model")
+        # desktop and terminal-UI sessions resolve the cli list; a platform
+        # that is not a plain name is not echoed into a prompt.
+        for audience in ("operator", "agent", "how"):
+            self.assertIn("platform_toolsets.cli`", fix("disabled", "desktop", audience=audience))
+            self.assertIn("platform_toolsets.cli`", fix("disabled", "tui", audience=audience))
+            self.assertIn("platform_toolsets.<platform>`", fix("disabled", "x y`; rm", audience=audience))
+            self.assertIn("platform_toolsets.<platform>`", fix("disabled", audience=audience))
 
     def test_the_text_lives_in_one_place_in_the_code(self):
         source = (Path(root_dir) / "__init__.py").read_text(encoding="utf-8")
-        self.assertEqual(source.count("platform_toolsets.{"), 1, "in _oracle_tools_fix only")
-        self.assertEqual(source.count("tools enable memory --platform"), 1)
         start = source.index("def _oracle_tools_fix(")
         body = source[start:source.index("\ndef ", start + 1)]
-        self.assertEqual(body.count("platform_toolsets.{"), 1)
-        self.assertEqual(body.count("tools enable memory --platform"), 1)
+        for needle in ("platform_toolsets.{", "tools enable memory --platform", "out of `agent.disabled_toolsets`"):
+            self.assertEqual(source.count(needle), 1, needle)
+            self.assertEqual(body.count(needle), 1, needle)
+        for constant in ("_TOOLS_FIX_WHO = ", "_TOOLS_FIX_NOT_YOURS = "):
+            self.assertEqual(source.count(constant), 1, constant)
+        self.assertEqual(source.count(_WHO), 1)
+        self.assertEqual(source.count("Do not make this change yourself"), 1)
+        self.assertEqual(source.count("not you: see"), 1)
         # The command Hermes refuses is named only where the code says that it is refused.
         for line in source.splitlines():
             if "tools enable oracle" in line or "tools disable oracle" in line:
                 self.assertTrue(line.lstrip().startswith("#"), line)
 
-    def test_the_documents_give_the_same_text(self):
+    def test_the_documents_give_the_operator_the_plain_instruction(self):
         for name in ("README.md", "INSTALL.md"):
             text = " ".join((Path(root_dir) / name).read_text(encoding="utf-8").split())
             self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), text, name)
             self.assertIn(oracle_plugin._oracle_tools_fix("unregistered"), text, name)
             # The refused command is named only next to what Hermes answers.
-            for sentence in __import__("re").split(r"(?<=[.:])\s", text):
+            for sentence in re.split(r"(?<=[.:])\s", text):
                 if "tools enable oracle" in sentence or "tools disable oracle" in sentence:
                     self.assertIn("Unknown toolset 'oracle'", sentence, f"{name}: {sentence}")
 
@@ -957,12 +1263,18 @@ class TestDigestAndTheOneFixText(_ToolsetCase):
         self.assertIn("MEMORY.md", section)
         self.assertRegex(section, r"side[- ]process")
         self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), section)
+        self.assertIn(oracle_plugin._oracle_tools_fix("unregistered"), section)
+        # An agent may read it too: it says that the change is not the agent's to make.
+        self.assertIn("An agent does not make this change on its own", section)
+        # The limit the first round stated went with the gap it described.
+        self.assertNotIn("only on a platform that has a saved toolset list", section)
+        self.assertIn("with or without a saved toolset list", section)
 
 
 class TestBundledSkillsSayWhatToDoWithoutTheTools(unittest.TestCase):
     """#71 point 1: every bundled skill that tells the agent to call an
-    oracle_* tool says what it means when the tools are missing, how to get
-    them back, and what not to do."""
+    oracle_* tool says what it means when the tools are missing, who can get
+    them back and how, and what not to do."""
 
     HEADING = "## If the `oracle_*` tools are missing"
 
@@ -979,17 +1291,24 @@ class TestBundledSkillsSayWhatToDoWithoutTheTools(unittest.TestCase):
         self.assertEqual(sorted(self._skills()), ["oracle-import", "oracle-skill-corpus", "oracle-write-audit"])
 
     def test_every_skill_that_names_an_oracle_tool_has_the_section(self):
+        fix = oracle_plugin._oracle_tools_fix
         for name, text in self._skills().items():
             self.assertEqual(text.count("\n" + self.HEADING + "\n"), 1, name)
             start = text.index(self.HEADING)
             nxt = text.find("\n## ", start + 1)
             section = " ".join(text[start: nxt if nxt != -1 else len(text)].split())
-            self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), section, name)
-            self.assertIn(oracle_plugin._oracle_tools_fix("unregistered"), section, name)
+            # Who, how in each case, and that it is not the agent's change: one passage.
+            self.assertIn(
+                f"{_WHO}: where the plugin's `oracle` toolset is switched off, {fix('disabled', audience='how')}; "
+                f"where it did not register, {fix('unregistered', audience='how')}. A session started after that "
+                f"has them. {_NOT_YOURS}",
+                section, name,
+            )
+            self.assertIn("That can be the operator's choice.", section, name)
             self.assertIn("MEMORY.md", section, name)
             self.assertRegex(section, r"side[- ]process", name)
             self.assertNotIn("tools enable oracle", text, name)
-            self.assertLess(len(section), 1100, name)  # a short section
+            self.assertLess(len(section), 1500, name)  # a short section
 
     def test_the_corpus_rule_holds_in_both_states(self):
         text = self._skills()["oracle-skill-corpus"]
@@ -999,7 +1318,7 @@ class TestBundledSkillsSayWhatToDoWithoutTheTools(unittest.TestCase):
         self.assertIn("If the `oracle_*` tools are missing", rule)
 
     def test_version_lines_are_left_alone(self):
-        versions = {name: __import__("re").search(r"(?m)^version: (\S+)$", text).group(1)
+        versions = {name: re.search(r"(?m)^version: (\S+)$", text).group(1)
                     for name, text in self._skills().items()}
         self.assertEqual(versions["oracle-import"], oracle_plugin.__version__)
         self.assertEqual(versions["oracle-skill-corpus"], oracle_plugin.__version__)

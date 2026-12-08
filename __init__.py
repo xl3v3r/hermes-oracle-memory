@@ -2381,24 +2381,55 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
     )
 
 
+def _toolset_platform(platform: Any) -> Any:
+    """The platform whose toolsets Hermes resolves for a session of
+    *platform*: the desktop app and the terminal UI ("tui") both run on the
+    'cli' toolsets (run on Hermes 0.21.6 and 0.23.6)."""
+    return "cli" if platform in ("desktop", "tui") else platform
+
+
+def _toolset_off(platform: str, toolset: str) -> bool:
+    """Whether Hermes resolves *toolset* as off for a session of *platform*.
+    Raises when the resolution cannot run; the two mirrors below answer False
+    then.
+
+    A saved toolset list for the platform: what Hermes resolves from it.
+
+    No saved list (#71): Hermes resolves the platform's defaults minus what
+    agent.disabled_toolsets names, and a session of a platform it knows runs on
+    exactly that. The toolset is off there only when that list took it away,
+    i.e. when the same resolution without the list has it. That second look is
+    what keeps "unknown is not off": for a platform name Hermes has no defaults
+    for (a sub-agent's, an empty one) the resolution is next to nothing with or
+    without the list, and such a session has its toolsets from elsewhere."""
+    from hermes_cli.config import load_config
+    from hermes_cli.tools_config import _get_platform_tools
+
+    config = load_config()
+    resolve_platform = _toolset_platform(platform)
+    if toolset in _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True):
+        return False
+    if (config.get("platform_toolsets") or {}).get(resolve_platform) is not None:
+        return True
+    agent_config = config.get("agent")
+    if not isinstance(agent_config, dict) or not agent_config.get("disabled_toolsets"):
+        return False
+    defaults = _get_platform_tools(
+        {**config, "agent": {**agent_config, "disabled_toolsets": []}},
+        resolve_platform, include_default_mcp_servers=True,
+    )
+    return toolset in defaults
+
+
 def _memory_block_withheld(platform: str) -> bool:
     """Whether Hermes withheld the provider's system-prompt block for
     *platform* because the 'memory' toolset is gated off. Mirrors
     agent/system_prompt.py's gate for the block (memory_provider_tools_enabled)
-    using the same platform-toolset resolution the agent uses; any failure
-    answers False (the block is present) so the pre_llm_call hook never
-    duplicates it."""
+    using the same platform-toolset resolution the agent uses (_toolset_off);
+    any failure answers False (the block is present) so the pre_llm_call hook
+    never duplicates it."""
     try:
-        from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
-
-        config = load_config()
-        platform_toolsets = config.get("platform_toolsets") or {}
-        resolve_platform = "cli" if platform == "desktop" else platform
-        if platform_toolsets.get(resolve_platform) is None:
-            return False  # no saved list: the default toolset includes memory
-        enabled = _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True)
-        return "memory" not in enabled
+        return _toolset_off(platform, "memory")
     except Exception:
         return False
 
@@ -2413,16 +2444,7 @@ def _oracle_toolset_disabled(platform: str) -> bool:
     registry copy defaults on, and a false alarm would name a fix the operator
     never needed."""
     try:
-        from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
-
-        config = load_config()
-        resolve_platform = "cli" if platform == "desktop" else platform
-        platform_toolsets = config.get("platform_toolsets") or {}
-        if platform_toolsets.get(resolve_platform) is None:
-            return False  # no saved list: plugin toolsets default on
-        enabled = _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True)
-        return "oracle" not in enabled
+        return _toolset_off(platform, "oracle")
     except Exception:
         return False
 
@@ -2434,29 +2456,59 @@ def _oracle_toolset_disabled(platform: str) -> bool:
 # "Unknown toolset 'oracle'". That command takes plugin toolset names from
 # general plugin discovery, which skips a memory-provider plugin, so the name
 # exists only in a process that loaded the provider (a session). What Hermes
-# does resolve for a session is an 'oracle' entry in the platform's saved
-# toolset list, unless agent.disabled_toolsets names it; and the 'memory'
+# does resolve for a session: the toolset is on unless agent.disabled_toolsets
+# names it or the platform's saved toolset list leaves it out; and the 'memory'
 # toolset, which `hermes tools` does know.
-def _oracle_tools_fix(state: str = "disabled", platform: str = "<platform>") -> str:
-    """What to do so that the oracle_* tools reach a session of *platform*.
+#
+# A toolset that is off can be the operator's choice. A text the model reads
+# therefore never tells the agent to switch it back on: it says who can, and
+# that the agent does not change the configuration on its own.
+_TOOLS_FIX_WHO = "An operator or the user can switch the tools back on"
+_TOOLS_FIX_NOT_YOURS = (
+    "Do not make this change yourself: tell the user when the missing tools matter for what they asked, "
+    "and change the Hermes configuration only if the user asks you to."
+)
+
+
+def _oracle_tools_fix(state: str = "disabled", platform: str = "<platform>", *, audience: str = "operator") -> str:
+    """What brings the oracle_* tools back for a session of *platform*.
 
     The ONE place for this text: the first-turn warning, its log line, the
     recall block, README, INSTALL and the bundled skills all carry it (tests
     pin that), so they cannot drift apart. *state* is why the tools are
     missing: "disabled" (the plugin's own 'oracle' toolset is off for the
     platform) or "unregistered" (this process holds no registry copy of the
-    tools, so only the 'memory' toolset can carry them)."""
-    resolve = "cli" if platform == "desktop" else platform
+    tools, so only the 'memory' toolset can carry them).
+
+    *audience* is who reads it:
+      "operator"  the instruction itself (the log line, README, INSTALL);
+      "agent"     the same change as what an operator or the user can do,
+                  followed by the sentence that the agent does not make it
+                  (the first-turn warning);
+      "how"       the clause of the "agent" form alone, for a text that lists
+                  the cases under that one framing (the bundled skills);
+      "pointer"   no key and no command, for the recall block, which is sent
+                  on every turn: who can do it, and where it is written."""
+    if audience == "pointer":
+        return "the operator can switch the tools back on, not you: see this session's first note or the README"
+    if audience not in ("operator", "agent", "how"):
+        raise ValueError(f"unknown audience {audience!r}")
+    resolve = _toolset_platform(platform)
     if not isinstance(resolve, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", resolve):
         resolve = "<platform>"  # never echo an arbitrary string into a prompt
     if state == "unregistered":
-        fix = f"run `hermes tools enable memory --platform {resolve}`"
+        do, doing = (f"{verb} `hermes tools enable memory --platform {resolve}`" for verb in ("run", "running"))
     else:
-        fix = (
-            f"add `oracle` to the list `platform_toolsets.{resolve}` in the Hermes config.yaml "
-            "and keep it out of `agent.disabled_toolsets`"
+        do, doing = (
+            f"{take} `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, "
+            f"where the list `platform_toolsets.{resolve}` exists, {add} `oracle` to it"
+            for take, add in (("take", "add"), ("taking", "adding"))
         )
-    return fix + ", then start a new session"
+    if audience == "operator":
+        return f"{do}, then start a new session"
+    if audience == "how":
+        return f"by {doing}"
+    return f"{_TOOLS_FIX_WHO} by {doing}; a session started after that has them. {_TOOLS_FIX_NOT_YOURS}"
 
 
 def _json_default(o: Any) -> Any:
@@ -5836,15 +5888,17 @@ class OracleMemoryProvider(MemoryProvider):
             return attr(row.get("score") if row.get("score") is not None else 0)
 
         # #71: name a tool only where it reaches the session. Without the
-        # tools the skills are a list to read, the rows cannot be opened in
-        # full, and the block says how the tools come back, once.
+        # tools the skills are a list to read and the rows cannot be opened in
+        # full. The block is sent on every turn, so it carries no key and no
+        # command: it says once who can switch the tools back on, and where
+        # that is written.
         state = self._tools_unreachable() if memories or skills else ""
-        fix = _oracle_tools_fix(state, self._platform) if state else ""
+        pointer = _oracle_tools_fix(state, self._platform, audience="pointer") if state else ""
         lines = []
         if state and memories:
             lines.append(
                 "(No Oracle memory tool is offered in this session: these rows are cut to a fixed length "
-                "and cannot be opened in full." + ("" if skills else f" To get the tools back: {fix}.") + ")"
+                "and cannot be opened in full" + ("" if skills else f"; {pointer}") + ".)"
             )
         for r in memories:
             lines.append(
@@ -5855,7 +5909,7 @@ class OracleMemoryProvider(MemoryProvider):
         if skills and state:
             lines.append(
                 "### Skills in the shared corpus that may apply (listed for reference: they cannot be "
-                f"loaded in this session. To get the Oracle memory tools back: {fix})"
+                f"loaded in this session; {pointer})"
             )
         elif skills:
             lines.append("### Skills in the shared corpus that may apply (load one with oracle_load_skill)")
@@ -6208,17 +6262,20 @@ class OracleMemoryProvider(MemoryProvider):
             )
             state = "disabled" if _TOOLSET_REGISTERED else "unregistered"
             self._note_tools_state(session_id, state)
-            fix = _oracle_tools_fix(state, platform)
+            # The log line is for the operator and keeps the plain instruction.
+            # The note is read by the model: it says who can make the change,
+            # and that the agent does not (see _oracle_tools_fix).
             logger.warning(
                 "Oracle memory: the 'memory' toolset is gated off for platform %r and %s "
                 "— no oracle_* tool can reach this session (#38). Fix: %s.",
-                platform, reason, fix,
+                platform, reason, _oracle_tools_fix(state, platform),
             )
             note = (
                 "WARNING: no oracle_* tool is offered in this session. The 'memory' toolset "
-                f"is disabled for this platform and {reason}. Do not work around this by "
+                f"is disabled for this platform and {reason}. A toolset that is off can be the "
+                "operator's choice. Do not work around this by "
                 "importing the plugin in a side process, and do not write facts to MEMORY.md. "
-                f"To restore the tools: {fix}. Any Oracle rows recalled "
+                f"{_oracle_tools_fix(state, platform, audience='agent')} Any Oracle rows recalled "
                 "into this conversation are read-only context until then: they cannot be "
                 "searched, stored, or opened in full."
             )
