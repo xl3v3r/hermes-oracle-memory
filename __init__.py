@@ -89,11 +89,13 @@ _UPGRADE_COLUMNS = (
 _DDL_COLUMN_WIDTHS = {
     name.upper(): int(width) for name, width in re.findall(r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", TABLE_DDL)
 }
-# CHAR_LENGTH is the declared width in characters under byte and under
-# character length semantics alike.
+# Every column of the table: its name, and the declared width of a VARCHAR2
+# column (0 for any other type). CHAR_LENGTH is the width in characters under
+# byte and under character length semantics alike. The schema bootstrap takes
+# from this one read which columns exist (#76) and how wide they are (#77).
 _COLUMN_WIDTH_SQL = (
-    "SELECT column_name, char_length FROM user_tab_columns "
-    "WHERE table_name = UPPER(:t) AND data_type = 'VARCHAR2'"
+    "SELECT column_name, DECODE(data_type, 'VARCHAR2', char_length, 0) FROM user_tab_columns "
+    "WHERE table_name = UPPER(:t)"
 )
 # Per-user scope (HERMES_ORACLE_SCOPE_MODE=auto|required). In the default mode
 # "off" no statement names the column, so a table without it keeps working.
@@ -149,6 +151,18 @@ _DDL_ALREADY_EXISTS = (
     "ORA-29879",  # cannot create multiple domain indexes on a column list using same indextype
     "ORA-29880",  # such column list already indexed using another domain index and indextype
 )
+# "Another session was in the way" for bootstrap DDL (#76): the statement said
+# nothing about its object, which may exist all the same.
+_DDL_RACE_CODES = (
+    "ORA-14411",  # the DDL cannot be run concurrently with other DDLs
+    "ORA-00054",  # resource busy: a lock on the table is held by another session
+)
+# A statement that lost such a race, with its object still missing, is sent
+# once more after this wait. The waits of one start add up to at most
+# _DDL_RACE_WAIT_MAX_SECS; a retry past that runs without waiting.
+_DDL_RACE_WAIT_SECS = 1.0
+_DDL_RACE_WAIT_MAX_SECS = 3.0
+_DDL_RACE_LOST = "it lost a lock or DDL race with another session and is still missing after one retry"
 _INDEX_STATE_SQL = (
     "SELECT i.index_name, i.index_type, i.index_subtype, i.ityp_name, i.domidx_opstatus, c.column_name "
     "FROM user_indexes i LEFT JOIN user_ind_columns c ON c.index_name = i.index_name "
@@ -380,6 +394,13 @@ def _width_drift_warnings(table: str, live: dict[str, int], declared: dict[str, 
                 )
             )
     return out
+
+
+def _column_width(value: Any) -> int:
+    """*value* as a column width in characters; 0 when it is not one."""
+    if type(value) in (int, float) and value > 0 and value == int(value):
+        return int(value)
+    return 0
 
 
 def _spawn_thread(target: Any, *, name: str, args: tuple = (), kwargs: dict | None = None) -> threading.Thread:
@@ -3169,11 +3190,25 @@ class OracleMemoryProvider(MemoryProvider):
         table = self._table.upper()
         text_index, vector_index = f"{table}_TXT_IDX", f"{table}_VEC_IDX"
         failures: dict[str, str] = {}
+        sent, wait_left = 0, _DDL_RACE_WAIT_MAX_SECS
         with self._pool.acquire() as conn, conn.cursor() as cur:
-            err = self._run_ddl(cur, TABLE_DDL.format(table_name=table))
-            if err:
-                logger.warning("Oracle memory schema: creating table %s failed: %s", table, err)
-            self._drop_failed_text_index(cur, text_index)
+            # Look before sending (#76): a statement runs only when the data
+            # dictionary does not list its object, so a start on a table at
+            # the current schema runs none. When the dictionary lists no
+            # column (there is no table yet, the table belongs to another
+            # schema and is reached through a synonym, or the read failed)
+            # that says nothing about the table: the whole sequence runs, as
+            # it did on every start before, and the database answers "already
+            # there" for what exists.
+            columns = self._read_columns(cur)
+            if not columns:
+                sent += 1
+                err, waited = self._run_needed_ddl(cur, "table", TABLE_DDL.format(table_name=table), wait_left)
+                wait_left -= waited
+                if err:
+                    logger.warning("Oracle memory schema: creating table %s failed: %s", table, err)
+            found = self._index_rows(cur)
+            rows = self._drop_failed_text_index(cur, text_index, found)
             steps = [
                 ("text index", TEXT_INDEX_DDL.format(index_name=text_index, table_name=table)),
                 ("vector index", VECTOR_INDEX_DDL.format(index_name=vector_index, table_name=table)),
@@ -3188,16 +3223,21 @@ class OracleMemoryProvider(MemoryProvider):
                     ("scope index", _SCOPE_INDEX_DDL.format(index_name=f"{table}_SCOPE_IDX", table_name=table)),
                 ]
             for what, sql in steps:
-                err = self._run_ddl(cur, sql)
+                if columns and self._schema_has(what, columns, rows):
+                    continue
+                sent += 1
+                err, waited = self._run_needed_ddl(cur, what, sql, wait_left)
+                wait_left -= waited
                 if err:
                     failures[what] = err
-        self._verify_schema(failures)
+        logger.debug("Oracle memory schema: %d bootstrap statement(s) sent for %s", sent, table)
+        # Nothing was sent or dropped: what was just read is what is there.
+        self._verify_schema(failures, None if sent or rows != found else (rows, columns))
 
     @staticmethod
     def _run_ddl(cur: Any, sql: str) -> str:
         """Run one bootstrap statement. Returns "" when it ran or the object
-        is already there (the normal case on every start but the first), and
-        the first line of the error otherwise."""
+        is already there, and the first line of the error otherwise."""
         try:
             cur.execute(sql)
             return ""
@@ -3206,6 +3246,74 @@ class OracleMemoryProvider(MemoryProvider):
             if any(code in first for code in _DDL_ALREADY_EXISTS):
                 return ""
             return first
+
+    def _run_needed_ddl(self, cur: Any, what: str, sql: str, wait_left: float) -> tuple[str, float]:
+        """Run the bootstrap statement of step *what*, whose object is missing
+        or not known to be there. Returns what _run_ddl returns, and the
+        seconds waited.
+
+        ORA-14411 and ORA-00054 mean another session was in the way (a start
+        of another process, or a write on the table), not that the statement
+        is wrong. The dictionary is read again: the object being there now is
+        success. Still missing, the statement is sent once more, after a wait
+        of at most *wait_left* seconds, and an object missing after that too
+        is the failure, in words that name the race. When the dictionary
+        cannot tell (see _schema_has) the error is returned as it came, which
+        is what every start did before (#76)."""
+        waited = 0.0
+        err = self._run_ddl(cur, sql)
+        for last_try in (False, True):
+            if not any(code in err for code in _DDL_RACE_CODES):
+                break  # it ran, its object is already there, or the error is a real one
+            if what == "table" or what.startswith("column "):
+                there = self._schema_has(what, self._read_columns(cur), [])
+            else:
+                there = self._schema_has(what, {}, self._index_rows(cur))
+            if there is None:
+                break
+            if there:
+                logger.info(
+                    "Oracle memory schema: creating the %s lost a race with another session (%s); it is there now",
+                    what, err,
+                )
+                return "", waited
+            if last_try:
+                return f"{_DDL_RACE_LOST} ({err})", waited
+            waited = min(_DDL_RACE_WAIT_SECS, max(0.0, wait_left))
+            if waited > 0:
+                time.sleep(waited)
+            err = self._run_ddl(cur, sql)
+        return err, waited
+
+    def _schema_has(self, what: str, columns: dict[str, int], rows: list[tuple]) -> bool | None:
+        """Whether the object that bootstrap step *what* creates is in what
+        the data dictionary listed: *columns* from _read_columns for the
+        table and its columns, *rows* from _index_rows for an index. None
+        when the dictionary listed nothing of that kind, which says nothing
+        about the table (see _ensure_schema).
+
+        An index counts as there when the statement would be answered
+        "already there": the name is taken, or the column is indexed that
+        way under another name."""
+        if what == "table":
+            return True if columns else None
+        if what.startswith("column "):
+            return what[len("column "):].upper() in columns if columns else None
+        if not rows:
+            return None
+        table = self._table.upper()
+        if what == "text index":
+            name, indexed = f"{table}_TXT_IDX", bool(self._text_indexes(rows))
+        elif what == "vector index":
+            name, indexed = f"{table}_VEC_IDX", any(r[1] == "VECTOR" for r in rows)
+        else:  # the scope index: a plain index on SCOPE_ID alone
+            name = f"{table}_SCOPE_IDX"
+            indexed_columns: dict[str, set[str]] = {}
+            for r in rows:
+                if r[1] == "NORMAL":
+                    indexed_columns.setdefault(str(r[0]), set()).add(str(r[5] or "").upper())
+            indexed = {"SCOPE_ID"} in indexed_columns.values()
+        return indexed or any(str(r[0]).upper() == name for r in rows)
 
     def _index_rows(self, cur: Any) -> list[tuple]:
         """(index_name, index_type, index_subtype, ityp_name, domidx_opstatus,
@@ -3227,12 +3335,15 @@ class OracleMemoryProvider(MemoryProvider):
             if r[1] == "DOMAIN" and str(r[3] or "").upper().startswith("CONTEXT") and str(r[5] or "").upper() == "CONTENT"
         ]
 
-    def _drop_failed_text_index(self, cur: Any, index_name: str) -> None:
+    def _drop_failed_text_index(self, cur: Any, index_name: str, rows: list[tuple]) -> list[tuple]:
         """1.1.1 to 1.1.1.5 created the text index FOR JSON on the CLOB column.
         That statement fails and leaves a FAILED domain index, which rejects
         every INSERT (ORA-29861). Drop it so it can be created again. Only the
-        index this bootstrap names is touched, and only in the FAILED state."""
-        for row in self._text_indexes(self._index_rows(cur)):
+        index this bootstrap names is touched, and only in the FAILED state.
+        *rows* is what _index_rows read; returned without that index, so the
+        bootstrap sends the statement that creates it."""
+        kept = list(rows)
+        for row in self._text_indexes(rows):
             if str(row[0]).upper() == index_name.upper() and str(row[4] or "").upper() == "FAILED":
                 logger.warning(
                     "Oracle memory schema: text index %s is marked FAILED (left by an earlier bootstrap); "
@@ -3242,14 +3353,18 @@ class OracleMemoryProvider(MemoryProvider):
                     cur.execute(f"DROP INDEX {index_name} FORCE")
                 except Exception as e:
                     logger.warning("Oracle memory schema: dropping %s failed: %s", index_name, e)
+                kept = [r for r in kept if str(r[0]).upper() != index_name.upper()]
+        return kept
 
-    def _verify_schema(self, failures: dict[str, str] | None = None) -> None:
+    def _verify_schema(self, failures: dict[str, str] | None = None, seen: tuple | None = None) -> None:
         """Raise if the memory table is not usable, so `initialize` surfaces
         the failure instead of reporting the provider as active while broken:
         the table must be queryable, and a text index in the FAILED state is
         fatal because it rejects every write. A missing text or vector index
         only degrades search, so it is logged and kept for health().
-        *failures* maps a bootstrap step to the error it ended with."""
+        *failures* maps a bootstrap step to the error it ended with. *seen*
+        is (index rows, columns) as the bootstrap read them when it sent no
+        statement afterwards: they are judged instead of being read again."""
         table = self._table.upper()
         failures = dict(failures or {})
         with self._pool.acquire() as conn, conn.cursor() as cur:
@@ -3269,8 +3384,11 @@ class OracleMemoryProvider(MemoryProvider):
                         + _SCOPE_INDEX_DDL.format(index_name=f"{table}_SCOPE_IDX", table_name=table)
                         + " -- or set HERMES_ORACLE_SCOPE_MODE=off"
                     ) from e
-            rows = self._index_rows(cur)
-            widths = self._read_column_widths(cur)
+            if seen is None:
+                rows = self._index_rows(cur)
+                widths = self._read_column_widths(cur)
+            else:
+                rows, widths = seen[0], self._read_column_widths(cur, seen[1])
         warnings: list[str] = []
         kind = "unknown"
         if rows:  # none: not this user's table (a synonym), so nothing to judge
@@ -3323,26 +3441,34 @@ class OracleMemoryProvider(MemoryProvider):
             widths["SCOPE_ID"] = _SCOPE_MAX_BYTES
         return widths
 
-    def _read_column_widths(self, cur: Any) -> dict[str, int]:
-        """Width in characters of the VARCHAR2 columns of the live memory
-        table, by upper-case name (#77). The data dictionary first; when it
-        lists no such column (the table belongs to another schema and is
-        reached through a synonym) or cannot be read, the column descriptions
-        of a query on the table that returns no row. {} when neither tells:
-        the DDL's widths then apply, as they did before widths were read."""
-        widths: dict[str, int] = {}
-
-        def keep(name: Any, width: Any) -> None:
-            if isinstance(name, str) and type(width) in (int, float) and width > 0 and width == int(width):
-                widths[name.upper()] = int(width)
-
+    def _read_columns(self, cur: Any) -> dict[str, int]:
+        """Every column the data dictionary lists for the live memory table,
+        by upper-case name: the width in characters of a VARCHAR2 column, 0
+        for a column of another type. {} when it lists none (there is no
+        table, or it belongs to another schema and is reached through a
+        synonym) or cannot be read: nothing is known about the table then."""
+        columns: dict[str, int] = {}
         try:
             cur.execute(_COLUMN_WIDTH_SQL, [self._table])
             for row in cur.fetchall():
-                if isinstance(row, (tuple, list)) and len(row) == 2:
-                    keep(row[0], row[1])
+                if isinstance(row, (tuple, list)) and len(row) == 2 and isinstance(row[0], str):
+                    columns[row[0].upper()] = _column_width(row[1])
         except Exception as e:
-            logger.debug("oracle schema: column widths not read from the dictionary: %s", e)
+            logger.debug("oracle schema: columns not read from the dictionary: %s", e)
+            return {}
+        return columns
+
+    def _read_column_widths(self, cur: Any, columns: dict[str, int] | None = None) -> dict[str, int]:
+        """Width in characters of the VARCHAR2 columns of the live memory
+        table, by upper-case name (#77). The data dictionary first (*columns*
+        when the caller has read it already); when it lists no such column
+        (the table belongs to another schema and is reached through a
+        synonym) or cannot be read, the column descriptions of a query on the
+        table that returns no row. {} when neither tells: the DDL's widths
+        then apply, as they did before widths were read."""
+        if columns is None:
+            columns = self._read_columns(cur)
+        widths = {name: width for name, width in columns.items() if width}
         if widths:
             return widths
         try:
@@ -3350,7 +3476,8 @@ class OracleMemoryProvider(MemoryProvider):
             # (name, type, display_size, ...): display_size is the width in characters.
             for column in cur.description or ():
                 if str(getattr(column[1], "name", column[1])) == "DB_TYPE_VARCHAR":
-                    keep(column[0], column[2])
+                    if isinstance(column[0], str) and _column_width(column[2]):
+                        widths[column[0].upper()] = _column_width(column[2])
         except Exception as e:
             logger.debug("oracle schema: column widths not read from the table: %s", e)
         return widths
