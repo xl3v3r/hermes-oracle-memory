@@ -864,6 +864,8 @@ _KIND_OF_FORMAT = (
 # (the write waits in the queue) or the skill text itself is at fault.
 _NOT_A_LOSS = (
     "oracle memory mirror: writer not started",
+    # #72: the write was mirrored; the line reports that it happened under oracle_only
+    "oracle memory mirror: a built-in memory write happened although oracle_only is on",
     "on_skill_lifecycle: skill '%s' has an invalid name",
     "on_skill_lifecycle: skill '%s' of host '%s' is stored from",
     # #63: a parked row stays in the local store, and a store that cannot be

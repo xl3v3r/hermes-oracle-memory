@@ -915,6 +915,248 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
+    def test_standing_instructions_are_read_by_tag_role_and_scope(self):
+        """#72 on a real database: the statement that reads a session's
+        standing instructions runs, and answers with the rows oracle_add
+        stored under both tags in that session's own scope, last written
+        first, and with the number of such rows.
+
+        Three sessions write: the operator, a user and a second user. They
+        store rows with the tags "global" and "instruction" through
+        oracle_add; the operator also stores rows with one tag or none, and
+        rows of every other kind that carry both tags (a skill row, a chunk,
+        a turn row, a session row, a memory-mirror row, a skill-use row).
+        The operator is answered with its own rows and none of the others,
+        a user with its own rule and nothing of the operator's, and a
+        session without scoping with the rows of all three.
+
+        The order is by when a row was written: a rule whose text
+        oracle_update changed afterwards, so that it was embedded later than
+        the rows written after it, keeps its place, and so does a row that
+        only gained its tags.
+
+        A row is shown whole or not at all. The text of a row of 2,000
+        characters is not fetched; a row of 500 characters is fetched and
+        left out; a row of exactly 400 characters is shown, and so is one of
+        400 characters that lie outside the Basic Multilingual Plane, which
+        a database may count as two each. The section ends with the number
+        of rows it does not show, and a scope whose only tagged row is too
+        long gets the heading and that line. The section of the system
+        prompt shows the rows in the same order, escaped, under the id the
+        caller chose.
+
+        A memory scope needs a column the configured table may not have, so
+        the provider creates a scratch table of this test's own, which is
+        dropped again: it runs on a database of this machine only. Every
+        row carries a marker of this run in its text, and only rows with the
+        marker are looked at."""
+        import oracledb
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "smoke_db"))
+        import prepare_database
+
+        from scripts import _common as common
+
+        dsn = os.environ.get("OCI_DB_DSN", "")
+        if not prepare_database.is_local_dsn(dsn):
+            self.skipTest("creates and drops a scratch table: runs on a database of this machine only")
+        self.maxDiff = None
+        marker = uuid.uuid4().hex[:12]
+        table = f"HERMES_S72_{marker}".upper()
+        names = ("operator", "user", "other", "unscoped")
+        sessions = {name: f"verify-standing-{name}-{marker}" for name in names}
+        both = ["global", "instruction"]
+        settings = dict(os.environ, HERMES_ORACLE_TABLE=table, HERMES_ORACLE_OPTIONAL_RULES="oracle_only")
+        plugin = common.load_plugin()
+        admin = oracledb.connect(user=os.environ["OCI_DB_USER"], password=os.environ["OCI_DB_PASSWORD"], dsn=dsn)
+        providers = {}
+
+        def start(name, mode, **kwargs):
+            settings["HERMES_ORACLE_SCOPE_MODE"] = mode
+            provider = providers[name] = plugin.OracleMemoryProvider()
+            provider.initialize(sessions[name], **kwargs)
+            self.assertIsNotNone(provider._pool, provider._init_error)
+            self.assertEqual(provider._table.upper(), table)
+            return provider
+
+        def tool(provider, tool_name, **args):
+            raw = provider.handle_tool_call(tool_name, args)
+            try:
+                return json.loads(raw)
+            except ValueError:
+                self.fail(f"{tool_name}: {raw}")
+
+        def add(provider, body, **args):
+            reply = tool(provider, "oracle_add", content=body, **args)
+            self.assertTrue(reply.get("memory_id"), reply)
+            self.assertNotIn("duplicate", reply)
+            return reply["memory_id"]
+
+        def text(what):
+            return f"The harbor relay {marker}: {what}."
+
+        def record(what, length):
+            """A text of *length* characters that carries the marker."""
+            return (text(what) + " ").ljust(length, "r")
+
+        def answer(provider):
+            """What the statement answers: the rows as (id as the caller sees
+            it, text) in its order, and the number of rows that match. The
+            text of a row that is too long to be looked at is ""."""
+            rows, tagged = provider._standing_rows()
+            return [(provider._show_id(mid), body) for mid, body in rows], tagged
+
+        def section(provider):
+            return [line for line in provider.system_prompt_block().splitlines()
+                    if line.startswith("<instruction ") and marker in line]
+
+        def last_line(provider):
+            return provider.system_prompt_block().splitlines()[-1]
+
+        try:
+            with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+                # Every provider is started before a row is written: a start
+                # may scan the table for rows without an embedding.
+                operator = start("operator", "auto", platform="cli")
+                user = start("user", "auto", platform="telegram", gateway_session_key=f"relay:{marker}-a")
+                other = start("other", "auto", platform="telegram", gateway_session_key=f"relay:{marker}-b")
+                unscoped = start("unscoped", "off", platform="cli")
+                self.assertEqual(
+                    (operator._scope_id, user._scope_id, other._scope_id, unscoped._scope_id),
+                    ("global", f"u:relay:{marker}-a", f"u:relay:{marker}-b", None),
+                )
+                for provider in providers.values():
+                    scan = provider._backfill_scan_thread
+                    if scan is not None:
+                        scan.join(60)
+                        self.assertFalse(scan.is_alive(), "a start-up scan did not finish")
+
+                # In the order of writing. The operator's rows:
+                late = add(operator, text("a note that gains its tags later"))
+                units = add(operator, text("answer in furlongs"), tags=both)
+                operator._insert(
+                    memory_id=f"fact_{marker}_old", session_id=sessions["operator"], role="fact",
+                    content=text("use <b>plain</b> words & short sentences"), target="memory",
+                    # no kind, and tags in the case another tool wrote them in
+                    metadata={"tags": ["Global", "INSTRUCTION"]}, embed=False,
+                )
+                named = add(operator, text("the operator's rule under a chosen id"),
+                            memory_id=f"rule:{marker}", tags=both)
+                exact = add(operator, record("a rule of exactly four hundred characters", 400), tags=both)
+                ships = f"{marker} " + "\U0001F6A2" * (400 - len(marker) - 1)
+                self.assertEqual((len(ships), len(ships.encode("utf-16-le")) // 2), (400, 787))
+                operator._insert(
+                    memory_id=f"fact_{marker}_ships", session_id=sessions["operator"], role="fact",
+                    content=ships, target="memory", metadata={"kind": "tool", "tags": both}, embed=False,
+                )
+                medium = add(operator, record("the record of a decision, fetched and left out", 500), tags=both)
+                long = add(operator, record("a long record, whose text stays in the database", 2000), tags=both)
+                # The first user's rule, under the id the operator chose too; the second user has a record only.
+                mine = add(user, text("the first user's rule"), memory_id=f"rule:{marker}", tags=both)
+                theirs = add(other, record("the second user's long record", 900), tags=both)
+                self.assertEqual((named, mine), (f"rule:{marker}", f"rule:{marker}"))
+                # Rows that are not standing instructions.
+                add(operator, text("a fact without a tag"))
+                add(operator, text("a fact tagged global only"), tags=["global"])
+                add(operator, text("a fact tagged instruction only"), tags=["instruction"])
+                not_rules = {
+                    "skill": (f"skill:relay{marker}:rules:c0", "skill", "skill_ingest"),
+                    "chunk": (f"chk_{marker}", "chunk", "chunk"),
+                    "turn": (f"turn_{marker}", "turn", "turn"),
+                    "session": (f"sess_{marker}", "session", "session_end"),
+                    "memory mirror": (f"md_{marker}", "fact", "builtin"),
+                    "skill use": (f"skill_{marker}", "fact", "skill_usage"),
+                }
+                for what, (memory_id, role, kind) in not_rules.items():
+                    operator._insert(
+                        memory_id=memory_id, session_id=sessions["operator"], role=role,
+                        content=text(f"a {what} row that carries both tags"), target="memory",
+                        metadata={"kind": kind, "tags": both}, embed=False,
+                    )
+                user._insert(
+                    memory_id=f"chk_{marker}_user", session_id=sessions["user"], role="chunk",
+                    content=text("a chunk of the first user that carries both tags"), target="memory",
+                    metadata={"kind": "chunk", "tags": both}, embed=False,
+                )
+                # Last of all: the second row written gets a new text, so it is the
+                # row embedded last, and the first row written gets its tags.
+                for change in ({"memory_id": units, "content": text("answer in metric units")},
+                               {"memory_id": late, "tags": both}):
+                    self.assertEqual(tool(operator, "oracle_update", **change).get("result"), "updated", change)
+                with admin.cursor() as cur:
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} o WHERE o.memory_id = :changed AND EXISTS ("  # nosec B608
+                        f"SELECT 1 FROM {table} n WHERE n.created_at > o.created_at "
+                        "AND n.embedding_updated_at < o.embedding_updated_at)",
+                        {"changed": units},
+                    )
+                    self.assertEqual(cur.fetchone()[0], 1, "no row was written later and embedded earlier")
+
+                changed = (units, text("answer in metric units"))
+                chosen = (f"rule:{marker}", text("the operator's rule under a chosen id"))
+                old = (f"fact_{marker}_old", text("use <b>plain</b> words & short sentences"))
+                tagged_later = (late, text("a note that gains its tags later"))
+                fits = (exact, record("a rule of exactly four hundred characters", 400))
+                double = (f"fact_{marker}_ships", ships)
+                fetched = (medium, record("the record of a decision, fetched and left out", 500))
+                first_user = (f"rule:{marker}", text("the first user's rule"))
+
+                # Last written first; the changed rule is where it was written.
+                # Then the row whose text is not fetched.
+                written = [fetched, double, fits, chosen, old, changed, tagged_later]
+                self.assertEqual(answer(operator), (written + [(long, "")], 8))
+                self.assertEqual(answer(user), ([first_user], 1))
+                self.assertEqual(answer(other), ([(theirs, "")], 1))
+                # Without scoping there is one scope; the user's row shows the id it is stored under.
+                stored = user._store_id(f"rule:{marker}")
+                self.assertNotEqual(stored, f"rule:{marker}")
+                self.assertEqual(
+                    answer(unscoped), ([(stored, first_user[1])] + written + [(theirs, ""), (long, "")], 10))
+
+                # The section a session receives: the rows that fit, escaped.
+                escaped = text("use &lt;b&gt;plain&lt;/b&gt; words &amp; short sentences")
+                self.assertEqual(section(operator), [
+                    f'<instruction id="fact_{marker}_ships">{ships}</instruction>',
+                    f'<instruction id="{exact}">{fits[1]}</instruction>',
+                    f'<instruction id="rule:{marker}">{chosen[1]}</instruction>',
+                    f'<instruction id="fact_{marker}_old">{escaped}</instruction>',
+                    f'<instruction id="{units}">{changed[1]}</instruction>',
+                    f'<instruction id="{late}">{tagged_later[1]}</instruction>',
+                ])
+                self.assertEqual(last_line(operator), plugin._standing_more(2))
+                # Every row of the user is shown: no line after it.
+                self.assertEqual(section(user), [f'<instruction id="rule:{marker}">{first_user[1]}</instruction>'])
+                self.assertEqual(last_line(user), section(user)[0])
+                for provider in (operator, user):
+                    self.assertIn(plugin._STANDING_HEADING, provider.system_prompt_block())
+                # The second user's only tagged row is too long: the heading and the line.
+                self.assertEqual(section(other), [])
+                self.assertTrue(
+                    other.system_prompt_block().endswith(
+                        "\n\n" + plugin._STANDING_HEADING + "\n" + plugin._standing_more(1)),
+                    other.system_prompt_block()[-400:],
+                )
+        finally:
+            for provider in providers.values():
+                if provider._pool is not None:
+                    provider.shutdown()
+            left = 0  # nothing to leave behind when the table was never created
+            with admin.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", {"t": table})
+                if cur.fetchone()[0]:
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE session_id IN (:s0, :s1, :s2, :s3)",  # nosec B608
+                        {f"s{i}": sessions[name] for i, name in enumerate(names)},
+                    )
+                    admin.commit()
+                    cur.execute(f"SELECT COUNT(*) FROM {table}")  # nosec B608
+                    left = cur.fetchone()[0]
+                    cur.execute(f"DROP TABLE {table} PURGE")
+                cur.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", {"t": table})
+                still_there = cur.fetchone()[0]
+            admin.close()
+            self.assertEqual((left, still_there), (0, 0))
+
     @contextlib.contextmanager
     def _recorded_bootstrap(self, plugin):
         """Makes the next initialize() run the schema bootstrap itself and
