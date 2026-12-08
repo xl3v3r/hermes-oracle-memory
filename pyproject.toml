@@ -14,7 +14,7 @@ authors = [
     {name = "Taylor Ripley"}
 ]
 dependencies = [
-    "oracledb>=4.0.2",
+    "oracledb>=26.1.0",
 ]
 
 [project.optional-dependencies]
