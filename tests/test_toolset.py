@@ -18,13 +18,16 @@ import tests.conftest  # noqa: E402,F401
 import __init__ as oracle_plugin  # noqa: E402
 
 
-def _install_hermes_cli(platform_toolsets=None, enabled=None, load_config_raises=False):
+def _install_hermes_cli(platform_toolsets=None, enabled=None, load_config_raises=False, reads=None):
     """Fake hermes_cli.config.load_config + hermes_cli.tools_config._get_platform_tools
-    so _memory_block_withheld can be exercised without a Hermes install."""
+    so _memory_block_withheld can be exercised without a Hermes install. *reads*,
+    a list, receives one entry per config read (#71)."""
     config_mod = types.ModuleType("hermes_cli.config")
     tools_config_mod = types.ModuleType("hermes_cli.tools_config")
 
     def load_config():
+        if reads is not None:
+            reads.append("load_config")
         if load_config_raises:
             raise RuntimeError("no config")
         return {"platform_toolsets": platform_toolsets}
@@ -331,7 +334,9 @@ class TestPreLlmCallHook(unittest.TestCase):
         # Loud, actionable: names the situation, the fix, and what not to do.
         self.assertIn("WARNING: no oracle_* tool is offered", context)
         self.assertIn("'oracle' toolset is disabled for this platform", context)
-        self.assertIn("hermes tools enable oracle", context)
+        # #71: the fix is the one Hermes resolves, not the command it refuses.
+        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli"), context)
+        self.assertNotIn("hermes tools enable oracle", context)
         self.assertIn("MEMORY.md", context)
         self.assertTrue(any("no oracle_* tool can reach this session" in line for line in logs.output),
                         logs.output)
@@ -535,7 +540,10 @@ class TestGatedSessionSimulation(unittest.TestCase):
             with self.assertLogs(oracle_plugin.logger, level="WARNING"):
                 result = provider.pre_llm_call(platform="cli", is_first_turn=True)
             self.assertIn("WARNING: no oracle_* tool is offered", result["context"])
-            self.assertIn("hermes tools enable oracle", result["context"])
+            # #71: `hermes tools enable oracle` is refused by Hermes ("Unknown
+            # toolset 'oracle'"); the warning names the config entry instead.
+            self.assertIn("add `oracle` to the list `platform_toolsets.cli`", result["context"])
+            self.assertNotIn("hermes tools enable oracle", result["context"])
         finally:
             _restore_modules(saved)
 
@@ -603,6 +611,399 @@ class TestRegisterWarnings(unittest.TestCase):
         joined = "\n".join(logs.output)
         self.assertIn("oracle_add", joined)
         self.assertIn("failed to register", joined)
+
+
+# --- #71: what a session is told when the oracle_* tools do not reach it -----
+
+_MEMORY_ROW = {"content": "The deploy window is Tuesday", "target": "memory", "score": 0.9, "memory_id": "fact_1"}
+_SKILL_ROW = {"name": "deploy-runbook", "description": "How to deploy", "score": 0.5}
+# What master renders for the two rows above, byte for byte.
+_MASTER_MEMORY_LINE = (
+    '<retrieved_memory id="fact_1" target="memory" score="0.9">The deploy window is Tuesday</retrieved_memory>'
+)
+_MASTER_HEADING = "### Skills in the shared corpus that may apply (load one with oracle_load_skill)"
+_MASTER_SKILL_LINE = '<retrieved_skill name="deploy-runbook" score="0.5">How to deploy</retrieved_skill>'
+_MASTER_BOTH = "\n".join(("## Oracle 26ai Memory", _MASTER_MEMORY_LINE, _MASTER_HEADING, _MASTER_SKILL_LINE))
+_MASTER_SKILLS_ONLY = "\n".join(("## Oracle 26ai Memory", _MASTER_HEADING, _MASTER_SKILL_LINE))
+_MASTER_MEMORY_ONLY = "\n".join(("## Oracle 26ai Memory", _MASTER_MEMORY_LINE))
+
+_GATED = {"cli": ["browser", "file", "web"]}  # a saved list without 'memory'
+_TOOL_NAME_RE = __import__("re").compile(r"oracle_[a-z*]")
+
+
+def _session_provider(platform="cli", session_id="sess-71"):
+    """A provider as initialize() leaves it for a session of *platform*."""
+    p = oracle_plugin.OracleMemoryProvider()
+    p._tuning = {"optional_rules": frozenset()}
+    p._platform = platform
+    p._session_id = session_id
+    return p
+
+
+class _ToolsetCase(unittest.TestCase):
+    def setUp(self):
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+        self._saved = None
+
+    def tearDown(self):
+        if self._saved is not None:
+            _restore_modules(self._saved)
+        oracle_plugin._reset_registration_state()
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def _hermes(self, *, memory=False, oracle=True, registered=True, reads=None, raises=False):
+        """A fake Hermes whose cli platform has a saved list; 'memory' and
+        'oracle' resolve as the arguments say."""
+        enabled = {"browser", "file", "web"} | ({"memory"} if memory else set()) | ({"oracle"} if oracle else set())
+        saved_list = dict(_GATED) if not memory else {"cli": ["browser", "file", "web", "memory"]}
+        if self._saved is not None:
+            _restore_modules(self._saved)
+        self._saved = _install_hermes_cli(
+            platform_toolsets=saved_list, enabled=enabled, load_config_raises=raises, reads=reads
+        )
+        oracle_plugin._TOOLSET_REGISTERED = registered
+
+
+class TestRecallNamesAToolOnlyWhenItReachesTheSession(_ToolsetCase):
+    """#71 point 1: the skills heading of recall names oracle_load_skill only
+    when the tool reaches the session. Unknown stays "available", as in the
+    first-turn check (#52)."""
+
+    def test_reachable_through_the_memory_toolset_is_byte_identical_to_master(self):
+        self._hermes(memory=True, oracle=False)
+        p = _session_provider()
+        self.assertEqual(p._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+        self.assertEqual(p._render_recall([], [_SKILL_ROW]), _MASTER_SKILLS_ONLY)
+
+    def test_reachable_through_the_plugins_own_toolset_is_byte_identical_to_master(self):
+        self._hermes(memory=False, oracle=True)
+        p = _session_provider()
+        self.assertEqual(p._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+
+    def test_unknown_state_is_byte_identical_to_master(self):
+        # No Hermes to ask (the plain test environment).
+        self.assertEqual(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+        # A provider that was never told its platform.
+        self._hermes(memory=False, oracle=False)
+        self.assertEqual(_session_provider(platform="")._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+        # The resolution cannot run.
+        self._hermes(memory=False, oracle=False, raises=True)
+        self.assertEqual(_session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+        # A platform without a saved list: the defaults carry 'memory'.
+        self._hermes(memory=False, oracle=False)
+        self.assertEqual(
+            _session_provider(platform="telegram")._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH
+        )
+
+    def _assert_unreachable(self, out, fix):
+        self.assertNotIn("oracle_load_skill", out)
+        self.assertIsNone(_TOOL_NAME_RE.search(out), out)  # no oracle_* tool is named at all
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "## Oracle 26ai Memory")
+        heading = [line for line in lines if line.startswith("### Skills in the shared corpus that may apply")]
+        self.assertEqual(len(heading), 1, out)
+        self.assertIn("listed for reference", heading[0])
+        self.assertIn("cannot be loaded in this session", heading[0])
+        self.assertIn(fix, heading[0])
+        # The rows are the same lines as before; only the heading and one note differ.
+        self.assertIn(_MASTER_MEMORY_LINE, lines)
+        self.assertIn(_MASTER_SKILL_LINE, lines)
+
+    def test_toolset_disabled_for_the_platform(self):
+        self._hermes(memory=False, oracle=False)
+        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+        self._assert_unreachable(out, oracle_plugin._oracle_tools_fix("disabled", "cli"))
+        self.assertIn("add `oracle` to the list `platform_toolsets.cli`", out)
+        self.assertIn("keep it out of `agent.disabled_toolsets`", out)
+        self.assertNotIn("hermes tools enable oracle", out)
+
+    def test_toolset_not_registered(self):
+        self._hermes(memory=False, oracle=True, registered=False)
+        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+        self._assert_unreachable(out, oracle_plugin._oracle_tools_fix("unregistered", "cli"))
+        self.assertIn("hermes tools enable memory --platform cli", out)
+        self.assertNotIn("platform_toolsets", out)
+
+    def test_desktop_is_told_the_cli_list(self):
+        self._hermes(memory=False, oracle=False)
+        out = _session_provider(platform="desktop")._render_recall([], [_SKILL_ROW])
+        self.assertIn("`platform_toolsets.cli`", out)
+
+    def test_rows_that_cannot_be_opened_are_said_so_once_in_one_line(self):
+        self._hermes(memory=False, oracle=False)
+        out = _session_provider()._render_recall([_MEMORY_ROW, dict(_MEMORY_ROW, memory_id="fact_2")], [_SKILL_ROW])
+        notes = [line for line in out.split("\n") if "cannot be opened in full" in line]
+        self.assertEqual(len(notes), 1, out)
+        self.assertEqual(out.split("\n")[1], notes[0])  # right under the block heading
+        self.assertLess(len(notes[0]), 130)
+        self.assertIn("cut to a fixed length", notes[0])
+
+    def test_the_cut_itself_is_unchanged(self):
+        long_row = dict(_MEMORY_ROW, content="A" * 400)
+        cut = "A" * (oracle_plugin._RECALL_MEMORY_CHARS - 3) + "..."
+        self._hermes(memory=False, oracle=False)
+        self.assertIn(f">{cut}</retrieved_memory>", _session_provider()._render_recall([long_row], []))
+        self._hermes(memory=True)
+        self.assertIn(f">{cut}</retrieved_memory>", _session_provider()._render_recall([long_row], []))
+
+    def test_no_skills_recalled_is_unchanged_where_the_tools_reach_the_session(self):
+        for kwargs in ({"memory": True}, {"memory": False, "oracle": True}):
+            self._hermes(**kwargs)
+            p = _session_provider()
+            self.assertEqual(p._render_recall([_MEMORY_ROW], []), _MASTER_MEMORY_ONLY, kwargs)
+            self.assertEqual(p._render_recall([], []), "", kwargs)
+        self.assertEqual(_session_provider(platform="")._render_recall([_MEMORY_ROW], []), _MASTER_MEMORY_ONLY)
+
+    def test_nothing_recalled_is_empty_in_every_state(self):
+        for kwargs in (
+            {"memory": True},
+            {"memory": False, "oracle": True},
+            {"memory": False, "oracle": False},
+            {"memory": False, "oracle": True, "registered": False},
+        ):
+            self._hermes(**kwargs)
+            self.assertEqual(_session_provider()._render_recall([], []), "", kwargs)
+
+    def test_rows_only_without_the_tools_gain_the_one_line_and_the_fix(self):
+        # No skills heading follows, so the note is the one place left for the fix.
+        self._hermes(memory=False, oracle=False)
+        out = _session_provider()._render_recall([_MEMORY_ROW], [])
+        lines = out.split("\n")
+        self.assertEqual(len(lines), 3, out)
+        self.assertEqual(lines[0], "## Oracle 26ai Memory")
+        self.assertIn("cannot be opened in full", lines[1])
+        self.assertIn(oracle_plugin._oracle_tools_fix("disabled", "cli"), lines[1])
+        self.assertEqual(lines[2], _MASTER_MEMORY_LINE)
+        self.assertIsNone(_TOOL_NAME_RE.search(out), out)
+
+    def test_the_fix_is_named_once_per_block(self):
+        self._hermes(memory=False, oracle=False)
+        out = _session_provider()._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+        self.assertEqual(out.count(oracle_plugin._oracle_tools_fix("disabled", "cli")), 1, out)
+
+
+class TestRecallReadsNoConfigPerTurn(_ToolsetCase):
+    """#71: recall runs on every turn; the state is resolved once per session
+    (by the first-turn check where it ran) and kept."""
+
+    def test_the_first_turn_check_is_reused(self):
+        reads: list = []
+        self._hermes(memory=False, oracle=False, reads=reads)
+        p = _session_provider()
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            p.pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71")
+        after_first_turn = len(reads)
+        self.assertGreater(after_first_turn, 0)
+        for turn in range(5):
+            self.assertIsNone(p.pre_llm_call(platform="cli", is_first_turn=False, session_id="sess-71"))
+            out = p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+            self.assertIn("listed for reference", out, turn)
+        self.assertEqual(len(reads), after_first_turn)
+
+    def test_the_first_turn_check_reaches_the_live_provider_of_the_session(self):
+        # The hook is bound to one provider instance; the session may be
+        # served by another one.
+        reads: list = []
+        self._hermes(memory=False, oracle=False, reads=reads)
+        hook_owner = _session_provider(session_id="some-other-session")
+        serving = _session_provider(session_id="sess-71")
+        serving._pool = MagicMock()
+        oracle_plugin._register_live_provider(serving)
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            hook_owner.pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71")
+        before = len(reads)
+        self.assertIn("listed for reference", serving._render_recall([], [_SKILL_ROW]))
+        self.assertEqual(len(reads), before)
+
+    def test_a_healthy_first_turn_is_reused_too(self):
+        reads: list = []
+        self._hermes(memory=False, oracle=True, reads=reads)
+        p = _session_provider()
+        self.assertIsNotNone(p.pre_llm_call(platform="cli", is_first_turn=True, session_id="sess-71"))
+        before = len(reads)
+        for _ in range(4):
+            self.assertEqual(p._render_recall([_MEMORY_ROW], [_SKILL_ROW]), _MASTER_BOTH)
+        self.assertEqual(len(reads), before)
+
+    def test_a_session_the_check_did_not_see_resolves_once(self):
+        # A resumed session has no first turn in this process.
+        reads: list = []
+        self._hermes(memory=False, oracle=False, reads=reads)
+        p = _session_provider()
+        p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+        after_first_recall = len(reads)
+        self.assertGreater(after_first_recall, 0)
+        self.assertLessEqual(after_first_recall, 2)  # the two mirrors of #38/#52, one read each
+        for _ in range(6):
+            p._render_recall([_MEMORY_ROW], [_SKILL_ROW])
+            p._render_recall([_MEMORY_ROW], [])
+        self.assertEqual(len(reads), after_first_recall)
+
+    def test_nothing_recalled_reads_nothing(self):
+        reads: list = []
+        self._hermes(memory=False, oracle=False, reads=reads)
+        self.assertEqual(_session_provider()._render_recall([], []), "")
+        self.assertEqual(reads, [])
+
+    def test_a_change_shows_in_the_next_session_not_in_this_one(self):
+        self._hermes(memory=False, oracle=False)
+        p = _session_provider()
+        self.assertIn("listed for reference", p._render_recall([], [_SKILL_ROW]))
+        # The operator adds 'oracle' to the list. Hermes gives a running
+        # session no new tools, and the heading keeps saying so.
+        self._hermes(memory=False, oracle=True)
+        self.assertIn("listed for reference", p._render_recall([], [_SKILL_ROW]))
+        # A new session on a new provider resolves anew.
+        self.assertEqual(_session_provider(session_id="sess-next")._render_recall([], [_SKILL_ROW]), _MASTER_SKILLS_ONLY)
+        # A new session on the same provider: its first-turn check, or the
+        # reset that starts it, takes the new state.
+        p.on_session_switch("sess-reset", reset=True)
+        self.assertEqual(p._render_recall([], [_SKILL_ROW]), _MASTER_SKILLS_ONLY)
+
+    def test_initialize_forgets_the_state_of_the_previous_session(self):
+        p = _session_provider()
+        p._tools_state = "disabled"
+        with patch.object(oracle_plugin, "_derive_scope", side_effect=RuntimeError("stop here")):
+            with self.assertRaises(RuntimeError):
+                p.initialize("sess-new", platform="telegram")
+        self.assertEqual(p._platform, "telegram")
+        self.assertIsNone(p._tools_state)
+
+
+class TestDigestAndTheOneFixText(_ToolsetCase):
+    """#71 points 2 and 3: the healthy digest says the tools may be in the
+    deferred catalog; every text that says how to get the tools back takes it
+    from one place."""
+
+    def test_healthy_digest_carries_the_catalog_clause(self):
+        self._hermes(memory=False, oracle=True)
+        result = _session_provider().pre_llm_call(platform="cli", is_first_turn=True)
+        context = result["context"]
+        note = context.rsplit("\n\n", 1)[1]
+        self.assertIn("still available through the plugin's own 'oracle' toolset", note)
+        self.assertIn("deferred tool catalog", note)
+        self.assertRegex(note, r"tool_search, then tool_describe, then tool_call")
+        self.assertEqual(note.count("."), 1, note)  # one sentence, one added clause
+        # The rules themselves are not changed.
+        self.assertEqual(context.rsplit("\n\n", 1)[0], oracle_plugin._prompt_body(frozenset()))
+
+    def test_warning_digest_and_its_log_line_carry_the_fix_from_the_one_place(self):
+        for kwargs, state in (
+            ({"memory": False, "oracle": False}, "disabled"),
+            ({"memory": False, "oracle": True, "registered": False}, "unregistered"),
+        ):
+            self._hermes(**kwargs)
+            fix = oracle_plugin._oracle_tools_fix(state, "cli")
+            with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+                result = _session_provider().pre_llm_call(platform="cli", is_first_turn=True)
+            self.assertIn(fix, result["context"], state)
+            self.assertTrue(any(fix in line for line in logs.output), logs.output)
+            for text in (result["context"], *logs.output):
+                self.assertNotIn("tools enable oracle", text)
+
+    def test_the_fix_names_what_hermes_resolves(self):
+        fix = oracle_plugin._oracle_tools_fix("disabled", "telegram")
+        self.assertIn("add `oracle` to the list `platform_toolsets.telegram` in the Hermes config.yaml", fix)
+        self.assertIn("`agent.disabled_toolsets`", fix)
+        self.assertTrue(fix.endswith("then start a new session"), fix)
+        self.assertEqual(
+            oracle_plugin._oracle_tools_fix("unregistered", "telegram"),
+            "run `hermes tools enable memory --platform telegram`, then start a new session",
+        )
+        # desktop sessions resolve the cli list; a platform that is not a
+        # plain name is not echoed into a prompt.
+        self.assertIn("platform_toolsets.cli`", oracle_plugin._oracle_tools_fix("disabled", "desktop"))
+        self.assertIn("platform_toolsets.<platform>`", oracle_plugin._oracle_tools_fix("disabled", "x y`; rm"))
+        self.assertIn("platform_toolsets.<platform>`", oracle_plugin._oracle_tools_fix("disabled"))
+        # One form for every text: an entry in the list is not enough while
+        # agent.disabled_toolsets names the toolset, so each of them says both.
+        self.assertEqual(
+            oracle_plugin._oracle_tools_fix("disabled", "cli"),
+            "add `oracle` to the list `platform_toolsets.cli` in the Hermes config.yaml "
+            "and keep it out of `agent.disabled_toolsets`, then start a new session",
+        )
+
+    def test_the_text_lives_in_one_place_in_the_code(self):
+        source = (Path(root_dir) / "__init__.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("platform_toolsets.{"), 1, "in _oracle_tools_fix only")
+        self.assertEqual(source.count("tools enable memory --platform"), 1)
+        start = source.index("def _oracle_tools_fix(")
+        body = source[start:source.index("\ndef ", start + 1)]
+        self.assertEqual(body.count("platform_toolsets.{"), 1)
+        self.assertEqual(body.count("tools enable memory --platform"), 1)
+        # The command Hermes refuses is named only where the code says that it is refused.
+        for line in source.splitlines():
+            if "tools enable oracle" in line or "tools disable oracle" in line:
+                self.assertTrue(line.lstrip().startswith("#"), line)
+
+    def test_the_documents_give_the_same_text(self):
+        for name in ("README.md", "INSTALL.md"):
+            text = " ".join((Path(root_dir) / name).read_text(encoding="utf-8").split())
+            self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), text, name)
+            self.assertIn(oracle_plugin._oracle_tools_fix("unregistered"), text, name)
+            # The refused command is named only next to what Hermes answers.
+            for sentence in __import__("re").split(r"(?<=[.:])\s", text):
+                if "tools enable oracle" in sentence or "tools disable oracle" in sentence:
+                    self.assertIn("Unknown toolset 'oracle'", sentence, f"{name}: {sentence}")
+
+    def test_readme_has_the_section_once(self):
+        readme = (Path(root_dir) / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(readme.count("\n### If the `oracle_*` tools are missing\n"), 1)
+        start = readme.index("### If the `oracle_*` tools are missing")
+        section = " ".join(readme[start:readme.index("\n### ", start + 1)].split())
+        self.assertIn("MEMORY.md", section)
+        self.assertRegex(section, r"side[- ]process")
+        self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), section)
+
+
+class TestBundledSkillsSayWhatToDoWithoutTheTools(unittest.TestCase):
+    """#71 point 1: every bundled skill that tells the agent to call an
+    oracle_* tool says what it means when the tools are missing, how to get
+    them back, and what not to do."""
+
+    HEADING = "## If the `oracle_*` tools are missing"
+
+    def _skills(self):
+        names = [s["name"] for s in oracle_plugin.TOOL_SCHEMAS]
+        found = {}
+        for path in sorted((Path(root_dir) / "skills").glob("*/SKILL.md")):
+            text = path.read_text(encoding="utf-8")
+            if any(name in text for name in names) or "oracle_*" in text:
+                found[path.parent.name] = text
+        return found
+
+    def test_the_walk_finds_the_bundled_skills(self):
+        self.assertEqual(sorted(self._skills()), ["oracle-import", "oracle-skill-corpus", "oracle-write-audit"])
+
+    def test_every_skill_that_names_an_oracle_tool_has_the_section(self):
+        for name, text in self._skills().items():
+            self.assertEqual(text.count("\n" + self.HEADING + "\n"), 1, name)
+            start = text.index(self.HEADING)
+            nxt = text.find("\n## ", start + 1)
+            section = " ".join(text[start: nxt if nxt != -1 else len(text)].split())
+            self.assertIn(oracle_plugin._oracle_tools_fix("disabled"), section, name)
+            self.assertIn(oracle_plugin._oracle_tools_fix("unregistered"), section, name)
+            self.assertIn("MEMORY.md", section, name)
+            self.assertRegex(section, r"side[- ]process", name)
+            self.assertNotIn("tools enable oracle", text, name)
+            self.assertLess(len(section), 1100, name)  # a short section
+
+    def test_the_corpus_rule_holds_in_both_states(self):
+        text = self._skills()["oracle-skill-corpus"]
+        self.assertNotIn("Always check the shared Oracle skill corpus using `oracle_load_skill(", text)
+        rule = text[text.index("## Core Rule"):text.index("## When to Use")]
+        self.assertIn('oracle_load_skill(action="search", query="...")', rule)
+        self.assertIn("If the `oracle_*` tools are missing", rule)
+
+    def test_version_lines_are_left_alone(self):
+        versions = {name: __import__("re").search(r"(?m)^version: (\S+)$", text).group(1)
+                    for name, text in self._skills().items()}
+        self.assertEqual(versions["oracle-import"], oracle_plugin.__version__)
+        self.assertEqual(versions["oracle-skill-corpus"], oracle_plugin.__version__)
+        self.assertEqual(versions["oracle-write-audit"], "1.0.0")
 
 
 if __name__ == "__main__":

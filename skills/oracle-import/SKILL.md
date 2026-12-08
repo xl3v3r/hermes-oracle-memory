@@ -24,6 +24,13 @@ Import conversation archives (ShareGPT, ChatGPT and Claude exports) and large do
 - The embedding model is loaded in the database (the provider cannot store rows without it).
 - For the script: the `OCI_*` settings in the environment, or a file passed with `--env-file`. The script reads no file on its own.
 
+## If the `oracle_*` tools are missing
+
+A session can be without them: the `memory` toolset is off for its platform, and the plugin's own `oracle` toolset is off too or did not register. Option 1 below and the verification search then cannot run from that session; Option 2 is a script and needs no tool.
+
+- **To get them back**: add `oracle` to the list `platform_toolsets.<platform>` in the Hermes config.yaml and keep it out of `agent.disabled_toolsets`, then start a new session. Where the plugin's toolset did not register: run `hermes tools enable memory --platform <platform>`, then start a new session.
+- **What not to do**: do not import the plugin in a side process to reach the database, and do not write the facts to `MEMORY.md` instead. Say what is missing and stop.
+
 ## How to Run
 
 ### Option 1: one file, from a Hermes session

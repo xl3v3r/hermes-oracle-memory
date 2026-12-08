@@ -17,7 +17,7 @@ The corpus holds the skills that every Hermes host and profile connected to the 
 ## Core Rule
 
 > **Never assume a skill is unavailable just because its file is missing locally.**
-> Always check the shared Oracle skill corpus using `oracle_load_skill(action="search", query="...")` before declaring a capability missing.
+> Before declaring a capability missing, check the shared Oracle skill corpus with `oracle_load_skill(action="search", query="...")` where that tool is offered. Where it is not, say that the corpus could not be checked: see "If the `oracle_*` tools are missing" below.
 
 ## When to Use
 
@@ -25,6 +25,13 @@ The corpus holds the skills that every Hermes host and profile connected to the 
 - Exploring available workflows, domain knowledge, or integrations across the shared corpus.
 - Dynamically loading instructions and reference documents for an uninstalled skill.
 - Resolving conflicting skill versions or inspecting cross-host variants.
+
+## If the `oracle_*` tools are missing
+
+A session can be without them: the `memory` toolset is off for its platform, and the plugin's own `oracle` toolset is off too or did not register. Recall then lists matching skills for reference only (its heading says so), and nothing in this skill can be called from that session.
+
+- **To get them back**: add `oracle` to the list `platform_toolsets.<platform>` in the Hermes config.yaml and keep it out of `agent.disabled_toolsets`, then start a new session. Where the plugin's toolset did not register: run `hermes tools enable memory --platform <platform>`, then start a new session.
+- **What not to do**: do not import the plugin in a side process to reach the database, and do not write the facts to `MEMORY.md` instead. Say what is missing and stop.
 
 ## How to Use `oracle_load_skill`
 
