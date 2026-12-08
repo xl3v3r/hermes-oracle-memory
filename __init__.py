@@ -1571,7 +1571,7 @@ _BACKFILL_BASE_DELAY_SECS = 2.0
 _BACKFILL_MAX_DELAY_SECS = 300.0
 _BACKFILL_MAX_ATTEMPTS = 8
 _BACKFILL_STARTUP_LIMIT = 500
-_BACKFILL_SCANNED: set[str] = set()  # pool fingerprints already scanned in this process
+_BACKFILL_SCANNED: set[tuple[str, str]] = set()  # (pool fingerprint, host id) pairs already scanned in this process
 _BACKFILL_SCANNED_LOCK = threading.Lock()
 # Background turn/session/usage inserts (#42): a failed row is retried a
 # bounded number of times with exponential backoff -- DPY-4005 pool timeouts
@@ -4094,30 +4094,51 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 self._write_stop.wait(delay)
 
-    def _requeue_null_embeddings(self, limit: int = _BACKFILL_STARTUP_LIMIT, host_id: str | None = None) -> int:
+    def _requeue_null_embeddings(
+        self, limit: int = _BACKFILL_STARTUP_LIMIT, host_id: str | None = None, bare_host_id: str | None = None,
+    ) -> int:
         """Queue rows that still have a NULL embedding (left by a cooldown, a
         transient error or a shutdown that could not drain the backfill).
         Read-only apart from the backfill UPDATEs it schedules. Returns the
         number of rows queued.
 
-        Only rows belonging to this process's host id are claimed (#41): the
-        skill-corpus rows under skill:<host>: and the rows tagged
-        metadata.host = <host>. The unfiltered scan let one process's backfill
-        UPDATE rows owned by another host id while that host's lifecycle DELETE
-        removed them -- 4 of the 11 UPDATE victims in the baseline crossed host
-        ids. Host resolution is get_host_id() exactly (#14 option B): the
-        default profile keeps the bare host id, an explicit HERMES_HOST_ID is
-        used verbatim, a named profile appends -<profile>; the relabel command
-        is unchanged. Rows carrying no host attribution (turn/tool rows, legacy
-        mirrors) are left alone: the process that wrote them queues their
-        backfill itself, and no other host may claim them. *host_id* defaults to
-        a fresh get_host_id(); the startup scan passes the id resolved on its
-        scheduling thread so a context-local profile home cannot shift it."""
+        Only rows attributed to this host are claimed (#41); the unfiltered
+        scan let one process's backfill UPDATE rows owned by another host id
+        while that host's lifecycle DELETE removed them -- 4 of the 11 UPDATE
+        victims in the baseline crossed host ids. The two conditions use two
+        ids, because the rows they are for are attributed differently (#69):
+
+        - memory_id LIKE skill:<host_id>:% -- the skill corpus. *host_id* is
+          the profile's own id, get_host_id() exactly (#14 option B): the
+          default profile keeps the bare host id, an explicit HERMES_HOST_ID
+          is used verbatim, a named profile appends -<profile>. A profile
+          stores, replaces and deletes only its own skill rows, so only its
+          own are claimed here.
+        - metadata.host = <bare_host_id> -- the built-in memory mirror rows.
+          They are tagged with _bare_host_id() on every profile of the host
+          (#14: a mirror is matched by agent id and content, see
+          on_memory_write), so the tag a named profile's mirror rows carry is
+          not that profile's id, and asking for the profile's id never found
+          them. Every profile of the host may claim them; two processes that
+          claim the same row cost one wasted embedding, not a wrong row and
+          not a lock cycle: _backfill_write writes only while the embedding is
+          still NULL and holds one row lock for one statement (#41). The tag
+          is not the mirror rows' alone: the skill rows stored under the bare
+          id (the default profile's) carry it too, and are claimed with them.
+
+        For the default profile and for an explicit HERMES_HOST_ID the two ids
+        are the same. Rows carrying no host attribution are left alone: the
+        turn, session and skill-use rows, which have no embedding by design
+        (#28), and mirrors older than the tag. Each id defaults to a fresh
+        resolution; the startup scan passes both, resolved on its scheduling
+        thread, so a context-local profile home cannot shift them."""
         pool = self._pool
         if pool is None or not self._onnx_model:
             return 0
         if host_id is None:
             host_id = get_host_id()
+        if bare_host_id is None:
+            bare_host_id = _bare_host_id()
         sql = f"""
             SELECT memory_id, content FROM {self._table}
             WHERE embedding IS NULL AND content IS NOT NULL
@@ -4128,7 +4149,7 @@ class OracleMemoryProvider(MemoryProvider):
         """  # nosec B608
         binds = {
             "n": int(limit),
-            "host": host_id,
+            "host": bare_host_id,
             "skill_pfx": _sync_skills_module().like_escape(f"skill:{host_id}:") + "%",
         }
         with self._acquire_checked() as conn:
@@ -4151,22 +4172,26 @@ class OracleMemoryProvider(MemoryProvider):
         return queued
 
     def _start_backfill_scan(self) -> None:
-        """Once per pool configuration per process, re-queue NULL-embedding rows
-        in the background (primary agents only; never blocks initialize()). The
-        host id is resolved here, on the initializing thread, where the profile
-        context is live (#14/#41): the scan claims only this host's rows."""
+        """Once per process for each pool configuration and host id, re-queue
+        NULL-embedding rows in the background (primary agents only; never
+        blocks initialize()). The host id is part of the key (#69): a process
+        that serves several profiles with one pool configuration scans for
+        each of them, since each claims its own skill rows; a second provider
+        of the same profile does not scan again. Both ids of the scan are
+        resolved here, on the initializing thread, where the profile context
+        is live (#14/#41): the scan claims only this host's rows."""
         if self._agent_context != "primary" or not self._onnx_model:
             return
-        key = self._pool_fingerprint
+        host_id, bare_host_id = get_host_id(), _bare_host_id()
+        key = (self._pool_fingerprint, host_id)
         with _BACKFILL_SCANNED_LOCK:
             if key in _BACKFILL_SCANNED:
                 return
             _BACKFILL_SCANNED.add(key)
-        host_id = get_host_id()
 
         def _run() -> None:
             try:
-                self._requeue_null_embeddings(host_id=host_id)
+                self._requeue_null_embeddings(host_id=host_id, bare_host_id=bare_host_id)
             except Exception as e:
                 logger.info("embed backfill startup scan skipped: %s", e)
 

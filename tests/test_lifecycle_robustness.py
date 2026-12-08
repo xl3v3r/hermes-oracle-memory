@@ -319,7 +319,8 @@ class TestBackfillWorker(unittest.TestCase):
     def test_requeue_null_embeddings(self):
         self.cur.fetchall.return_value = [("a", "x"), ("b", None), ("c", "z")]
         with patch.object(self.p, "_queue_embed_backfill") as q:
-            self.assertEqual(self.p._requeue_null_embeddings(limit=7, host_id="testhost"), 2)
+            self.assertEqual(
+                self.p._requeue_null_embeddings(limit=7, host_id="testhost", bare_host_id="testhost"), 2)
         sql = self.cur.execute.call_args[0][0]
         self.assertIn("embedding IS NULL", sql)
         # Host-scoped (#41): only this host's skill rows and rows tagged with
@@ -333,18 +334,20 @@ class TestBackfillWorker(unittest.TestCase):
         self.assertEqual([c.args for c in q.call_args_list], [("a", "x"), ("c", "z")])
 
     def test_requeue_scan_escapes_like_wildcards_in_an_explicit_host(self):
-        # An explicit HERMES_HOST_ID is used verbatim (#14 option B), so a
-        # wildcard inside it must not widen the LIKE prefix.
+        # An explicit HERMES_HOST_ID is used verbatim (#14 option B) and is
+        # both ids of the scan (#69), so a wildcard inside it must not widen
+        # the LIKE prefix.
         self.cur.fetchall.return_value = []
-        self.p._requeue_null_embeddings(host_id="Box%1")
+        self.p._requeue_null_embeddings(host_id="Box%1", bare_host_id="Box%1")
         binds = self.cur.execute.call_args[0][1]
         self.assertEqual(binds["skill_pfx"], "skill:Box\\%1:%")
         self.assertEqual(binds["host"], "Box%1")
 
     def test_requeue_scan_claims_only_the_resolved_host_id(self):
-        """#41 + #14 option B: the scan's host filter is get_host_id() -- the
+        """#41 + #14 option B: the scan's skill prefix is get_host_id() -- the
         bare id for the default profile, -<profile> for a named profile, an
-        explicit HERMES_HOST_ID verbatim."""
+        explicit HERMES_HOST_ID verbatim. Its host tag is the bare host id on
+        every profile, the tag the memory mirror rows carry (#69)."""
         self.cur.fetchall.return_value = []
 
         def _resolved_host(hostname, hermes_home=None, hermes_host_id=None):
@@ -361,14 +364,16 @@ class TestBackfillWorker(unittest.TestCase):
                         patch.dict(sys.modules, {"hermes_constants": None}), \
                         patch("pathlib.Path.home", return_value=root):
                     self.p._requeue_null_embeddings()
-                    return self.cur.execute.call_args[0][1]["host"]
+                    binds = self.cur.execute.call_args[0][1]
+                    return binds["skill_pfx"], binds["host"]
 
-        self.assertEqual(_resolved_host("TestBox.example.net"), "testbox")
+        self.assertEqual(_resolved_host("TestBox.example.net"), ("skill:testbox:%", "testbox"))
         with tempfile.TemporaryDirectory() as td:
             prof = Path(td).resolve() / "profiles" / "work"
             prof.mkdir(parents=True)
-            self.assertEqual(_resolved_host("TestBox", hermes_home=str(prof)), "testbox-work")
-        self.assertEqual(_resolved_host("Other", hermes_host_id="Box-1"), "Box-1")
+            self.assertEqual(
+                _resolved_host("TestBox", hermes_home=str(prof)), ("skill:testbox-work:%", "testbox"))
+        self.assertEqual(_resolved_host("Other", hermes_host_id="Box-1"), ("skill:Box-1:%", "Box-1"))
 
     def test_startup_scan_once_per_fingerprint_and_primary_only(self):
         self.p._pool_fingerprint = "fp-test-scan-%d" % id(self)
@@ -377,13 +382,14 @@ class TestBackfillWorker(unittest.TestCase):
             self.p._start_backfill_scan()
             self.assertIsNone(self.p._backfill_scan_thread)
             self.p._agent_context = "primary"
-            # The host id is resolved on the scheduling thread (#14/#41) and
-            # handed to the scan: the background thread never re-resolves it.
-            with patch.object(oracle_plugin, "get_host_id", return_value="hosta"):
+            # Both ids are resolved on the scheduling thread (#14/#41) and
+            # handed to the scan: the background thread never re-resolves them.
+            with patch.object(oracle_plugin, "get_host_id", return_value="hosta-work"), \
+                    patch.object(oracle_plugin, "_bare_host_id", return_value="hosta"):
                 self.p._start_backfill_scan()
-            self.p._backfill_scan_thread.join(2)
-            self.p._start_backfill_scan()  # same fingerprint: no second scan
-        rq.assert_called_once_with(host_id="hosta")
+                self.p._backfill_scan_thread.join(2)
+                self.p._start_backfill_scan()  # same fingerprint and host id: no second scan
+        rq.assert_called_once_with(host_id="hosta-work", bare_host_id="hosta")
 
 
 # --------------------------------------------------------------------------- #8

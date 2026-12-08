@@ -426,7 +426,8 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
             for p in providers:
                 if p._backfill_scan_thread is not None:
                     p._backfill_scan_thread.join(5)
-        self.addCleanup(oracle_plugin._BACKFILL_SCANNED.discard, providers[0]._pool_fingerprint)
+        self.addCleanup(
+            oracle_plugin._BACKFILL_SCANNED.discard, (providers[0]._pool_fingerprint, oracle_plugin.get_host_id()))
         self.assertTrue(all(p._initialized for p in providers))
         self.assertEqual(scan.call_count, 1)
 
