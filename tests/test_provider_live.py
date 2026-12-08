@@ -775,19 +775,31 @@ class TestProviderLive(unittest.TestCase):
     def test_standing_instructions_are_read_by_tag_role_and_scope(self):
         """#72 on a real database: the statement that reads a session's
         standing instructions runs, and answers with the rows oracle_add
-        stored under both tags in that session's own scope, newest first.
+        stored under both tags in that session's own scope, last written
+        first, and with the number of such rows.
 
-        Three sessions write: the operator, a user and a second user. Each
-        stores rules with the tags "global" and "instruction" through
+        Three sessions write: the operator, a user and a second user. They
+        store rows with the tags "global" and "instruction" through
         oracle_add; the operator also stores rows with one tag or none, and
         rows of every other kind that carry both tags (a skill row, a chunk,
         a turn row, a session row, a memory-mirror row, a skill-use row).
-        The operator is answered with its own rules and none of the other
-        rows, a user with its own rule and nothing of the operator's, and a
-        session without scoping with the rules of all three. A rule whose
-        text oracle_update changed moves to the front; a row that only
-        gained its tags keeps its place. The section of the system prompt
-        shows the same rows in the same order, escaped, under the id the
+        The operator is answered with its own rows and none of the others,
+        a user with its own rule and nothing of the operator's, and a
+        session without scoping with the rows of all three.
+
+        The order is by when a row was written: a rule whose text
+        oracle_update changed afterwards, so that it was embedded later than
+        the rows written after it, keeps its place, and so does a row that
+        only gained its tags.
+
+        A row is shown whole or not at all. The text of a row of 2,000
+        characters is not fetched; a row of 500 characters is fetched and
+        left out; a row of exactly 400 characters is shown, and so is one of
+        400 characters that lie outside the Basic Multilingual Plane, which
+        a database may count as two each. The section ends with the number
+        of rows it does not show, and a scope whose only tagged row is too
+        long gets the heading and that line. The section of the system
+        prompt shows the rows in the same order, escaped, under the id the
         caller chose.
 
         A memory scope needs a column the configured table may not have, so
@@ -840,13 +852,23 @@ class TestProviderLive(unittest.TestCase):
         def text(what):
             return f"The harbor relay {marker}: {what}."
 
-        def rules(provider):
-            """What the statement answers, as (id as the caller sees it, text)."""
-            return [(provider._show_id(mid), body) for mid, body in provider._standing_rows() if marker in body]
+        def record(what, length):
+            """A text of *length* characters that carries the marker."""
+            return (text(what) + " ").ljust(length, "r")
+
+        def answer(provider):
+            """What the statement answers: the rows as (id as the caller sees
+            it, text) in its order, and the number of rows that match. The
+            text of a row that is too long to be looked at is ""."""
+            rows, tagged = provider._standing_rows()
+            return [(provider._show_id(mid), body) for mid, body in rows], tagged
 
         def section(provider):
             return [line for line in provider.system_prompt_block().splitlines()
                     if line.startswith("<instruction ") and marker in line]
+
+        def last_line(provider):
+            return provider.system_prompt_block().splitlines()[-1]
 
         try:
             with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
@@ -866,7 +888,7 @@ class TestProviderLive(unittest.TestCase):
                         scan.join(60)
                         self.assertFalse(scan.is_alive(), "a start-up scan did not finish")
 
-                # In the order of writing. The operator's rules:
+                # In the order of writing. The operator's rows:
                 late = add(operator, text("a note that gains its tags later"))
                 units = add(operator, text("answer in furlongs"), tags=both)
                 operator._insert(
@@ -877,9 +899,18 @@ class TestProviderLive(unittest.TestCase):
                 )
                 named = add(operator, text("the operator's rule under a chosen id"),
                             memory_id=f"rule:{marker}", tags=both)
-                # The two users' rules; the first under the id the operator chose too.
+                exact = add(operator, record("a rule of exactly four hundred characters", 400), tags=both)
+                ships = f"{marker} " + "\U0001F6A2" * (400 - len(marker) - 1)
+                self.assertEqual((len(ships), len(ships.encode("utf-16-le")) // 2), (400, 787))
+                operator._insert(
+                    memory_id=f"fact_{marker}_ships", session_id=sessions["operator"], role="fact",
+                    content=ships, target="memory", metadata={"kind": "tool", "tags": both}, embed=False,
+                )
+                medium = add(operator, record("the record of a decision, fetched and left out", 500), tags=both)
+                long = add(operator, record("a long record, whose text stays in the database", 2000), tags=both)
+                # The first user's rule, under the id the operator chose too; the second user has a record only.
                 mine = add(user, text("the first user's rule"), memory_id=f"rule:{marker}", tags=both)
-                theirs = add(other, text("the second user's rule"), tags=both)
+                theirs = add(other, record("the second user's long record", 900), tags=both)
                 self.assertEqual((named, mine), (f"rule:{marker}", f"rule:{marker}"))
                 # Rows that are not standing instructions.
                 add(operator, text("a fact without a tag"))
@@ -904,40 +935,64 @@ class TestProviderLive(unittest.TestCase):
                     content=text("a chunk of the first user that carries both tags"), target="memory",
                     metadata={"kind": "chunk", "tags": both}, embed=False,
                 )
-                # A changed text moves a rule to the front; tags alone do not move a row.
+                # Last of all: the second row written gets a new text, so it is the
+                # row embedded last, and the first row written gets its tags.
                 for change in ({"memory_id": units, "content": text("answer in metric units")},
                                {"memory_id": late, "tags": both}):
                     self.assertEqual(tool(operator, "oracle_update", **change).get("result"), "updated", change)
+                with admin.cursor() as cur:
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} o WHERE o.memory_id = :changed AND EXISTS ("  # nosec B608
+                        f"SELECT 1 FROM {table} n WHERE n.created_at > o.created_at "
+                        "AND n.embedding_updated_at < o.embedding_updated_at)",
+                        {"changed": units},
+                    )
+                    self.assertEqual(cur.fetchone()[0], 1, "no row was written later and embedded earlier")
 
                 changed = (units, text("answer in metric units"))
                 chosen = (f"rule:{marker}", text("the operator's rule under a chosen id"))
                 old = (f"fact_{marker}_old", text("use <b>plain</b> words & short sentences"))
                 tagged_later = (late, text("a note that gains its tags later"))
+                fits = (exact, record("a rule of exactly four hundred characters", 400))
+                double = (f"fact_{marker}_ships", ships)
+                fetched = (medium, record("the record of a decision, fetched and left out", 500))
                 first_user = (f"rule:{marker}", text("the first user's rule"))
-                second_user = (theirs, text("the second user's rule"))
 
-                self.assertEqual(rules(operator), [changed, chosen, old, tagged_later])
-                self.assertEqual(rules(user), [first_user])
-                self.assertEqual(rules(other), [second_user])
+                # Last written first; the changed rule is where it was written.
+                # Then the row whose text is not fetched.
+                written = [fetched, double, fits, chosen, old, changed, tagged_later]
+                self.assertEqual(answer(operator), (written + [(long, "")], 8))
+                self.assertEqual(answer(user), ([first_user], 1))
+                self.assertEqual(answer(other), ([(theirs, "")], 1))
                 # Without scoping there is one scope; the user's row shows the id it is stored under.
                 stored = user._store_id(f"rule:{marker}")
                 self.assertNotEqual(stored, f"rule:{marker}")
                 self.assertEqual(
-                    rules(unscoped),
-                    [changed, second_user, (stored, first_user[1]), chosen, old, tagged_later],
-                )
+                    answer(unscoped), ([(stored, first_user[1])] + written + [(theirs, ""), (long, "")], 10))
 
-                # The section a session receives: the same rows, escaped.
+                # The section a session receives: the rows that fit, escaped.
                 escaped = text("use &lt;b&gt;plain&lt;/b&gt; words &amp; short sentences")
                 self.assertEqual(section(operator), [
-                    f'<instruction id="{units}">{changed[1]}</instruction>',
+                    f'<instruction id="fact_{marker}_ships">{ships}</instruction>',
+                    f'<instruction id="{exact}">{fits[1]}</instruction>',
                     f'<instruction id="rule:{marker}">{chosen[1]}</instruction>',
                     f'<instruction id="fact_{marker}_old">{escaped}</instruction>',
+                    f'<instruction id="{units}">{changed[1]}</instruction>',
                     f'<instruction id="{late}">{tagged_later[1]}</instruction>',
                 ])
+                self.assertEqual(last_line(operator), plugin._standing_more(2))
+                # Every row of the user is shown: no line after it.
                 self.assertEqual(section(user), [f'<instruction id="rule:{marker}">{first_user[1]}</instruction>'])
+                self.assertEqual(last_line(user), section(user)[0])
                 for provider in (operator, user):
                     self.assertIn(plugin._STANDING_HEADING, provider.system_prompt_block())
+                # The second user's only tagged row is too long: the heading and the line.
+                self.assertEqual(section(other), [])
+                self.assertTrue(
+                    other.system_prompt_block().endswith(
+                        "\n\n" + plugin._STANDING_HEADING + "\n" + plugin._standing_more(1)),
+                    other.system_prompt_block()[-400:],
+                )
         finally:
             for provider in providers.values():
                 if provider._pool is not None:

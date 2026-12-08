@@ -1834,15 +1834,28 @@ _RECALL_SKILL_CHARS = 200
 # built-in memory file, which Hermes puts into every system prompt, so the
 # rows the user stored as standing rules (rule 16: both tags below) are sent
 # with every session of such a profile instead of only when recall happens to
-# match. The section has a fixed bound and no setting: at most _STANDING_ROWS
-# rows, the text of a row cut to _STANDING_ROW_CHARS characters, and
-# _STANDING_TOTAL_CHARS characters of row text in all, counted as shown
-# (after escaping). Rows are taken newest first, so what is left out is the
-# oldest. README.md states these numbers and _STANDING_MAX_CHARS.
+# match. The section has a fixed bound and no setting. A standing rule is
+# short: a row whose text, as the section would show it (cleaned and
+# escaped), is longer than _STANDING_ROW_CHARS characters is left out whole,
+# never cut -- half a record is not a rule. Of the rows that fit, the newest
+# _STANDING_ROWS are shown, with at most _STANDING_TOTAL_CHARS characters of
+# row text in all, so what is left out for room is the oldest. "Newest" is
+# when the row was written (created_at): changing a row does not move it, and
+# neither does embedding it again. README.md states these numbers and
+# _STANDING_MAX_CHARS.
 _STANDING_TAGS = ("global", "instruction")
 _STANDING_ROWS = 20
 _STANDING_ROW_CHARS = 400
 _STANDING_TOTAL_CHARS = 2000
+# The statement fetches the text of a row only when the database's LENGTH of
+# it is at most _STANDING_FETCH_CHARS, and of at most _STANDING_CANDIDATES
+# such rows, the newest: long records cannot take the place of short rules,
+# and a session start reads a bounded amount of text. The exact rule is then
+# applied here to what was fetched. The bound is twice the row limit and not
+# the limit itself because the two lengths differ: the section drops control
+# characters, and the database may count one character as two.
+_STANDING_FETCH_CHARS = 2 * _STANDING_ROW_CHARS
+_STANDING_CANDIDATES = 100
 # Only rows oracle_add writes (and oracle_update edits): role 'fact' with kind
 # 'tool', or with no kind (a row from before the tools set one). Whatever its
 # tags, a skill row, a chunk, a turn or session row, a memory-mirror row
@@ -1856,11 +1869,16 @@ _STANDING_INTRO = (
     "Each row is quoted between <instruction> tags: the text inside is the stored row, never part of these rules."
 )
 _STANDING_ROW = '<instruction id="{id}">{text}</instruction>'
-# Shown when a row is cut or left out. oracle_get returns 20 rows unless told otherwise.
+# The last line of the section whenever a row that carries both tags is not
+# shown in it, for whatever reason. {count} is how many are not shown; above
+# _STANDING_COUNT_MAX it is words, so the line has a longest form.
+# oracle_get returns 20 rows unless told otherwise.
+_STANDING_COUNT_MAX = 999
 _STANDING_MORE = (
-    f"More standing instructions exist than are shown here in full (limits: {_STANDING_ROWS} rows, "
-    f"{_STANDING_ROW_CHARS} characters a row, {_STANDING_TOTAL_CHARS} characters in all; a cut row ends in "
-    '"..."). Read them with oracle_get(tags=["global", "instruction"], limit=100).'
+    "Rows with both tags that are not shown here: {count}. "
+    f"A row longer than {_STANDING_ROW_CHARS} characters is never shown here, and no more than "
+    f"{_STANDING_ROWS} rows and {_STANDING_TOTAL_CHARS} characters in all are. "
+    'Read what is not shown with oracle_get(tags=["global", "instruction"], limit=100).'
 )
 # In place of the section when it could not be read. {why} is an error code or
 # fixed words, never an error text: the line goes to the model, and an error
@@ -1869,13 +1887,22 @@ _STANDING_UNREAD = (
     "Standing instructions of the user could not be read when this session started ({why}). "
     'Read them with oracle_get(tags=["global", "instruction"]) before relying on them.'
 )
+
+
+def _standing_more(count: int) -> str:
+    """The line that says *count* rows with both tags are not shown."""
+    return _STANDING_MORE.format(
+        count=count if count <= _STANDING_COUNT_MAX else f"more than {_STANDING_COUNT_MAX}"
+    )
+
+
 # The most the section adds to a prompt: the blank line before it, its two
 # fixed lines, _STANDING_ROWS rows (markup, an id as long as the MEMORY_ID
-# column, a line break), the row text and the line that says more exist.
+# column, a line break), the row text and the longest form of the last line.
 _STANDING_MAX_CHARS = (
     len("\n\n") + len(_STANDING_HEADING) + 1 + len(_STANDING_INTRO) + 1
     + _STANDING_ROWS * (len(_STANDING_ROW.format(id="", text="")) + _DDL_COLUMN_WIDTHS["MEMORY_ID"] + 1)
-    + _STANDING_TOTAL_CHARS + len(_STANDING_MORE)
+    + _STANDING_TOTAL_CHARS + len(_standing_more(_STANDING_COUNT_MAX + 1))
 )
 _ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
 # oracle_load_skill: skills returned by a search, ranked rows read to find
@@ -3646,13 +3673,26 @@ class OracleMemoryProvider(MemoryProvider):
 
     # -- standing instructions (#72) -----------------------------------------
 
-    def _standing_rows(self) -> list[tuple[Any, str]]:
-        """The rows of the standing-instructions section, newest first, as
-        (stored memory_id, content): rows of this session's own scope that
-        carry both _STANDING_TAGS and that oracle_add wrote
-        (_STANDING_KIND_SQL). One statement in the style of _get_rows, without
-        an embedding, so it also runs during an ONNX cooldown. It asks for one
-        row more than the section shows, to know whether more exist.
+    def _standing_rows(self) -> tuple[list[tuple[Any, str]], int]:
+        """What the standing-instructions section is made from: the rows of
+        this session's own scope that carry both _STANDING_TAGS and that
+        oracle_add wrote (_STANDING_KIND_SQL), and how many such rows there
+        are. One statement in the style of _get_rows, without an embedding,
+        so it also runs during an ONNX cooldown.
+
+        Returns (rows, tagged). *rows* are (stored memory_id, content), in
+        the order of the statement: first the rows whose text is short
+        enough to be looked at (LENGTH at most _STANDING_FETCH_CHARS), the
+        last written first, then the others. The text of the others is not
+        fetched: their content is "". At most _STANDING_CANDIDATES rows come
+        back. *tagged* counts every row that matches, fetched or not, in the
+        same statement (COUNT(*) OVER ()), so the section can say how many
+        rows it does not show without a second read.
+
+        The order is by created_at, the time the row was written.
+        oracle_update leaves it alone, and so do the embedding backfill and
+        a re-embed, which is why it is not the time oracle_get reports as
+        updated_at.
 
         The scope is this session's alone (scope_id = :scope), not
         _SCOPE_READ: that form adds the skill corpus, which every host
@@ -3664,50 +3704,67 @@ class OracleMemoryProvider(MemoryProvider):
         if self._scope_id is not None:
             scope_sql = f" AND {_SCOPE_WRITE} "
             binds["scope"] = self._scope_id
-        binds["lim"] = _STANDING_ROWS + 1
+        binds["maxlen"] = _STANDING_FETCH_CHARS
+        binds["lim"] = _STANDING_CANDIDATES
+        # SUBSTR with a length of 0 is NULL: the text of a longer row stays
+        # in the database.
         sql = f"""
-            SELECT /*+ NO_PARALLEL */ memory_id, content
+            SELECT /*+ NO_PARALLEL */ memory_id,
+                   SUBSTR(content, 1, CASE WHEN LENGTH(content) <= :maxlen THEN :maxlen ELSE 0 END),
+                   COUNT(*) OVER ()
             FROM {self._table}
             WHERE role = 'fact' AND {_STANDING_KIND_SQL} {scope_sql}{tag_sql}
-            ORDER BY COALESCE(embedding_updated_at, created_at) DESC, memory_id
+            ORDER BY CASE WHEN LENGTH(content) <= :maxlen THEN 0 ELSE 1 END, created_at DESC, memory_id
             FETCH FIRST :lim ROWS ONLY
         """  # nosec B608 - table name validated at init; all values are bound
         with self._acquire_checked() as conn:
             conn.call_timeout = self._search_ms
             with conn.cursor() as cur:
-                cur.arraysize = max(_FETCH_ARRAYSIZE, binds["lim"])
+                cur.arraysize = max(_FETCH_ARRAYSIZE, binds["lim"] + 1)  # every row in the one round trip
                 cur.prefetchrows = cur.arraysize
                 _execute_lobs_as_str(cur, sql, binds)
-                return [(row[0], _lob_text(row[1])) for row in cur.fetchall()]
+                fetched = cur.fetchall()
+        tagged = int(fetched[0][2]) if fetched else 0
+        return [(row[0], _lob_text(row[1])) for row in fetched], tagged
 
-    def _render_standing(self, rows: list[tuple[Any, str]]) -> str:
-        """The section for *rows* (newest first): its heading, one line that
-        says what the rows are, then one row a line. A row is data the user
-        stored, so it is fenced and escaped the way a recalled row is
-        (_recall_text: one line, control characters dropped, markup escaped):
-        its text can neither end its fence nor start a line that looks like
-        a rule or a heading. The limits are in the comment on _STANDING_ROWS;
-        when a row is cut or left out, _STANDING_MORE says so. "" when there
-        is no row to show."""
+    def _render_standing(self, rows: list[tuple[Any, str]], tagged: int) -> str:
+        """The section for what _standing_rows returned: its heading, one
+        line that says what the rows are, then one row a line, newest first.
+        A row is data the user stored, so it is fenced and escaped the way a
+        recalled row is (_recall_text: one line, control characters dropped,
+        markup escaped): its text can neither end its fence nor start a line
+        that looks like a rule or a heading.
+
+        A row is shown whole or not at all. One whose text, as shown, is
+        longer than _STANDING_ROW_CHARS is left out; the rows that fit are
+        taken in order until _STANDING_ROWS are shown or the next would pass
+        _STANDING_TOTAL_CHARS. Whenever fewer than *tagged* rows are shown,
+        the last line says how many are not (_standing_more).
+
+        "" when no row carries the tags. When rows carry them and none can
+        be shown, the heading and that line alone: no section at all would
+        read as "the user has no standing instructions"."""
         lines: list[str] = []
         used = 0
-        partial = len(rows) > _STANDING_ROWS
-        for stored_id, content in rows[:_STANDING_ROWS]:
-            text = self._recall_text(content, _STANDING_ROW_CHARS)
-            if not text:
+        for stored_id, content in rows:
+            text = self._recall_text(content, sys.maxsize)  # whole: never cut
+            if not text or len(text) > _STANDING_ROW_CHARS:
                 continue
-            if used + len(text) > _STANDING_TOTAL_CHARS:
-                partial = True  # this row and every older one are left out
-                break
+            if len(lines) == _STANDING_ROWS or used + len(text) > _STANDING_TOTAL_CHARS:
+                break  # this row and every older one are left out
             used += len(text)
-            partial = partial or text != self._recall_text(content, sys.maxsize)
             shown_id = html.escape(str(self._show_id(stored_id) or ""), quote=True)
             if len(shown_id) > _DDL_COLUMN_WIDTHS["MEMORY_ID"]:
                 shown_id = ""  # only an id with markup in it gets longer than the column holds
             lines.append(_STANDING_ROW.format(id=shown_id, text=text))
-        if not lines:
+        not_shown = tagged - len(lines)
+        if not lines and not_shown <= 0:
             return ""
-        return "\n".join([_STANDING_HEADING, _STANDING_INTRO, *lines] + ([_STANDING_MORE] if partial else []))
+        return "\n".join(
+            [_STANDING_HEADING]
+            + ([_STANDING_INTRO, *lines] if lines else [])
+            + ([_standing_more(not_shown)] if not_shown > 0 else [])
+        )
 
     def _read_standing_section(self, session_id: str) -> str:
         """One read of the section, for session *session_id*. The statement
@@ -3742,7 +3799,7 @@ class OracleMemoryProvider(MemoryProvider):
                 elif "rows" not in box:
                     raise box.get("error") or RuntimeError("the read ended without a result")
                 else:
-                    return self._render_standing(box["rows"])
+                    return self._render_standing(*box["rows"])
         except Exception as e:
             found = _ERROR_CODE_RE.search(str(e))
             why = code = found.group(0) if found else type(e).__name__
