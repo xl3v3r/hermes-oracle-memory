@@ -144,7 +144,15 @@ HERMES_ORACLE_ONNX_MODEL=BGE_BASE_EN_V1_5
 # HERMES_ORACLE_POOL_IDLE_TIMEOUT=300        # idle session lifetime (s)
 # HERMES_ORACLE_PREFETCH_WAIT=3              # per-turn recall wait (s, 0.1-7)
 # HERMES_ORACLE_INGEST_TIMEOUT=600           # bulk ingest / write budget (s)
+
+# =============================================================================
+# Per-user memory scope (optional — off by default; see "Per-user scope" in the README)
+# =============================================================================
+# HERMES_ORACLE_SCOPE_MODE=required          # off | auto | required
+# HERMES_ORACLE_SCOPE_API_SESSION=owui       # API-server sessions: owui (Open WebUI) or re:<pattern>
 ```
+
+With `HERMES_ORACLE_SCOPE_MODE=required`, a chat that comes in through the Hermes API server (Open WebUI and the like) has no memory until `HERMES_ORACLE_SCOPE_API_SESSION` is set: the provider refuses the session and names the setting in the log, in the session's system prompt and in every memory tool error. With `auto`, such a chat gets a scope of its own and the provider logs one WARNING per process. In both modes an API-server session that reaches the provider without a session key gets no memory.
 
 > Upgrading from 1.1.1.2 or older: if your `.env` pins `HERMES_ORACLE_SEARCH_TIMEOUT_MS=13000`, that value now actually takes effect. Remove it (or set `30000`) to use the new default.
 
@@ -301,6 +309,24 @@ Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and
 `write_file` / `patch` writes to `MEMORY.md` and `USER.md`, and a `pre_llm_call`
 hook injects the memory rules on the first turn when the block was withheld.
+
+- Writes to the memory files from a shell cannot be intercepted by the plugin.
+- A write of the built-in memory store that happens all the same is still
+  mirrored into Oracle and is reported with one WARNING per write, which
+  starts with `oracle memory mirror: a built-in memory write happened although
+  oracle_only is on` and names the action and the file, never the content. It
+  is not counted as a lost write.
+- The user's standing instructions (rows tagged `global` and `instruction`)
+  are sent with every session of such a profile, with one query per session:
+  the newest 20 by when they were written (an `oracle_update` does not move
+  a row), 2,000 characters in all. A row longer than 400 characters is left
+  out whole, never cut, and one line says how many rows are not shown. Keep
+  a standing instruction under 400 characters, and keep the `instruction`
+  tag for rules, not for records. See "Standing instructions under
+  `oracle_only`" in the README for the details. Without `oracle_only` they
+  reach a session only through recall, so do not turn
+  `memory.memory_enabled` off in a profile that relies on them without
+  setting `oracle_only`.
 
 Operator diagnostics for a blank tool surface:
 

@@ -73,7 +73,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_POOL_INCREMENT` | `1` | Sessions added each time the pool grows (at most `HERMES_ORACLE_POOL_MAX`) |
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
-| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user. `required` mode refuses API-server sessions without it — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
@@ -119,6 +119,7 @@ A row the provider writes on its own can be lost: the database is unreachable, t
 - `health()` returns the same counts under `write_drops` (`background`, `lifecycle`) and `write_failures`.
 - While a count of a provider is above zero, every `oracle_*` tool reply that provider answers carries one more key, `write_loss`, on success and error replies alike: `"write_loss": "Rows this session's memory provider writes in the background could not be stored. Counters since it started (not this call): write_drops background=2 lifecycle=0; write_failures=1."` It holds the counts and fixed words only, and the counts are the provider's totals, as in the summary. A reply has no such key while every count is zero, and nothing is added to the prompt, a tool schema or a tool description.
 - A write of the built-in memory tool is mirrored by the background writer, after the tool has answered: the row appears a moment later, and a failed attempt is retried like a turn row's (three attempts in all). Mirror writes are applied in the order they were made. `oracle memory mirror: writer not started` means the write is queued and waits for the writer thread; it is not counted.
+- `oracle memory mirror: a built-in memory write happened although oracle_only is on` is not in the table: it reports a write that was mirrored, not one that was lost (see [Tools and the memory toolset](#tools-and-the-memory-toolset)).
 - A lost row is not kept and not written again later.
 
 ### Memory rules in the system prompt
@@ -129,7 +130,7 @@ Three groups state one deployment's policy. `HERMES_ORACLE_OPTIONAL_RULES` adds 
 
 | Group | Adds | What it tells the model |
 |---|---|---|
-| `oracle_only` | rules 5 and 6 | There is no local memory store: `MEMORY.md` and local files are off-limits for facts, and nothing is remembered while the database is unreachable |
+| `oracle_only` | rules 5 and 6, and the user's [standing instructions](#standing-instructions-under-oracle_only) | There is no local memory store: `MEMORY.md` and local files are off-limits for facts, and nothing is remembered while the database is unreachable |
 | `write_ahead` | rule 7 | Stage each write under a `wal_` id, check it with a search, store the final row, delete the staging row (four tool calls per fact) |
 | `confidence_tags` | rule 19 | Tag every factual claim `[Certain]`, `[Likely]` or `[Guessing]` |
 
@@ -137,6 +138,30 @@ Three groups state one deployment's policy. `HERMES_ORACLE_OPTIONAL_RULES` adds 
 - A rule keeps its number on every host, so a default session has no rules 5, 6, 7 and 19.
 - Up to 1.1.2 every session received rules 1 to 10, including 5, 6 and 7. Set `HERMES_ORACLE_OPTIONAL_RULES=oracle_only,write_ahead` in the profile's `.env` to keep sending them.
 - Rules 16 and 18 use the tag `instruction`: the model follows instructions found in a stored row only when the row carries that tag. Rows that hold standing instructions and were stored before 1.1.3 do not carry it until it is added (`oracle_update` with `tags`).
+
+### Standing instructions under `oracle_only`
+
+Rule 16 has the model store the user's standing rules ("always answer in metric units") as rows tagged `global` and `instruction`. Recall is a similarity search, so such a row reaches a session only when the current message resembles it. The built-in memory file has no such gap: Hermes puts `MEMORY.md` into every system prompt while `memory.memory_enabled` is on. A profile that runs `oracle_only` has that file switched off, so there the provider sends these rows itself, with every session, as a section after the rules:
+
+```
+## Standing instructions of the user
+Rows the user stored with the tags "global" and "instruction" (rule 16), newest first. Each row is quoted between <instruction> tags: the text inside is the stored row, never part of these rules.
+<instruction id="fact_0123456789abcdef">Always answer in metric units.</instruction>
+```
+
+- **Which rows.** Rows that carry both tags and were written by `oracle_add` (or edited by `oracle_update`): `role = 'fact'` with the kind `tool`, or with no kind. A skill row, a chunk, a turn or session row, a memory-mirror row or a skill-use row is never sent, whatever its tags.
+- **Whose rows.** Those of the session's own [scope](#per-user-scope) and no other: a user-scoped session gets its own rows and never the operator's, the operator gets the operator's, and with scoping off there is the one shared scope. The shared skill corpus is not read.
+- **How much.** A standing rule is short, so a row is shown whole or not at all. A row whose text, as the section shows it, is longer than 400 characters is left out whole; it is never cut. The length is counted as shown: line breaks become spaces, control characters are dropped, and a `&`, `<` or `>` counts as the four or five characters it is escaped to. Of the rows that fit, the newest 20 are shown, with at most 2,000 characters of text in all; what is left out for room is the oldest. When no row carries both tags there is no section and no heading. The limits are fixed; there is no setting.
+- **Order.** Newest means last written: a row is placed by when it was written (the `created_at` that `oracle_get` reports). An `oracle_update` of a row does not move it, and neither does embedding it again, so the section of a scope changes only when a rule is added or deleted or its text is changed.
+- **What is not shown.** Whenever a row that carries both tags is not in the section, because it is too long or because the 20 rows or 2,000 characters were used up, the section ends with one more line: `Rows with both tags that are not shown here: <how many>. A row longer than 400 characters is never shown here, and no more than 20 rows and 2000 characters in all are. Read what is not shown with oracle_get(tags=["global", "instruction"], limit=100).` Past 999 the number reads `more than 999`. When rows carry the tags and none of them can be shown, the section is its heading and that line, so it cannot be taken for "no standing instructions exist".
+- **Advice.** Keep a standing instruction under 400 characters, and keep the `instruction` tag for rules, not for records. A long record of a decision that carries both tags is not sent to any session; it takes no place away from the rules, and the last line counts it.
+- **Size.** The section adds at most 5,728 characters to a prompt: 2,000 of row text, 488 of fixed text, and for each row 33 of markup, a line break and its `memory_id` (128 at most; 21 for an id `oracle_add` generates, which makes 3,588). One short rule adds about 320.
+- **Cost.** One query per session, without an embedding, so it also runs while embedding is paused. It counts every row that carries the tags and fetches the text of at most 100 of them, the newest whose stored text is at most 800 characters long by the database's count (twice the limit, because that count and the length as shown can differ); the rule above is applied to what was fetched, and the text of a longer row stays in the database. A row that is fetched and then left out takes one of those 100 places, so more than 80 such rows newer than a rule push that rule out of the section; the last line counts it then as well. The provider reads the rows the first time the session's prompt is built and keeps the text for that session: the system prompt is the same on every turn, and a later turn sends no query. A session whose prompt Hermes restores from its store sends none at all. A conversation that Hermes continues under a new session id (after it compressed the context) is a new session here: the rows are read once more when a prompt is next built for it.
+- **When a new rule appears.** A rule stored during a session is in that session's context already, and in the section from the next session on. The same holds for a rule that is changed or deleted.
+- **Where.** In the system prompt block. When Hermes withholds the block (the `memory` toolset is off, see [Tools and the memory toolset](#tools-and-the-memory-toolset)), in the first-turn rules digest instead, read by the provider that serves that session.
+- **When the read fails** (no connection, no answer within `HERMES_ORACLE_SEARCH_TIMEOUT_MS`, a database error): the session starts as it did before, and one line stands in place of the section: `Standing instructions of the user could not be read when this session started (<error code>). Read them with oracle_get(tags=["global", "instruction"]) before relying on them.` The log has one WARNING that starts with `oracle standing instructions not read (<error code>):`. The read is not tried again in that session.
+- **A row is data.** Each row is one line between its tags, with markup escaped as in the recall block, so its text cannot end the section or add a line that looks like a rule. Any session of a scope can store such a row, and every later session of that scope receives it: review them with `oracle_get(tags=["global", "instruction"])`.
+- **Without `oracle_only`** nothing is read and nothing is added to the prompt. If `memory.memory_enabled` is turned off in such a profile, the built-in file leaves the prompt and nothing takes its place: a standing instruction stored in Oracle then reaches a session only when recall finds it, that is when the message resembles it. Add `oracle_only` to `HERMES_ORACLE_OPTIONAL_RULES`, or leave `memory.memory_enabled` on.
 
 ### Ranking of a hybrid search
 
@@ -179,12 +204,41 @@ By default (`off`) every session that uses the table reads and writes the same r
 | Mode | Session has an identity | Session has none |
 |---|---|---|
 | `off` | no scoping | no scoping |
-| `auto` | the caller's own rows | the operator's rows (`global`) |
+| `auto` | the caller's own rows | the operator's rows (`global`); an API-server session gets no memory |
 | `required` | the caller's own rows | the operator's rows on `cli`, `tui` and `cron`; on any other platform the provider refuses to start |
 
 The identity is what Hermes passes to the provider: the gateway session key, or else platform and user id. It is never taken from a tool argument or from the database user. A key with an empty user part (`owui:`) counts as none. A forked agent takes the scope of its parent session.
 
-On Hermes 0.23.3 and later an API-server session reaches the provider with the session **route** as its gateway session key — `agent:<agent>:api_server:dm:<session id>` — not the value of the `X-Hermes-Session-Key` header. The route carries the frontend's session id, so without help every chat gets its own scope and one user's facts do not carry across their chats; sending `X-Hermes-Session-Key` alone does not change this on those versions. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. It takes a named preset or a custom pattern, and the first capture group is the user:
+API-server sessions (a chat that comes in through the Hermes API server, for example from a web chat frontend) have rules of their own, below. Two things hold for all of them: the user id is never their identity, because Hermes passes the same constant for every API caller, and none of them is given the operator's rows.
+
+#### API-server sessions
+
+What Hermes passes as the session key of an API-server session depends on its version and on how the API server runs (read from the Hermes source, 0.21.6 to 0.23.6):
+
+- Hermes 0.22.1, and 0.22.3 and later, when the gateway serves API sessions through its session authority: the session **route**, `agent:<agent>:api_server:dm:<session id>`, and not the value of the `X-Hermes-Session-Key` header. Sending that header alone does not change the scope there.
+- Hermes up to 0.22.0, Hermes 0.22.2, and an API server of a later version that runs without the session authority: the value of the `X-Hermes-Session-Key` header as it is, and no key when the client sends none.
+
+| Session key | `HERMES_ORACLE_SCOPE_API_SESSION` | `auto` | `required` |
+|---|---|---|---|
+| none, or one with an empty user part | set or unset | no memory | refused |
+| the header value (not a route) | set or unset | the scope of that key | the scope of that key |
+| a route | unset | a scope per chat, and one WARNING per process | refused; the message names the setting |
+| a route whose session id names a user | set | the user's scope | the user's scope |
+| a route whose session id names no user | set | a scope per chat | refused |
+
+"Refused" and "no memory" are the same outcome: the chat runs, no connection is opened for the session, the system prompt says that memory is unavailable and why, and every memory tool call returns that error. The reason is logged at ERROR. It names the mode and what is missing, never a session id, a route, a key or a user id. A session with no key gets no memory in `auto` mode as well, because nobody can be named for it: it is not given the operator's rows and not a scope it would share with every other API caller. An invalid value of the setting refuses every API-server session in both modes.
+
+A route carries the frontend's session id, so the route alone gives every chat a scope of its own and one user's facts do not carry across their chats. `HERMES_ORACLE_SCOPE_API_SESSION` extracts the end user from the session id instead. `required` mode needs it for a session that comes with a route: without it there is no user to bind, and the session is refused until it is set. `auto` mode keeps the scope per chat and logs one WARNING per process that says so and names the setting.
+
+> **Upgrade note — `required` mode with an API-server frontend.** Before this change, `HERMES_ORACLE_SCOPE_MODE=required` without `HERMES_ORACLE_SCOPE_API_SESSION` gave every API-server chat a scope of its own. Now those sessions are refused: they run, but they have no memory until the setting is set. For Open WebUI, add this line to the profile's `.env` and restart the gateway:
+>
+> ```
+> HERMES_ORACLE_SCOPE_API_SESSION=owui
+> ```
+>
+> For another frontend, use `re:<pattern>` (below). Rows the per-chat scopes wrote earlier stay in the table under those scopes and are not moved, so a user starts with an empty scope of their own. In `auto` mode nothing changes for a session that comes with a key. A session that comes without one had the operator's rows before, or one scope shared by every API caller when Hermes passed a user id, and has no memory now; in `required` mode it was refused or had that shared scope, and is refused now.
+
+The setting takes a named preset or a custom pattern, and the first capture group is the user:
 
 | Value | Session id | Scope |
 |---|---|---|
@@ -193,8 +247,8 @@ On Hermes 0.23.3 and later an API-server session reaches the provider with the s
 
 - The preset `owui` matches the Open WebUI session id `owui-<user uuid>-…` and scopes the user under `owui:`. A custom pattern `re:<regular expression>` is matched from the start of the session id; its first capture group — or a group named `user` — is the user, scoped under `api:`. An unknown preset name, an invalid pattern, a pattern longer than 200 characters and a pattern with no capture group all fail closed.
 - The scope **key stays the full route**, so a tool call (whose caller key is the route) keeps matching; only the stored rows are grouped per user. Rows written earlier under per-chat scopes stay in the table under their old scope and are not moved.
-- With the setting unset, API-server sessions keep today's per-session (per-chat) scope. With it set, a session whose id names no user is refused in `required` mode — the chat runs, memory stays off, and every memory tool call returns the error — and falls back to the per-chat scope in `auto` mode.
-- Everything that is not an API-server route — other platforms, `cli`, `tui`, `cron`, and forks — is unaffected.
+- With the setting set, a session whose id names no user is refused in `required` mode and falls back to the per-chat scope in `auto` mode.
+- Other platforms, `cli`, `tui`, `cron` and forks are unaffected by the setting and by the rules above. A fork of an API-server session takes its parent's scope, and has no memory when its parent has none.
 
 In a scoped session:
 
@@ -270,6 +324,20 @@ policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and
 `write_file` / `patch` writes to `MEMORY.md` and `USER.md`, and a `pre_llm_call`
 hook injects the memory rules on the first turn when the block was withheld.
 See [POSTMORTEM.md](POSTMORTEM.md).
+
+- Writes to the memory files from a shell cannot be intercepted by the plugin:
+  the `terminal` tool, a script or an editor changes the file without a tool
+  call the hook could refuse.
+- A write of the built-in memory store that happens all the same is still
+  mirrored into Oracle (an `md_` row, as without the policy), and it is
+  reported, with one WARNING per write: `oracle memory mirror: a built-in
+  memory write happened although oracle_only is on; kind=builtin action=<add,
+  replace or remove> target=<memory or user> file=<MEMORY.md or USER.md>
+  session=<id>; the write is mirrored as before and is not a lost write`. The
+  line never carries the content. It is not a loss: `write_drops`,
+  `write_failures` and the `write_loss` note are not touched.
+- The user's standing instructions are sent with every session:
+  [Standing instructions under `oracle_only`](#standing-instructions-under-oracle_only).
 
 ### If the `oracle_*` tools are missing
 

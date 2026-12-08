@@ -174,7 +174,15 @@ class TestReferenceCounting(SharedPoolCase):
         writer.start()
         a._write_worker = writer
         real_join = writer.join
-        with patch.object(writer, "join", side_effect=lambda timeout=None: real_join(0.01)):
+        caller = threading.current_thread()
+
+        def join(timeout=None):
+            # Only the wait shutdown() makes on this thread is cut short. The
+            # deferred finisher joins the same writer from its own thread, and
+            # may get there before this block ends: it keeps its real budget.
+            return real_join(0.01 if threading.current_thread() is caller else timeout)
+
+        with patch.object(writer, "join", side_effect=join):
             a.shutdown()
         raw.close.assert_not_called()
         self.assertEqual(len(_registry()), 1)  # still handed out: a later provider joins it
