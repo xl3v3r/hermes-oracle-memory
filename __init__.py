@@ -3786,8 +3786,9 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _fail_closed(self, reason: str, *, log: bool = True) -> None:
         """No usable scope: this provider must not read or write. An earlier
-        pool of this instance is retired so no call can use it. *log* is
-        False for a caller that reports the reason itself."""
+        pool of this instance is retired so no call can use it, and none is
+        opened again before the next initialize() (_refused). *log* is False
+        for a caller that reports the reason itself."""
         self._init_error = reason
         self._refused = True
         if log:
@@ -7892,15 +7893,16 @@ class OracleMemoryProvider(MemoryProvider):
         re-read from secrets, never stored. The pool comes from the process-wide
         registry (#28): a live pool of the same configuration is joined, never
         duplicated. Returns True when the pool is usable afterwards; False when
-        there is no last configuration to revive or the database refuses the
-        connection.
+        there is no last configuration to revive, the database refuses the
+        connection, or the last initialize() refused the session (#97): a
+        refused instance is not a retired one.
 
         Only on_skill_lifecycle calls this, and never for a user-scoped
         provider (#66). A provider revived here is registered as live again
         and keeps its pool reference until the process ends: the agent that
         owned it is gone, so nothing calls its shutdown()."""
-        if self._no_memory:
-            return False  # refused for its platform: it opens no pool, whatever it was started with before
+        if self._refused:
+            return False  # refused: it opens no pool before the next initialize(), whatever it was started with
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:
