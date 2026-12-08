@@ -5167,8 +5167,36 @@ class OracleMemoryProvider(MemoryProvider):
         an INSERT that raised -- which may have been committed all the same
         -- the id is looked up first. The DELETE matches by content, so
         running it again removes nothing more. unit["step"] names the
-        statement at work, for the caller's report."""
+        statement at work, for the caller's report.
+
+        A replace -- a unit with both statements -- is one transaction (#87):
+        the INSERT and the DELETE run on one connection and are committed
+        together, so an attempt that fails leaves the previous mirror as it
+        was, and a ladder that ends leaves it as the only row. An attempt
+        after one that raised looks the id up first here too: when the row is
+        there, the commit went through and nothing is sent again. A commit
+        that raises is reported under the step of the last statement."""
         row = unit.get("insert")
+        if row is not None and unit.get("delete") is not None:
+            unit["step"] = "insert"
+            if unit.get("insert_tried") and self._memory_id_stored(row["memory_id"]):
+                return
+            unit["insert_tried"] = True
+            with self._acquire_checked() as conn:
+                try:
+                    pending = self._insert(**row, tx_conn=conn)
+                    unit["step"] = "delete"
+                    self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], tx_conn=conn)
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except Exception as rb_e:
+                        logger.debug("oracle memory mirror rollback failed: %s", rb_e)
+                    raise
+            for mid, text in pending or []:
+                self._queue_embed_backfill(mid, text)
+            return
         if row is not None and not unit.get("inserted"):
             unit["step"] = "insert"
             if not (unit.get("insert_tried") and self._memory_id_stored(row["memory_id"])):
@@ -5696,10 +5724,17 @@ class OracleMemoryProvider(MemoryProvider):
         embed: bool = True,
         agent_id: str | None = None,
         age_secs: float | None = None,
-    ) -> None:
+        tx_conn: Any = None,
+    ) -> list[tuple[str, str]] | None:
         """Insert one row and commit. A duplicate memory_id raises the
         database error (ORA-00001) unchanged; a memory_id longer than the
         table's MEMORY_ID column raises _IdTooLong before any statement (#77).
+
+        With *tx_conn* the row is written on the caller's connection, inside
+        the caller's transaction, and nothing is committed (#87), as in
+        _insert_many: each statement goes through _exec_insert, and the
+        (memory_id, content) pairs written with a NULL embedding are returned
+        for the caller to queue with _queue_embed_backfill after its commit.
 
         agent_id and age_secs are for a kept row that is written again (#63,
         _replay_row): the agent the row was captured for instead of this
@@ -5719,6 +5754,9 @@ class OracleMemoryProvider(MemoryProvider):
         self._require_ids_fit([memory_id])
 
         def run(sql: str, binds_list: list[tuple[Any, ...]]) -> None:
+            if tx_conn is not None:
+                self._exec_insert(sql, binds_list, tx_conn)
+                return
             pool = self._pool
             if pool is None:
                 raise RuntimeError(self._init_error or "pool not initialized")
@@ -5744,6 +5782,8 @@ class OracleMemoryProvider(MemoryProvider):
         pending = self._insert_rows(
             [row], run, what="insert", row_columns=False, raise_duplicate=True, aged=aged,
         )
+        if tx_conn is not None:
+            return pending
         for mid, text in pending:
             self._queue_embed_backfill(mid, text)
 
@@ -7226,7 +7266,9 @@ class OracleMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.debug("oracle memory mirror: no report of a write under oracle_only: %s", e)
 
-    def _delete_memory_mirror(self, target: str, content: str, host: str | None = None) -> int:
+    def _delete_memory_mirror(
+        self, target: str, content: str, host: str | None = None, tx_conn: Any = None
+    ) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
         mirrored before 1.1.1.4 carry no host and match by agent id alone. The
         host is read from the row itself (JSON_QUERY wrapper), not from the
@@ -7234,7 +7276,9 @@ class OracleMemoryProvider(MemoryProvider):
         ago is found. The tag is the bare host id, shared by every profile of
         the host (#14), matching what on_memory_write stores; *host* is that
         id as on_memory_write read it, for a write that runs later on the
-        writer thread."""
+        writer thread. With *tx_conn* the statement runs on the caller's
+        connection, inside the caller's transaction, and is not committed
+        here (#87)."""
         sql = f"""
             DELETE /*+ NO_PARALLEL */ FROM {self._table}
             WHERE memory_id LIKE 'md\\_%' ESCAPE '\\'
@@ -7249,6 +7293,10 @@ class OracleMemoryProvider(MemoryProvider):
         if self._scope_id is not None:
             sql += f" AND {_SCOPE_WRITE}"
             binds["scope"] = self._scope_id
+        if tx_conn is not None:
+            with tx_conn.cursor() as cur:
+                cur.execute(sql, binds)
+                return cur.rowcount or 0
         with self._acquire_checked() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, binds)
