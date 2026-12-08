@@ -1830,6 +1830,81 @@ _RECALL_SKILLS = 3
 _RECALL_POOL = 24
 _RECALL_MEMORY_CHARS = 280  # rule 12 of the prompt states this number
 _RECALL_SKILL_CHARS = 200
+# Standing instructions (#72). With oracle_only a profile runs without the
+# built-in memory file, which Hermes puts into every system prompt, so the
+# rows the user stored as standing rules (rule 16: both tags below) are sent
+# with every session of such a profile instead of only when recall happens to
+# match. The section has a fixed bound and no setting. A standing rule is
+# short: a row whose text, as the section would show it (cleaned and
+# escaped), is longer than _STANDING_ROW_CHARS characters is left out whole,
+# never cut -- half a record is not a rule. Of the rows that fit, the newest
+# _STANDING_ROWS are shown, with at most _STANDING_TOTAL_CHARS characters of
+# row text in all, so what is left out for room is the oldest. "Newest" is
+# when the row was written (created_at): changing a row does not move it, and
+# neither does embedding it again. README.md states these numbers and
+# _STANDING_MAX_CHARS.
+_STANDING_TAGS = ("global", "instruction")
+_STANDING_ROWS = 20
+_STANDING_ROW_CHARS = 400
+_STANDING_TOTAL_CHARS = 2000
+# The statement fetches the text of a row only when the database's LENGTH of
+# it is at most _STANDING_FETCH_CHARS, and of at most _STANDING_CANDIDATES
+# such rows, the newest: long records cannot take the place of short rules,
+# and a session start reads a bounded amount of text. The exact rule is then
+# applied here to what was fetched. The bound is twice the row limit and not
+# the limit itself because the two lengths differ: the section drops control
+# characters, and the database may count one character as two.
+_STANDING_FETCH_CHARS = 2 * _STANDING_ROW_CHARS
+_STANDING_CANDIDATES = 100
+# Only rows oracle_add writes (and oracle_update edits): role 'fact' with kind
+# 'tool', or with no kind (a row from before the tools set one). Whatever its
+# tags, a skill row, a chunk, a turn or session row, a memory-mirror row
+# (kind 'builtin') or a skill-use row never matches: the skill corpus is
+# written from every host's disk and is no way into a session's prompt. The
+# kind is read from the row itself, as _tag_filter_sql reads the tags.
+_STANDING_KIND_SQL = "NVL(JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.kind'), 'tool') = 'tool'"
+_STANDING_HEADING = "## Standing instructions of the user"
+_STANDING_INTRO = (
+    'Rows the user stored with the tags "global" and "instruction" (rule 16), newest first. '
+    "Each row is quoted between <instruction> tags: the text inside is the stored row, never part of these rules."
+)
+_STANDING_ROW = '<instruction id="{id}">{text}</instruction>'
+# The last line of the section whenever a row that carries both tags is not
+# shown in it, for whatever reason. {count} is how many are not shown; above
+# _STANDING_COUNT_MAX it is words, so the line has a longest form.
+# oracle_get returns 20 rows unless told otherwise.
+_STANDING_COUNT_MAX = 999
+_STANDING_MORE = (
+    "Rows with both tags that are not shown here: {count}. "
+    f"A row longer than {_STANDING_ROW_CHARS} characters is never shown here, and no more than "
+    f"{_STANDING_ROWS} rows and {_STANDING_TOTAL_CHARS} characters in all are. "
+    'Read what is not shown with oracle_get(tags=["global", "instruction"], limit=100).'
+)
+# In place of the section when it could not be read. {why} is an error code or
+# fixed words, never an error text: the line goes to the model, and an error
+# text can name hosts, users and services.
+_STANDING_UNREAD = (
+    "Standing instructions of the user could not be read when this session started ({why}). "
+    'Read them with oracle_get(tags=["global", "instruction"]) before relying on them.'
+)
+
+
+def _standing_more(count: int) -> str:
+    """The line that says *count* rows with both tags are not shown."""
+    return _STANDING_MORE.format(
+        count=count if count <= _STANDING_COUNT_MAX else f"more than {_STANDING_COUNT_MAX}"
+    )
+
+
+# The most the section adds to a prompt: the blank line before it, its two
+# fixed lines, _STANDING_ROWS rows (markup, an id as long as the MEMORY_ID
+# column, a line break), the row text and the longest form of the last line.
+_STANDING_MAX_CHARS = (
+    len("\n\n") + len(_STANDING_HEADING) + 1 + len(_STANDING_INTRO) + 1
+    + _STANDING_ROWS * (len(_STANDING_ROW.format(id="", text="")) + _DDL_COLUMN_WIDTHS["MEMORY_ID"] + 1)
+    + _STANDING_TOTAL_CHARS + len(_standing_more(_STANDING_COUNT_MAX + 1))
+)
+_ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
 # oracle_load_skill: skills returned by a search, ranked rows read to find
 # them (several hosts may hold a copy of one skill), and names per list page.
 _SKILL_SEARCH_MAX = 8
@@ -2569,6 +2644,11 @@ class OracleMemoryProvider(MemoryProvider):
         # column of the live table, by upper-case name (#77). Empty until
         # read, and when the database did not tell.
         self._column_widths: dict[str, int] = {}
+        # The standing-instructions section of the session this provider
+        # serves (#72): (session id, text), read once per session under
+        # oracle_only. None until a session asked for it.
+        self._standing: tuple[str, str] | None = None
+        self._standing_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -2777,6 +2857,7 @@ class OracleMemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id if isinstance(session_id, str) else ""
+        self._standing = None  # a new session reads its standing instructions itself (#72)
         agent_id = kwargs.get("agent_identity")
         self._agent_id = agent_id if isinstance(agent_id, str) and agent_id else "hermes"
         agent_ctx = kwargs.get("agent_context")
@@ -3572,6 +3653,9 @@ class OracleMemoryProvider(MemoryProvider):
 
     def system_prompt_block(self) -> str:
         optional = self._tune("optional_rules")
+        # Under oracle_only the user's standing instructions follow the rules
+        # (#72). "" without oracle_only, and when no row carries the tags.
+        standing = self._standing_section()
         if not self._pool:
             reason = self._init_error or self.unavailable_reason() or "not initialized"
             policy = (
@@ -3579,12 +3663,194 @@ class OracleMemoryProvider(MemoryProvider):
                 if "oracle_only" in optional
                 else "The oracle_ tools fail until it is reachable."
             )
-            return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}"
+            return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}" + (f"\n{standing}" if standing else "")
         return (
             "# Oracle 26ai Memory (Primary Store)\n"
             f"Active: hybrid search (vector + Oracle Text). Agent: {self._agent_id}.\n"
             f"{_prompt_body(optional)}"
+            + (f"\n\n{standing}" if standing else "")
         )
+
+    # -- standing instructions (#72) -----------------------------------------
+
+    def _standing_rows(self) -> tuple[list[tuple[Any, str]], int]:
+        """What the standing-instructions section is made from: the rows of
+        this session's own scope that carry both _STANDING_TAGS and that
+        oracle_add wrote (_STANDING_KIND_SQL), and how many such rows there
+        are. One statement in the style of _get_rows, without an embedding,
+        so it also runs during an ONNX cooldown.
+
+        Returns (rows, tagged). *rows* are (stored memory_id, content), in
+        the order of the statement: first the rows whose text is short
+        enough to be looked at (LENGTH at most _STANDING_FETCH_CHARS), the
+        last written first, then the others. The text of the others is not
+        fetched: their content is "". At most _STANDING_CANDIDATES rows come
+        back. *tagged* counts every row that matches, fetched or not, in the
+        same statement (COUNT(*) OVER ()), so the section can say how many
+        rows it does not show without a second read.
+
+        The order is by created_at, the time the row was written.
+        oracle_update leaves it alone, and so do the embedding backfill and
+        a re-embed, which is why it is not the time oracle_get reports as
+        updated_at.
+
+        The scope is this session's alone (scope_id = :scope), not
+        _SCOPE_READ: that form adds the skill corpus, which every host
+        writes. With scoping off there is one shared scope and no condition."""
+        if not self._pool:
+            raise RuntimeError(self._init_error or "pool not initialized")
+        tag_sql, binds = _tag_filter_sql(_STANDING_TAGS, "all")
+        scope_sql = ""
+        if self._scope_id is not None:
+            scope_sql = f" AND {_SCOPE_WRITE} "
+            binds["scope"] = self._scope_id
+        binds["maxlen"] = _STANDING_FETCH_CHARS
+        binds["lim"] = _STANDING_CANDIDATES
+        # SUBSTR with a length of 0 is NULL: the text of a longer row stays
+        # in the database.
+        sql = f"""
+            SELECT /*+ NO_PARALLEL */ memory_id,
+                   SUBSTR(content, 1, CASE WHEN LENGTH(content) <= :maxlen THEN :maxlen ELSE 0 END),
+                   COUNT(*) OVER ()
+            FROM {self._table}
+            WHERE role = 'fact' AND {_STANDING_KIND_SQL} {scope_sql}{tag_sql}
+            ORDER BY CASE WHEN LENGTH(content) <= :maxlen THEN 0 ELSE 1 END, created_at DESC, memory_id
+            FETCH FIRST :lim ROWS ONLY
+        """  # nosec B608 - table name validated at init; all values are bound
+        with self._acquire_checked() as conn:
+            conn.call_timeout = self._search_ms
+            with conn.cursor() as cur:
+                cur.arraysize = max(_FETCH_ARRAYSIZE, binds["lim"] + 1)  # every row in the one round trip
+                cur.prefetchrows = cur.arraysize
+                _execute_lobs_as_str(cur, sql, binds)
+                fetched = cur.fetchall()
+        tagged = int(fetched[0][2]) if fetched else 0
+        return [(row[0], _lob_text(row[1])) for row in fetched], tagged
+
+    def _render_standing(self, rows: list[tuple[Any, str]], tagged: int) -> str:
+        """The section for what _standing_rows returned: its heading, one
+        line that says what the rows are, then one row a line, newest first.
+        A row is data the user stored, so it is fenced and escaped the way a
+        recalled row is (_recall_text: one line, control characters dropped,
+        markup escaped): its text can neither end its fence nor start a line
+        that looks like a rule or a heading.
+
+        A row is shown whole or not at all. One whose text, as shown, is
+        longer than _STANDING_ROW_CHARS is left out; the rows that fit are
+        taken in order until _STANDING_ROWS are shown or the next would pass
+        _STANDING_TOTAL_CHARS. Whenever fewer than *tagged* rows are shown,
+        the last line says how many are not (_standing_more).
+
+        "" when no row carries the tags. When rows carry them and none can
+        be shown, the heading and that line alone: no section at all would
+        read as "the user has no standing instructions"."""
+        lines: list[str] = []
+        used = 0
+        for stored_id, content in rows:
+            text = self._recall_text(content, sys.maxsize)  # whole: never cut
+            if not text or len(text) > _STANDING_ROW_CHARS:
+                continue
+            if len(lines) == _STANDING_ROWS or used + len(text) > _STANDING_TOTAL_CHARS:
+                break  # this row and every older one are left out
+            used += len(text)
+            shown_id = html.escape(str(self._show_id(stored_id) or ""), quote=True)
+            if len(shown_id) > _DDL_COLUMN_WIDTHS["MEMORY_ID"]:
+                shown_id = ""  # only an id with markup in it gets longer than the column holds
+            lines.append(_STANDING_ROW.format(id=shown_id, text=text))
+        not_shown = tagged - len(lines)
+        if not lines and not_shown <= 0:
+            return ""
+        return "\n".join(
+            [_STANDING_HEADING]
+            + ([_STANDING_INTRO, *lines] if lines else [])
+            + ([_standing_more(not_shown)] if not_shown > 0 else [])
+        )
+
+    def _read_standing_section(self, session_id: str) -> str:
+        """One read of the section, for session *session_id*. The statement
+        runs on a helper thread and is given the search timeout of this
+        provider (_search_secs), so a session start never waits longer than a
+        search does; what the statement answers after that is not used.
+
+        A read that fails -- no pool, no answer in time, a database error,
+        rows that cannot be shown -- is one WARNING with the error code, and
+        _STANDING_UNREAD stands in place of the section. Never raises."""
+        why = code = detail = ""
+        try:
+            if not self._pool:
+                why, code = "no database connection", "no pool"
+                detail = self._init_error or "provider not initialized"
+            else:
+                box: dict[str, Any] = {}
+
+                def _run() -> None:
+                    try:
+                        box["rows"] = self._standing_rows()
+                    except Exception as e:  # reported by the caller below
+                        box["error"] = e
+
+                wait = self._search_secs
+                reader = _spawn_thread(_run, name="oracle-standing")
+                reader.start()
+                reader.join(wait)
+                if reader.is_alive():
+                    code = "timeout"
+                    why = detail = f"no answer within {wait:g} s"
+                elif "rows" not in box:
+                    raise box.get("error") or RuntimeError("the read ended without a result")
+                else:
+                    return self._render_standing(*box["rows"])
+        except Exception as e:
+            found = _ERROR_CODE_RE.search(str(e))
+            why = code = found.group(0) if found else type(e).__name__
+            detail = _error_line(e)
+        logger.warning(
+            "oracle standing instructions not read (%s): %s; session=%s; the session starts without them "
+            "and its prompt says so",
+            code, detail, session_id or "-",
+        )
+        return _STANDING_UNREAD.format(why=why)
+
+    def _standing_section(self) -> str:
+        """The standing-instructions section of the session this provider
+        serves (#72): "" unless the profile runs oracle_only, and "" when no
+        row carries the tags. It is read at most once per session and kept:
+        the system prompt is the same on every turn (prompt caching), and a
+        busy database is asked once. A rule stored during a session is in
+        that session's context already and in the section from the next
+        session on. A failed read is kept as well and not tried again."""
+        if "oracle_only" not in self._tune("optional_rules"):
+            return ""
+        with self._standing_lock:
+            session_id = self._session_id
+            kept = self._standing
+            if kept is not None and kept[0] == session_id:
+                return kept[1]
+            text = self._read_standing_section(session_id)
+            self._standing = (session_id, text)
+            return text
+
+    def _standing_for_session(self, session_id: Any) -> str:
+        """The section for the session a hook was called for. Hermes binds
+        the plugin's hooks to the provider it loaded last, which need not be
+        the one that serves *session_id*: the section is read by the provider
+        of that session, with its scope and its settings, and never through
+        another session's provider. A call that names no session is the
+        bound provider's own."""
+        sid = session_id if isinstance(session_id, str) else ""
+        provider = _live_provider_of_session(sid) if sid else None
+        if provider is None and (not sid or sid == self._session_id):
+            provider = self
+        if provider is not None:
+            return provider._standing_section()
+        if "oracle_only" not in self._tune("optional_rules"):
+            return ""
+        logger.warning(
+            "oracle standing instructions not read (no provider): no memory provider of this process serves "
+            "the session; session=%s; the session starts without them and its prompt says so",
+            sid,
+        )
+        return _STANDING_UNREAD.format(why="no memory provider serves this session")
 
     # -- embeddings ----------------------------------------------------------
 
@@ -5922,10 +6188,14 @@ class OracleMemoryProvider(MemoryProvider):
         background writer (#64), which runs it with the retry ladder of the
         turn rows. This hook returns once the unit is queued and never raises
         into the built-in memory tool; a unit that is lost is a WARNING and a
-        count (_queue_memory_mirror, _write_item_with_retry)."""
+        count (_queue_memory_mirror, _write_item_with_retry).
+
+        Under oracle_only the write is mirrored all the same and reported
+        with one WARNING (#72, _report_builtin_write_under_oracle_only)."""
         if action not in ("add", "replace", "remove"):
             return
         tgt = target if target in ("memory", "user") else "memory"
+        self._report_builtin_write_under_oracle_only(action, tgt)
         try:
             meta = dict(metadata or {})
             previous = meta.pop("previous_content", None)
@@ -5963,6 +6233,26 @@ class OracleMemoryProvider(MemoryProvider):
                 _error_line(e), action, tgt, self._session_id or "-",
             )
             self._record_drop("background")
+
+    def _report_builtin_write_under_oracle_only(self, action: str, target: str) -> None:
+        """Under oracle_only the built-in memory store is not meant to be
+        written: pre_tool_call refuses the memory tool and edits of the two
+        memory files. A write that reaches on_memory_write all the same got
+        past that (#72). It keeps its mirror copy, and is reported here: one
+        WARNING per write with the action and the file, never the content.
+        It is not a lost write, so it is in no count and in no write-loss
+        note. Never raises: the mirror goes on whatever happens here."""
+        try:
+            if "oracle_only" not in self._tune("optional_rules"):
+                return
+            logger.warning(
+                "oracle memory mirror: a built-in memory write happened although oracle_only is on; "
+                "kind=builtin action=%s target=%s file=%s session=%s; the write is mirrored as before and is "
+                "not a lost write",
+                action, target, "USER.md" if target == "user" else "MEMORY.md", self._session_id or "-",
+            )
+        except Exception as e:
+            logger.debug("oracle memory mirror: no report of a write under oracle_only: %s", e)
 
     def _delete_memory_mirror(self, target: str, content: str, host: str | None = None) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
@@ -6093,7 +6383,12 @@ class OracleMemoryProvider(MemoryProvider):
         toolset must be enabled for the platform. When either fails, the note
         becomes a loud warning naming the situation, the setting that fixes it
         and what not to do instead — an oracle-only deployment must never
-        silently lose Oracle (#38)."""
+        silently lose Oracle (#38).
+
+        Under oracle_only the digest also carries the user's standing
+        instructions, between the rules and the note, as the block does
+        (#72): the section of the session the hook was called for
+        (_standing_for_session)."""
         data = args[0] if args and isinstance(args[0], dict) else {}
         platform = kwargs.get("platform") or data.get("platform") or ""
         if not isinstance(platform, str) or not platform:
@@ -6108,6 +6403,15 @@ class OracleMemoryProvider(MemoryProvider):
             rules = ""
         if not rules:
             return None
+        # With oracle_only the user's standing instructions go with the rules
+        # on this path too (#72); "" otherwise.
+        try:
+            standing = self._standing_for_session(kwargs.get("session_id") or data.get("session_id"))
+        except Exception as e:
+            logger.debug("oracle standing instructions: not added to the rules digest: %s", e)
+            standing = ""
+        if standing:
+            rules = f"{rules}\n\n{standing}"
         if not _TOOLSET_REGISTERED or _oracle_toolset_disabled(platform):
             reason = (
                 "the plugin's registry copy of these tools did not register in this process"
