@@ -934,6 +934,176 @@ class TestScope(_Home):
         self.assertEqual(p._pool.rows["turn_a"][1][-1], "global")
 
 
+class _DriverPool(_FakeDb):
+    """What the mocked driver hands out as its session pool."""
+    busy, max = 0, 6
+
+    def close(self, *args, **kwargs):
+        pass
+
+
+class TestScopeBound(_Home):
+    """Only a provider whose last initialize() bound a scope takes part in
+    the store (scoping off is one). An open pool alone is not enough: #97
+    describes a provider that was refused for its scope and has its pool
+    opened again without one. It has no scope and it is not "scoping off"."""
+
+    def setUp(self):
+        super().setUp()
+        self.secrets = {"OCI_DB_USER": "MEM", "OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low"}
+        get_secret = patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: self.secrets.get(k, d))
+        get_secret.start()
+        self.addCleanup(get_secret.stop)
+        oracle_plugin._reset_pool_registry()
+        self.addCleanup(oracle_plugin._reset_pool_registry)
+
+    def driver(self, *pools):
+        """Mock the driver: SessionPool hands out *pools* in order; no schema
+        work and no startup scan. Returns the SessionPool mock."""
+        for target, attribute, value in (
+            (oracle_plugin.OracleMemoryProvider, "_ensure_schema", lambda self: None),
+            (oracle_plugin.OracleMemoryProvider, "_start_backfill_scan", lambda self: None),
+        ):
+            patcher = patch.object(target, attribute, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("oracledb.SessionPool", side_effect=list(pools))
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def _waiting_without_a_scope(self):
+        keeper = self.provider(pool=False)
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            keeper._queue_background_insert(**_item(memory_id="turn_a"))
+        rows = _rows(self.home)
+        self.assertEqual([(r["memory_id"], r["scoped"], r["attempts"], r["claim_owner"]) for r in rows],
+                         [("turn_a", 0, 0, None)])
+        return rows
+
+    @staticmethod
+    def _claims(p):
+        """Record every claim this provider makes in the store (its own
+        only: another provider's writer thread is not counted)."""
+        claims, real_store = [], p._backlog_store
+
+        def store():
+            opened = real_store()
+            if opened is not None:
+                real_claim = opened.claim
+                opened.claim = lambda *a, **kw: (claims.append(a), real_claim(*a, **kw))[1]
+            return opened
+
+        p._backlog_store = store
+        return claims
+
+    def _row_that_cannot_be_written(self, p, db, memory_id):
+        """Queue one row for the background writer; *db* fails every attempt."""
+        db.errors = [RuntimeError("DPY-4005: timed out")] * oracle_plugin._BG_INSERT_ATTEMPTS
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm, \
+                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001):
+            p._queue_background_insert(**_item(memory_id=memory_id))
+            _settle(p)
+        self.assertEqual(db.errors, [])
+        return _messages(cm)
+
+    def test_a_provider_refused_for_its_scope_and_opened_again_keeps_and_replays_nothing(self):
+        waiting = self._waiting_without_a_scope()
+        first, second = _DriverPool(), _DriverPool()
+        session_pool = self.driver(first, second)
+        self.secrets["HERMES_ORACLE_SCOPE_MODE"] = "required"
+        p = oracle_plugin.OracleMemoryProvider()
+        self._providers.append(p)
+        p.initialize("sess-1", hermes_home=str(self.home), platform="api_server", gateway_session_key="owui:alice")
+        self.assertEqual((p._scope_id, p._scope_bound, p._initialized), ("u:owui:alice", True, True))
+        _settle(p)  # initialize() found the store file and had the writer look: nothing waits under this scope
+        self.assertEqual(_rows(self.home), waiting)
+        # The same instance again, now with nothing that names a user: refused.
+        with self.assertLogs(oracle_plugin.logger, level="ERROR"):
+            p.initialize("sess-2", hermes_home=str(self.home), platform="api_server")
+        self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
+        self.assertEqual((p._pool, p._scope_id, p._scope_bound, p._initialized), (None, None, False, False))
+        # A skill event no live provider serves opens its pool again (#97).
+        p._tuning = _tuning("turn")
+        p.on_skill_lifecycle(action="used", skill_name="pdf", session_id="sess-gone")
+        self.assertEqual(
+            (session_pool.call_count, p._pool is not None and p._pool._p is second, p._initialized),
+            (2, True, True),
+            "the state of #97 was not reached: if a refused provider can no longer be opened again, "
+            "this test has nothing left to show",
+        )
+        self.assertEqual((p._scope_id, p._scope_bound), (None, False))
+
+        # A replay pass: the row kept with scoping off is not this provider's.
+        claims = self._claims(p)
+        p._backlog_pending = True
+        p._replay_backlog()
+        self.assertEqual(claims, [])
+        self.assertEqual((first.inserts, second.inserts), ([], []))
+        self.assertEqual(_rows(self.home), waiting)
+
+        # A row it cannot write is lost and reported, as before the store existed.
+        self.assertEqual(
+            self._row_that_cannot_be_written(p, second, "turn_b"),
+            ["oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_b session=sess-9 "
+             "attempt=3/3 kept=no (no memory scope)"],
+        )
+        self.assertEqual(_rows(self.home), waiting)
+        counts = p._backlog_health()
+        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (0, 1, 0))
+        self.assertEqual(p.health()["write_failures"], 1)
+
+        # Nor does the pass that follows a write that worked.
+        self.assertTrue(p._backlog_pending)
+        p._queue_background_insert(**_item(memory_id="turn_c"))
+        _settle(p)
+        self.assertEqual(claims, [])
+        self.assertEqual(second.inserts, ["turn_c"])
+        self.assertEqual(_rows(self.home), waiting)
+
+    def test_an_open_pool_without_a_bound_scope_keeps_and_replays_nothing(self):
+        waiting = self._waiting_without_a_scope()
+        p = self.provider()
+        p._scope_bound = False
+        self.assertTrue(p._initialized)
+        self.assertFalse(p._backlog_scope_known())
+        claims = self._claims(p)
+        p._backlog_pending = True
+        p._replay_backlog()
+        self.assertEqual(claims, [])
+        p._insert.assert_not_called()
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            _fail_ladder(p, _item(memory_id="turn_b"))
+        self.assertTrue(_messages(cm)[0].endswith(" attempt=3/3 kept=no (no memory scope)"), _messages(cm))
+        self.assertEqual(_rows(self.home), waiting)
+        health = p.health()["write_backlog"]
+        self.assertEqual((health["kept"], health["not_kept"], health["waiting"]), (0, 1, 1))
+
+    def test_a_provider_initialized_with_scoping_off_keeps_and_replays(self):
+        db = _DriverPool()
+        self.driver(db)
+        p = oracle_plugin.OracleMemoryProvider()
+        self._providers.append(p)
+        p.initialize("sess-1", hermes_home=str(self.home))  # no HERMES_ORACLE_SCOPE_MODE: off
+        self.assertEqual((p._scope_id, p._scope_bound, p._initialized), (None, True, True))
+        self.assertTrue(p._backlog_scope_known())
+        self.assertEqual(
+            self._row_that_cannot_be_written(p, db, "turn_a"),
+            ["oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_a session=sess-9 "
+             "attempt=3/3 kept=yes"],
+        )
+        self.assertEqual([(r["memory_id"], r["scoped"], r["scope_id"]) for r in _rows(self.home)],
+                         [("turn_a", 0, None)])
+        # The next write that works brings the kept row along.
+        claims = self._claims(p)
+        p._queue_background_insert(**_item(memory_id="turn_b"))
+        _settle(p)
+        self.assertEqual([c[0] for c in claims][:1], [None])  # the scope it claims under: none
+        self.assertEqual(db.inserts, ["turn_b", "turn_a"])
+        self.assertEqual(_rows(self.home), [])
+        counts = p._backlog_health()
+        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (1, 0, 1))
+
+
 class TestBounds(_Home):
     def test_the_constants(self):
         self.assertEqual(oracle_plugin._BACKLOG_MAX_ROWS, 5000)

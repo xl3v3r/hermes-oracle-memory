@@ -4416,9 +4416,11 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _backlog_scope_known(self) -> bool:
         """True when this provider has a scope to keep and replay rows under
-        (scoping off is one). False before initialize(), and for a provider
-        that failed closed: it must neither keep a row nor write one."""
-        return self._scope_bound or self._initialized
+        (scoping off is one): its last initialize() derived one. False before
+        initialize(), and for a provider that failed closed: it must neither
+        keep a row nor write one. An open pool does not make it true:
+        _revive_with_last_config opens one and derives no scope."""
+        return self._scope_bound
 
     def _backlog_trouble(self, reason: str) -> None:
         """Say once per provider and reason that the store cannot be used."""
