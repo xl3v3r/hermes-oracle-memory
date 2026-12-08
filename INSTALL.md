@@ -288,6 +288,19 @@ policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and
 `write_file` / `patch` writes to `MEMORY.md` and `USER.md`, and a `pre_llm_call`
 hook injects the memory rules on the first turn when the block was withheld.
 
+- Writes to the memory files from a shell cannot be intercepted by the plugin.
+- A write of the built-in memory store that happens all the same is still
+  mirrored into Oracle and is reported with one WARNING per write, which
+  starts with `oracle memory mirror: a built-in memory write happened although
+  oracle_only is on` and names the action and the file, never the content. It
+  is not counted as a lost write.
+- The user's standing instructions (rows tagged `global` and `instruction`)
+  are sent with every session of such a profile, with one query per session:
+  see "Standing instructions under `oracle_only`" in the README for the
+  limits. Without `oracle_only` they reach a session only through recall, so
+  do not turn `memory.memory_enabled` off in a profile that relies on them
+  without setting `oracle_only`.
+
 Operator diagnostics for a blank tool surface:
 
 ```bash
