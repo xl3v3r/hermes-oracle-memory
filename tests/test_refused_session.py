@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -371,6 +372,146 @@ class TestARefusedProviderIsNotOpenedAgain(_Case):
         _start("required", home=self.home, provider=p, session_id="sess-10", pool=MagicMock(), platform="cli")
         self.assertEqual((p._init_error, p.health()["scope"]), ("", "global"))
         self.assertTrue(p._revive_with_last_config())
+
+
+class TestTheSecondStartOfARefusedInstance(_Case):
+    """Hermes can initialize one instance again. initialize() does not decide
+    in its first statement: it reads the settings, then the no-memory list,
+    then the scope. An instance that was refused stays a refused one until a
+    start has decided to serve its session. So a write that another thread
+    makes while a second start is under way, and that start is refused again,
+    is no row of an outage: nothing is said, counted or kept for it, and no
+    pool is opened."""
+
+    PLATFORM = ("platform on the no-memory list", "off", "", {"platform": "webhook"}, "is on the plugin's no-memory list")
+    # Where a start is held: before the no-memory list has decided, before
+    # the scope has, and where the refusal is carried out.
+    HOLDS = ("_no_memory_list", "_derive_scope", "_fail_closed")
+
+    def reaches(self, case, hold):
+        """False for the one place a start of *case* does not pass: the
+        no-memory list refuses before a scope is derived."""
+        return not (case is self.PLATFORM and hold == "_derive_scope")
+
+    def refused_once(self, case):
+        _name, mode, setting, kwargs, words = case
+        p, builder = _start(mode, setting, home=self.home, **kwargs)
+        builder.assert_not_called()
+        self.assertIn(words, p._init_error)
+        self.assertEqual(p.health()["scope"], "refused")
+        return p
+
+    def start_again(self, p, case, hold, during):
+        """initialize() *p* once more with the arguments of *case*. Where the
+        start reaches *hold* it waits while *during* runs on another thread.
+        What *during* raises is raised here. The start must end refused."""
+        _name, mode, setting, kwargs, words = case
+        held, raised = [], []
+
+        def other_thread():
+            try:
+                during()
+            except BaseException as exc:  # an assertion that failed on that thread
+                raised.append(exc)
+
+        target = p if hold == "_fail_closed" else oracle_plugin
+        real = getattr(target, hold)
+
+        def wait_here(*args, **kwargs):
+            if not held:
+                held.append(hold)
+                other = threading.Thread(target=other_thread, name="write-during-a-start")
+                other.start()
+                other.join(30)
+                assert not other.is_alive(), "the write did not return"
+            return real(*args, **kwargs)
+
+        with patch.object(target, hold, side_effect=wait_here):
+            _, builder = _start(mode, setting, home=self.home, provider=p, **kwargs)
+        self.assertEqual(held, [hold], "the start did not pass the place it was to be held at")
+        if raised:
+            raise raised[0]
+        builder.assert_not_called()
+        self.assertIn(words, p._init_error)
+        self.assertEqual(p.health()["scope"], "refused")
+
+    def writes_of_a_session(self, p, case):
+        """What a turn, the end of a session, the built-in memory tool and a
+        skill the session uses hand to the provider, while it is started
+        with the arguments of *case*.
+
+        The skill-use event is left out where the no-memory list refuses the
+        start: that list answers such an event by the session ids it keeps,
+        and it keeps the id after it has carried out the refusal
+        (tests/test_no_memory_platforms.py)."""
+        def during():
+            with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                p.sync_turn(USER, "noted", session_id=SESSION)
+                p.on_session_end(MESSAGES)
+                p.on_memory_write("add", "memory", "the launch date is the tenth")
+                if case is not self.PLATFORM:
+                    p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
+            self.assert_nothing_lost(p)
+        return during
+
+    def test_a_write_during_a_start_that_is_refused_again_is_no_row_of_an_outage(self):
+        for case in REFUSED + (self.PLATFORM,):
+            for hold in self.HOLDS:
+                if not self.reaches(case, hold):
+                    continue
+                with self.subTest(case[0], hold=hold):
+                    p = self.refused_once(case)
+                    self.start_again(p, case, hold, self.writes_of_a_session(p, case))
+                    self.assert_nothing_lost(p)
+                    reply = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "m"}))
+                    self.assertEqual(list(reply), ["error"])  # no write_loss
+
+    def test_the_same_when_the_second_refusal_has_another_reason(self):
+        pairs = ((REFUSED[1], self.PLATFORM), (self.PLATFORM, REFUSED[1]), (REFUSED[4], REFUSED[6]))
+        for first, second in pairs:
+            for hold in self.HOLDS:
+                if not self.reaches(second, hold):
+                    continue
+                with self.subTest(first[0], then=second[0], hold=hold):
+                    p = self.refused_once(first)
+                    self.start_again(p, second, hold, self.writes_of_a_session(p, second))
+                    self.assert_nothing_lost(p)
+
+    def test_a_skill_event_during_such_a_start_opens_no_pool(self):
+        # #97: an instance that had a pool once keeps the settings to open
+        # one with. Refused, it opens none, also while it is started again.
+        for case in (REFUSED[4], self.PLATFORM):
+            for hold in self.HOLDS:
+                if not self.reaches(case, hold):
+                    continue
+                with self.subTest(case[0], hold=hold):
+                    p, _ = _start("required", home=self.home, pool=MagicMock(), session_id="sess-8", platform="cli")
+                    self.assertTrue(p._dsn and p._user)
+                    _start(case[1], case[2], home=self.home, provider=p, **case[3])
+                    self.assertEqual(p.health()["scope"], "refused")
+
+                    def during():
+                        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                            p.on_skill_lifecycle(action="edited", skill_name="pdf", session_id="sess-gone")
+                        self.assertEqual(_messages(cm), [TestARefusedSessionLosesNothing.NOT_PASSED_ON % "edited"])
+                        self.assertIsNone(p._pool)
+
+                    self.start_again(p, case, hold, during)  # asserts that no pool was built
+                    self.assert_nothing_lost(p)
+
+    def test_an_instance_that_was_an_outage_is_one_until_its_next_start_has_decided(self):
+        # The other side: the start does not make an instance quiet before
+        # it has refused it. A row of the session it still serves is said.
+        p = self.outage("required", platform="cli")
+
+        def during():
+            with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                p.sync_turn(USER, "noted", session_id=SESSION)
+            self.assertEqual(len(_messages(cm)), 1, _messages(cm))
+            self.assertTrue(_messages(cm)[0].startswith("oracle background insert dropped: provider not initialized"))
+
+        self.start_again(p, REFUSED[4], "_no_memory_list", during)
+        self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
 
 
 class TestMemoryMirrorOfARefusedSession(_Case):

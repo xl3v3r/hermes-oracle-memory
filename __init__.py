@@ -3372,11 +3372,13 @@ class OracleMemoryProvider(MemoryProvider):
         self._no_memory = ""
         self._no_memory_listing: tuple[tuple[str, ...], str, bool] | None = None
         # True from the moment initialize() refused this session (no usable
-        # scope, or no memory by the list above) until the next initialize():
-        # _fail_closed sets it. Such a provider has nothing to store and
-        # nothing to wait for, so it queues, keeps, counts and reports
-        # nothing (#85, #103); _init_error holds the reason. A provider
-        # without a pool for any other reason is an outage and reports it.
+        # scope, or no memory by the list above) until an initialize() has
+        # decided to serve its session: _fail_closed sets it, and initialize()
+        # clears it where the scope is bound, not before. Such a provider has
+        # nothing to store and nothing to wait for, so it queues, keeps,
+        # counts and reports nothing (#85, #103); _init_error holds the
+        # reason. A provider without a pool for any other reason is an outage
+        # and reports it.
         self._refused = False
         self._agent_context = "primary"
         # The platform initialize() was given, and whether the oracle_* tools
@@ -3679,7 +3681,6 @@ class OracleMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id if isinstance(session_id, str) else ""
         self._standing = None  # a new session reads its standing instructions itself (#72)
-        self._refused = False  # decided anew below
         agent_id = kwargs.get("agent_identity")
         self._agent_id = agent_id if isinstance(agent_id, str) and agent_id else "hermes"
         agent_ctx = kwargs.get("agent_context")
@@ -3729,6 +3730,10 @@ class OracleMemoryProvider(MemoryProvider):
         if derived.error:
             self._fail_closed(derived.error)
             return
+        # Decided: this session is served. An earlier refusal of this
+        # instance ends here and nowhere above, so an instance that is
+        # refused once more never reads as an outage while that is decided.
+        self._refused = False
         if derived.warning and _api_per_chat_warning_due():
             logger.warning("Oracle memory: %s", derived.warning)
 
@@ -3792,8 +3797,9 @@ class OracleMemoryProvider(MemoryProvider):
     def _fail_closed(self, reason: str, *, log: bool = True) -> None:
         """No usable scope: this provider must not read or write. An earlier
         pool of this instance is retired so no call can use it, and none is
-        opened again before the next initialize() (_refused). *log* is False
-        for a caller that reports the reason itself."""
+        opened again before an initialize() that serves its session
+        (_refused). *log* is False for a caller that reports the reason
+        itself."""
         self._init_error = reason
         self._refused = True
         if log:
@@ -7924,7 +7930,7 @@ class OracleMemoryProvider(MemoryProvider):
         and keeps its pool reference until the process ends: the agent that
         owned it is gone, so nothing calls its shutdown()."""
         if self._refused:
-            return False  # refused: it opens no pool before the next initialize(), whatever it was started with
+            return False  # refused: it opens no pool until an initialize() serves its session, whatever it had before
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:
