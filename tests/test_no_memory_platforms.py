@@ -318,7 +318,7 @@ class TestRefusedAtStart(_Case):
         self.assertEqual(p._no_memory, sentence)
         health = p.health()
         self.assertEqual(health["init_error"], sentence)
-        self.assertEqual((health["pool"], health["scope"]), (False, "off"))
+        self.assertEqual((health["pool"], health["scope"]), (False, "refused"))  # not "off": scoping is not off (#103)
         self.assertEqual(p.system_prompt_block(), HEADING + sentence)
         self.assertFalse(p._backlog_scope_known())
 
@@ -1541,8 +1541,10 @@ class TestOtherPlatformsUnchanged(_Case):
                 pool_build.assert_not_called()
                 self.assertEqual(p._init_error, error)
                 self.assertEqual(messages(cm), [f"Oracle memory: {error}"])
+                # the reason reads as before; the sentence after it no longer tells the session to wait (#103)
                 self.assertEqual(p.system_prompt_block(),
-                                 f"# Oracle 26ai Memory\nUnavailable ({error}). The oracle_ tools fail until it is reachable.")
+                                 f"# Oracle 26ai Memory\nUnavailable ({error}). This session has no Oracle memory: "
+                                 "the oracle_ tools fail in it, and retrying does not help.")
                 self.assertEqual(json.loads(p.handle_tool_call("oracle_get", {"memory_id": "fact_1"})),
                                  {"error": f"Oracle memory not initialized: {error}"})
 

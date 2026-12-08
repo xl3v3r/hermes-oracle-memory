@@ -632,6 +632,28 @@ class TestWriterThatCannotStart(unittest.TestCase):
         self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["skill_usage", "turn"])
         self.assertEqual(p.health()["write_drops"], ZERO)
 
+    def test_the_line_names_the_row_by_what_it_has(self):
+        # The kind is the row's kind, else its role, else "?"; a row without
+        # a session id says "-". As on the line of a dropped row.
+        p = _pooled()
+        rows = (
+            ({"kind": "turn"}, "fact", "s1", "kind=turn memory_id=m_1 session=s1"),
+            ({}, "fact", "s1", "kind=fact memory_id=m_1 session=s1"),
+            ({}, "", "", "kind=? memory_id=m_1 session=-"),
+            (None, "", "s1", "kind=? memory_id=m_1 session=s1"),
+        )
+        for metadata, role, session_id, tail in rows:
+            with self.subTest(tail), self._no_thread(), \
+                    self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                p._queue_background_insert(memory_id="m_1", session_id=session_id, role=role, content="x",
+                                           target="memory", metadata=metadata,  # type: ignore[arg-type]
+                                           embed=False)
+            self.assertEqual(
+                _messages(cm),
+                ["oracle background insert: writer not started (can't start new thread); the row stays queued; " + tail],
+            )
+        self.assertEqual(p.health()["write_drops"], ZERO)
+
     def test_a_note_that_cannot_be_built_is_still_a_counted_loss(self):
         # The other half of the old "except": nothing was queued, so the
         # note is lost and the report says so.
