@@ -119,6 +119,15 @@ _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
 # custom pattern that extracts the end user from the session id instead. The
 # scope KEY stays the full route: a tool call's caller_gsk is the route, so a
 # key other than the route would fail _caller_refusal with a mismatch.
+#
+# What an API-server session is never given (#74): a scope built from the
+# platform and the user id, which is one constant for every API caller, and
+# the operator's rows. Without a session key it has no memory, in auto mode
+# too. Hermes versions that pass the X-Hermes-Session-Key value as the key
+# (before the route existed, and an API server that runs without the
+# gateway's session authority) keep the scope of that key. In required mode
+# a route is bound to a user or refused: without the setting there is no
+# user, and a scope per chat is not what "required" asks for.
 _API_SESSION_SETTING = "HERMES_ORACLE_SCOPE_API_SESSION"
 _API_PATTERN_MAX_LEN = 200
 _API_ROUTE_RE = re.compile(r"^agent:[^:]+:api_server:dm:(.+)$")
@@ -130,6 +139,33 @@ _API_SESSION_PRESETS = {
     # Open WebUI sends X-Hermes-Session-Id "owui-<user uuid>-<chat>-<task>".
     "owui": (re.compile(rf"^owui-({_UUID_RE})(?:-|$)"), "owui", True),
 }
+_API_SETTING_HINT = (
+    f"set {_API_SESSION_SETTING}=owui for Open WebUI, or {_API_SESSION_SETTING}=re:<pattern> whose first "
+    "capture group is the user in the session id, in the profile's .env and restart the gateway"
+)
+# The refusals of an API-server session. Fixed words: never a session id, a
+# route, a key or a user id (they go to the log, the prompt and tool replies).
+_API_NO_KEY_REQUIRED = (
+    "HERMES_ORACLE_SCOPE_MODE=required: this API-server session came without a session route or key, "
+    "so no memory scope can be bound"
+)
+_API_NO_KEY_AUTO = (
+    "HERMES_ORACLE_SCOPE_MODE=auto: this API-server session came without a session route or key, "
+    "so it has no memory; a session nobody can be named for gets neither the operator's rows "
+    "nor a scope shared with other API callers"
+)
+_API_NO_SETTING_REQUIRED = (
+    f"HERMES_ORACLE_SCOPE_MODE=required: {_API_SESSION_SETTING} is not set, so this API-server session "
+    f"cannot be bound to a user and has no memory: {_API_SETTING_HINT}"
+)
+# Logged once per process (not per session) in auto mode, by initialize().
+_API_PER_CHAT_WARNING = (
+    f"HERMES_ORACLE_SCOPE_MODE=auto and {_API_SESSION_SETTING} is not set: each API-server chat gets "
+    "a memory scope of its own, so what a user stores in one chat is not recalled in their next. "
+    f"To scope by user, {_API_SETTING_HINT}. This is logged once per process."
+)
+_API_PER_CHAT_WARNED = False
+_API_PER_CHAT_WARNED_LOCK = threading.Lock()
 _SCOPED_CHUNK_DESCRIPTION = (
     "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
     "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
@@ -195,18 +231,38 @@ def _setting(name: str, default: str = "") -> str:
 
 
 class _Scope(tuple):
-    """Result of _derive_scope: (scope, key, error, inherited). scope None with
-    an empty error is the "off" mode; scope None with an error fails closed."""
+    """Result of _derive_scope: (scope, key, error, inherited, warning). scope
+    None with an empty error is the "off" mode; scope None with an error fails
+    closed. *warning* is a remark about a scope that was bound, for the caller
+    to log; the derivation itself logs nothing and keeps no state."""
 
     __slots__ = ()
 
-    def __new__(cls, scope: str | None = None, key: str = "", error: str = "", inherited: bool = False):
-        return super().__new__(cls, (scope, key, error, inherited))
+    def __new__(
+        cls, scope: str | None = None, key: str = "", error: str = "", inherited: bool = False, warning: str = "",
+    ):
+        return super().__new__(cls, (scope, key, error, inherited, warning))
 
     scope = property(lambda self: self[0])
     key = property(lambda self: self[1])
     error = property(lambda self: self[2])
     inherited = property(lambda self: self[3])
+    warning = property(lambda self: self[4])
+
+
+def _api_per_chat_warning_due() -> bool:
+    """True for the first caller in this process, False for every later one."""
+    global _API_PER_CHAT_WARNED
+    with _API_PER_CHAT_WARNED_LOCK:
+        due, _API_PER_CHAT_WARNED = not _API_PER_CHAT_WARNED, True
+    return due
+
+
+def _reset_api_per_chat_warning() -> None:
+    """Let the per-chat WARNING be logged again (tests; Hermes never calls this)."""
+    global _API_PER_CHAT_WARNED
+    with _API_PER_CHAT_WARNED_LOCK:
+        _API_PER_CHAT_WARNED = False
 
 
 def _scope_key(value: Any) -> str:
@@ -295,25 +351,40 @@ def _parse_api_session_setting(value: str):
     return match_preset, ""
 
 
-def _api_server_scope(mode: str, key: str, api_session: str) -> "_Scope | None":
-    """Per-user memory scope for an API-server session (#43), or None to fall
-    through to the generic derivation below.
+def _api_server_scope(mode: str, key: str, api_session: str) -> _Scope:
+    """The memory scope of an API-server session (#43, #74). *mode* is auto or
+    required. Every case ends here: the platform + user id rule and the
+    operator's rows of _derive_scope are never reached for this platform,
+    because the user id Hermes passes is the same for every API caller.
 
-    Applies only when HERMES_ORACLE_SCOPE_API_SESSION is set. The session id is
-    taken from the route's last segment; a matching user gives the scope
-    "u:<prefix>:<user>" while the KEY stays the full route, so _caller_refusal
-    keeps matching the caller's session key. With no match, required mode fails
-    closed and auto mode falls through to today's per-chat scope. An invalid
-    setting fails closed in every mode but off."""
+    An invalid HERMES_ORACLE_SCOPE_API_SESSION fails closed first. Then, by key:
+
+    - no key: no memory, in both modes (the two messages differ);
+    - a key that is not an API-server route (a Hermes that passes the
+      X-Hermes-Session-Key value): the scope of that key, "u:<key>";
+    - a route, the setting set: the session id is the route's last segment; a
+      matching user gives "u:<prefix>:<user>" while the KEY stays the full
+      route, so _caller_refusal keeps matching the caller's session key. With
+      no match, required mode fails closed and auto mode binds the route, a
+      scope per chat;
+    - a route, the setting unset: required mode fails closed and names the
+      setting; auto mode binds the route and carries the remark that
+      initialize() logs once per process."""
     value = (api_session or "").strip()
-    if not value:
-        return None  # not configured: today's per-chat behaviour
-    match_user, error = _parse_api_session_setting(value)
-    if error or match_user is None:
-        return _Scope(error=error or f"{_API_SESSION_SETTING}: no user pattern")
-    hit = _API_ROUTE_RE.match(key) if key else None
+    match_user = None
+    if value:
+        match_user, error = _parse_api_session_setting(value)
+        if error or match_user is None:
+            return _Scope(error=error or f"{_API_SESSION_SETTING}: no user pattern")
+    if not key:
+        return _Scope(error=_API_NO_KEY_REQUIRED if mode == "required" else _API_NO_KEY_AUTO)
+    hit = _API_ROUTE_RE.match(key)
     if not hit:
-        return None  # not an API-server route (or no key): fall through
+        return _Scope(_scope_name(key), key)  # not a route: the caller's own key
+    if match_user is None:  # the setting is unset
+        if mode == "required":
+            return _Scope(error=_API_NO_SETTING_REQUIRED)
+        return _Scope(_scope_name(key), key, warning=_API_PER_CHAT_WARNING)
     user = match_user(hit.group(1))
     if user:
         return _Scope(_scope_name(user), key)
@@ -322,7 +393,7 @@ def _api_server_scope(mode: str, key: str, api_session: str) -> "_Scope | None":
             error=f"HERMES_ORACLE_SCOPE_MODE=required: the API-server session id names no user "
             f"({_API_SESSION_SETTING} is set but matched nothing), so no memory scope can be bound"
         )
-    return None  # auto: fall through to the per-chat scope
+    return _Scope(_scope_name(key), key)  # auto: the per-chat scope
 
 
 def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "") -> _Scope:
@@ -332,8 +403,8 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     session key -> "u:<key>"; else platform + user id -> "u:<platform>:<id>";
     else 'global' in auto mode and on local platforms, an error otherwise.
     A fork takes the scope of its live *parent* provider or fails closed.
-    On platform api_server with HERMES_ORACLE_SCOPE_API_SESSION set (*api_session*),
-    the end user is taken from the session id instead; see _api_server_scope."""
+    Platform api_server has rules of its own, with HERMES_ORACLE_SCOPE_API_SESSION
+    (*api_session*) naming the end user in the session id; see _api_server_scope."""
     mode = mode.strip().lower() if isinstance(mode, str) else ""
     if mode in ("", "off"):
         return _Scope()
@@ -351,11 +422,7 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     platform = platform.strip() if isinstance(platform, str) else ""
     key = _scope_key(kwargs.get("gateway_session_key"))
     if platform == "api_server":
-        scoped = _api_server_scope(mode, key, api_session)
-        if scoped is not None:
-            return scoped
-        # None: the setting is unset, the key is not an API-server route, or
-        # auto mode named no user. Fall through to today's behaviour below.
+        return _api_server_scope(mode, key, api_session)
     if key:
         return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
@@ -2880,6 +2947,8 @@ class OracleMemoryProvider(MemoryProvider):
         if derived.error:
             self._fail_closed(derived.error)
             return
+        if derived.warning and _api_per_chat_warning_due():
+            logger.warning("Oracle memory: %s", derived.warning)
 
         # The table name is a setting; it is validated before it reaches any SQL.
         import re as _re
