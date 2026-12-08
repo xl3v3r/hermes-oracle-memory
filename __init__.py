@@ -5054,7 +5054,17 @@ class OracleMemoryProvider(MemoryProvider):
                 _CAPTURED_KEY: time.time(),
             }
         )
-        self._ensure_write_worker()
+        try:
+            self._ensure_write_worker()
+        except Exception as e:
+            # The row is in the queue and the next write that starts the
+            # writer stores it: say so, count no loss that has not happened
+            # (#85), and raise nothing into the hook that queued it.
+            logger.warning(
+                "oracle background insert: writer not started (%s); the row stays queued; "
+                "kind=%s memory_id=%s session=%s",
+                _error_line(e), (metadata or {}).get("kind") or role or "?", memory_id, session_id or "-",
+            )
 
     def _ensure_write_worker(self) -> None:
         with self._write_lock:
