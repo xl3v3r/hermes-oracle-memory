@@ -51,6 +51,17 @@ UNKNOWN = (
     f"under the plugin's no-memory list ({SETTING}), and this session has no memory provider of "
     "its own and is not known as the sub-agent of a session that has one. Restarting Hermes ends this."
 )
+
+
+def not_known(action, skill="pdf"):
+    """The line for a skill event that is not stored because its session is not known to be a served one."""
+    return (
+        f"on_skill_lifecycle: dropping {action} event for skill '{skill}': this process no longer keeps track of "
+        f"every session it refused under the plugin's no-memory list ({SETTING}) and the session of this event is "
+        "not known to be a served one; restarting Hermes ends this"
+    )
+
+
 NO_PLATFORM = "it names no platform; write none for an empty list"
 NONE_AND_NAMES = "none cannot stand beside platform names"
 
@@ -728,16 +739,20 @@ class TestARefusedSessionGetsNothing(_Case):
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             p, _ = start(self.home, provider=p, **session_kwargs(self.home))
         self.assertEqual(p._no_memory, refused("webhook"))
+        # the events are ones that write a row: a skill that changed, and a use that is captured
+        p._tuning = dict(p._tuning, capture=frozenset({"turn", "session", "skill_usage"}))
         with settings(), patch.object(p, "_initialize_pool_locked") as pool_build:
             self.assertFalse(p._revive_with_last_config())
-            with self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-                p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SID)
-            for sid in ("tg-9", ""):
-                with self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
-                    p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=sid)
-                self.assertEqual(messages(cm), [
-                    "on_skill_lifecycle: dropping used event for skill 'pdf': the provider this event reached "
-                    "serves a session without memory and no other provider is live in this process"])
+            for action in ("edited", "used"):
+                with self.assertNoLogs(oracle_plugin.logger, level="INFO"):
+                    p.on_skill_lifecycle(action=action, skill_name="pdf", session_id=SID)
+                for sid in ("tg-9", ""):
+                    with self.subTest(action=action, sid=sid), \
+                            self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
+                        p.on_skill_lifecycle(action=action, skill_name="pdf", session_id=sid)
+                    self.assertEqual(messages(cm), [
+                        f"on_skill_lifecycle: dropping {action} event for skill 'pdf': the provider this event "
+                        "reached serves a session without memory and no other provider is live in this process"])
         pool_build.assert_not_called()
         self.assertIsNone(p._pool)
         self.assertFalse(is_live(p))
@@ -1044,6 +1059,8 @@ class TestTheBound(_Case):
     def setUp(self):
         super().setUp()
         self.other = self.healthy()
+        # the use of a skill is captured: a used event writes a row, as an event of a changed skill does
+        self.other._tuning = dict(self.other._tuning, capture=frozenset({"turn", "session", "skill_usage"}))
         oracle_plugin._REGISTRY_PROVIDER = self.other
         oracle_plugin._TOOLSET_REGISTERED = True
         for name in ("_queue_background_insert", "handle_tool_call", "_on_skill_lifecycle_impl"):
@@ -1063,6 +1080,28 @@ class TestTheBound(_Case):
         for sid in ids:
             start(self.home, sid, **session_kwargs(self.home))
         return ids
+
+    def pass_the_bound(self):
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            ids = self.refuse(self.MAX + 1)
+        self.assertTrue(oracle_plugin._NO_MEMORY_FORGOT)
+        return ids
+
+    def event(self, bound, action, session_id, skill="pdf"):
+        """One skill event through the hook bound to *bound*: the lines it logs, each with its level."""
+        with settings(), self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
+            bound.on_skill_lifecycle(action=action, skill_name=skill, session_id=session_id)
+        return [(record.levelname, record.getMessage()) for record in cm.records]
+
+    def silent_event(self, bound, action, session_id):
+        with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
+            bound.on_skill_lifecycle(action=action, skill_name="pdf", session_id=session_id)
+
+    def dropped(self, p):
+        health = p.health()
+        self.assertEqual(health["write_drops"]["background"], 0)
+        self.assertEqual(health["write_failures"], 0)
+        return health["write_drops"]["lifecycle"]
 
     def test_up_to_the_bound_nothing_changes_for_other_sessions(self):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
@@ -1104,16 +1143,20 @@ class TestTheBound(_Case):
               "because it cannot be told from a refused one. Restart Hermes to end this. This is logged once per "
               "process.")],
         )
-        with self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-            for sid in ids:
-                expected = refused("webhook") if sid in ids[-self.MAX:] else UNKNOWN
+        for sid in ids:
+            kept = sid in ids[-self.MAX:]
+            with self.assertNoLogs(oracle_plugin.logger, level="INFO"):
                 for name in TOOL_NAMES:
-                    self.assertRefusal(self.registry_call(name, sid), expected)
-                with settings():
-                    self.other.on_skill_lifecycle(action="used", skill_name="pdf", session_id=sid)
+                    self.assertRefusal(self.registry_call(name, sid), refused("webhook") if kept else UNKNOWN)
+            if kept:
+                self.silent_event(self.other, "used", sid)
+            else:
+                # no longer known as refused: its event is not stored either, and that is said (see below)
+                self.assertEqual(self.event(self.other, "used", sid), [("WARNING", not_known("used"))])
         self.other_handle_tool_call.assert_not_called()
         self.other_on_skill_lifecycle_impl.assert_not_called()
         self.other_queue_background_insert.assert_not_called()
+        self.assertEqual(self.dropped(self.other), 4)  # the four that were dropped from the list; none of the kept
         self.assertStoreUntouched()
 
     def test_past_the_bound_a_sub_agent_of_a_dropped_session_is_refused(self):
@@ -1211,8 +1254,7 @@ class TestTheBound(_Case):
         oracle_plugin._on_subagent_start(parent_session_id="never-seen", child_session_id="its-child")
         for sid in ("never-seen", "its-child"):
             self.assertRefusal(self.registry_call("oracle_get", sid), UNKNOWN)
-            with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-                self.other.on_skill_lifecycle(action="used", skill_name="pdf", session_id=sid)
+            self.assertEqual(self.event(self.other, "used", sid), [("WARNING", not_known("used"))])
         # a session that has ended: its provider is not live any more
         self.other_handle_tool_call.return_value = '{"rows": []}'
         q, _ = start(self.home, "tg-3", platform="telegram", user_id="44")
@@ -1232,6 +1274,145 @@ class TestTheBound(_Case):
                               parent_session_id="never-seen")
         pool_build.assert_not_called()
         self.assertEqual(c._no_memory, UNKNOWN)
+
+    def test_past_the_bound_an_event_of_a_session_that_is_not_known_is_reported_and_counted(self):
+        """Up to the bound, the event of a session without a live provider of
+        its own is written by another live provider: for instance the event
+        of an agent that runs under its parent's session id with no provider,
+        after the parent's provider was retired. Past the bound that session
+        is not known to be a served one, so the event is not stored. It may
+        be a served session's: the write that is not made is reported at
+        WARNING every time and counted, as any other dropped skill event."""
+        q, _ = start(self.home, "tg-3", platform="telegram", user_id="44")
+        q.shutdown()
+        with settings(), self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            self.other.on_skill_lifecycle(action="patched", skill_name="pdf", session_id="tg-3")
+        self.other_on_skill_lifecycle_impl.assert_called_once()
+        self.other_on_skill_lifecycle_impl.reset_mock()
+        self.assertEqual(self.dropped(self.other), 0)
+        self.pass_the_bound()
+        events = (("patched", "tg-3"), ("created", "tg-3"), ("archived", "never-seen"), ("used", "tg-3"),
+                  ("loaded", "never-seen"))
+        for count, (action, sid) in enumerate(events, 1):
+            with self.subTest(action=action, sid=sid):
+                self.assertEqual(self.event(self.other, action, sid), [("WARNING", not_known(action))])
+                self.assertEqual(self.dropped(self.other), count)
+        # the hook's other calling form, and an event that names no skill or no action
+        with settings(), self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
+            self.other.on_skill_lifecycle({"action": "edited", "skill_name": "notes", "session_id": "tg-3"})
+            self.other.on_skill_lifecycle(session_id="tg-3")
+        self.assertEqual(messages(cm), [not_known("edited", "notes"), not_known("?", "?")])
+        self.assertEqual(self.dropped(self.other), len(events) + 2)
+        self.other_on_skill_lifecycle_impl.assert_not_called()
+        self.other_queue_background_insert.assert_not_called()
+        # the line carries the skill and the action, and nothing of the session
+        self.assertNotIn("tg-3", not_known("patched"))
+        # what the counted provider says when its own session ends
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            self.other._log_loss_summary("session end")
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn(f"write_drops: background=0 lifecycle={len(events) + 2}", messages(cm)[0])
+
+    def test_past_the_bound_the_event_of_a_session_that_is_known_as_refused_stays_silent(self):
+        """Every delivery is a session of its own. One that the plugin
+        refused and still knows gets no line and no count for its events,
+        however many of them come after the bound was passed."""
+        ids = self.pass_the_bound()
+        bound_refused, _ = start(self.home, "w-hook", **session_kwargs(self.home))
+        ids = (ids + ["w-hook"])[-self.MAX:]
+        self.assertEqual(self.kept(), ids)
+        for number in range(200, 200 + 3 * self.MAX):  # deliveries after the bound: each a new refused session
+            sid = f"w-{number}"
+            with self.assertNoLogs(oracle_plugin.logger, level="INFO"):
+                start(self.home, sid, **session_kwargs(self.home))
+            oracle_plugin._on_subagent_start(parent_session_id=sid, child_session_id=sid + "-child")
+            for bound in (self.other, bound_refused):
+                for action in ("used", "edited"):
+                    self.silent_event(bound, action, sid)
+                    self.silent_event(bound, action, sid + "-child")
+        self.assertEqual(self.dropped(self.other), 0)
+        self.assertEqual(self.dropped(bound_refused), 0)
+        self.other_on_skill_lifecycle_impl.assert_not_called()
+
+    def test_where_the_count_of_such_an_event_goes(self):
+        """On the live provider that would have written the row: the one the
+        hook is bound to when it is live and writes skill events, else
+        another live provider that does. A provider that serves a session
+        states its counts in health(), in its tool replies and when its
+        session ends; a refused one counts nothing, and a retired one is
+        asked by nobody."""
+        self.pass_the_bound()
+        # the hook is bound to a refused provider
+        refused_one, _ = start(self.home, "w-hook", **session_kwargs(self.home))
+        self.assertEqual(self.event(refused_one, "edited", "never-seen"), [("WARNING", not_known("edited"))])
+        self.assertEqual((self.dropped(self.other), self.dropped(refused_one)), (1, 0))
+        # to a provider that was retired: it is not started again for an event that is not stored
+        retired, _ = start(self.home, "tg-3", platform="telegram", user_id="44")
+        retired.shutdown()
+        with patch.object(retired, "_revive_with_last_config") as revive, \
+                patch.object(retired, "_on_skill_lifecycle_impl") as written:
+            self.assertEqual(self.event(retired, "created", "tg-3"), [("WARNING", not_known("created"))])
+        revive.assert_not_called()
+        written.assert_not_called()
+        self.assertEqual((self.dropped(self.other), self.dropped(retired)), (2, 0))
+        # to a live provider that is user-scoped, which writes no skill events
+        scoped, _ = start(self.home, "tg-4", mode="auto", platform="telegram",
+                          gateway_session_key="agent:main:telegram:dm:45", user_id="45")
+        self.assertTrue(scoped._user_scoped() and is_live(scoped))
+        with patch.object(scoped, "_on_skill_lifecycle_impl") as written:
+            self.assertEqual(self.event(scoped, "patched", "never-seen"), [("WARNING", not_known("patched"))])
+        written.assert_not_called()
+        self.assertEqual((self.dropped(self.other), self.dropped(scoped)), (3, 0))
+        # to the live provider that writes them: on itself
+        self.assertEqual(self.event(self.other, "restored", "never-seen"), [("WARNING", not_known("restored"))])
+        self.assertEqual(self.dropped(self.other), 4)
+        self.other_on_skill_lifecycle_impl.assert_not_called()
+
+    def test_the_count_of_such_an_event_when_no_provider_that_writes_skill_events_is_live(self):
+        self.pass_the_bound()
+        refused_one, _ = start(self.home, "w-hook", **session_kwargs(self.home))
+        self.other.shutdown()
+        # the provider the event reached, as for any other skill event that is dropped; it is not started
+        # again, since the event would not be stored
+        with patch.object(self.other, "_revive_with_last_config") as revive:
+            self.assertEqual(self.event(self.other, "edited", "tg-1"), [("WARNING", not_known("edited"))])
+        revive.assert_not_called()
+        self.assertEqual(self.dropped(self.other), 1)
+        # a refused provider counts nothing, here as before the bound: the line is the report
+        self.assertEqual(self.event(refused_one, "edited", "tg-1"), [("WARNING", not_known("edited"))])
+        self.assertEqual((self.dropped(self.other), self.dropped(refused_one)), (1, 0))
+        self.other_on_skill_lifecycle_impl.assert_not_called()
+
+    def test_past_the_bound_the_event_of_a_fork_refused_for_that_reason_is_reported_too(self):
+        """A fork with a provider of its own whose parent is not known to be
+        served is refused with the sentence of the bound, and its id is kept
+        with that sentence. Its events are the same case: it may be the fork
+        of a served session."""
+        self.pass_the_bound()
+        fork, pool_build = start(self.home, "fork-1", platform="subagent", agent_context="subagent",
+                                 parent_session_id="never-seen")
+        pool_build.assert_not_called()
+        self.assertEqual(fork._no_memory, UNKNOWN)
+        oracle_plugin._on_subagent_start(parent_session_id="fork-1", child_session_id="fork-1-child")
+        for count, (bound, sid) in enumerate(((self.other, "fork-1"), (fork, "fork-1"), (self.other, "fork-1-child")), 1):
+            self.assertEqual(self.event(bound, "created", sid), [("WARNING", not_known("created"))])
+            self.assertEqual((self.dropped(self.other), self.dropped(fork)), (count, 0))
+        self.other_on_skill_lifecycle_impl.assert_not_called()
+
+    def test_up_to_the_bound_no_event_is_reported_for_the_bound(self):
+        with self.assertLogs(oracle_plugin.logger, level="WARNING"):
+            ids = self.refuse(self.MAX)
+        self.assertFalse(oracle_plugin._NO_MEMORY_FORGOT)
+        retired, _ = start(self.home, "tg-3", platform="telegram", user_id="44")
+        retired.shutdown()
+        for sid in ("tg-3", "never-seen"):
+            self.silent_event(self.other, "edited", sid)
+            self.silent_event(retired, "edited", sid)
+        self.assertEqual(self.other_on_skill_lifecycle_impl.call_count, 4)
+        for sid in ids:
+            self.silent_event(self.other, "edited", sid)
+        self.assertEqual(self.other_on_skill_lifecycle_impl.call_count, 4)
+        self.assertEqual((self.dropped(self.other), self.dropped(retired)), (0, 0))
 
     def test_the_state_does_not_end_by_itself(self):
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):

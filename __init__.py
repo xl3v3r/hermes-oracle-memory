@@ -318,7 +318,9 @@ _NO_MEMORY_UNKNOWN = (
 # the sub-agent of such a session (_NO_MEMORY_SERVED, bounded the same way;
 # an id dropped from it is refused). Reaching the bound never lets a refused
 # session's call be served; it costs a call for a session that has ended, or
-# for a sub-agent Hermes did not announce, its answer until Hermes restarts.
+# for a sub-agent Hermes did not announce, its answer until Hermes restarts,
+# and a skill event of such a session its row: that event may be a served
+# session's, so on_skill_lifecycle reports and counts it.
 _NO_MEMORY_SESSIONS_MAX = 50000
 _NO_MEMORY_SESSIONS: "OrderedDict[str, str]" = OrderedDict()
 _NO_MEMORY_SERVED: "OrderedDict[str, None]" = OrderedDict()
@@ -7788,6 +7790,17 @@ class OracleMemoryProvider(MemoryProvider):
         WARNING every time, naming the skill and action, counted in health().
         It is never dropped silently.
 
+        The event of a session without memory is not stored through any
+        provider. Where the session is known as refused that is no loss, and
+        there is no WARNING and no count: every delivery is a session of its
+        own. Where it is refused only because this process no longer knows
+        every refused session (_NO_MEMORY_SESSIONS), the event may be a
+        served session's, for instance that of an agent that runs under its
+        parent's session id after the parent's provider was retired. That
+        write is not made, so it is reported at WARNING every time, with this
+        reason, and counted on the live provider that would have written the
+        row, else on this one; no pool is opened for it.
+
         A user-scoped provider skips skill events by design, so it is the
         target of one only when the event comes from its own session (#66):
         that skip is the intended outcome, with no WARNING and no count. Any
@@ -7818,13 +7831,18 @@ class OracleMemoryProvider(MemoryProvider):
         # them is eligible, whatever its scope (#40). User-scoped providers
         # are not, this one included: their own hook skips skill writes by
         # design, so only the event of its own session ends at one (#66).
-        if _no_memory_session(sid):
+        refusal = _no_memory_session(sid)
+        # Refused because the session is not known to be a served one, not
+        # because it is known as refused: the one refusal that can be a loss.
+        not_known = refusal == _NO_MEMORY_UNKNOWN
+        if refusal and not not_known:
             # The event of a session without memory: it is not stored through
             # any provider, and it is no loss to report or count.
             return
-        target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
+        target = None if not_known else (
+            _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True))
         user_scoped = self._user_scoped()
-        if target is None and not user_scoped and self._revive_with_last_config():
+        if target is None and not not_known and not user_scoped and self._revive_with_last_config():
             target = self
         if target is None:
             why = (
@@ -7834,8 +7852,18 @@ class OracleMemoryProvider(MemoryProvider):
             if self._no_memory:  # the event of another session, which this provider cannot pass on
                 why = ("the provider this event reached serves a session without memory and no other provider "
                        "is live in this process")
+            counted = self
+            if not_known:
+                why = ("this process no longer keeps track of every session it refused under the plugin's "
+                       f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
+                       "served one; restarting Hermes ends this")
+                # The provider that would have written the row serves a
+                # session, so its counts are read: in health(), in its tool
+                # replies and when its session ends. This one may be retired
+                # or refused, and a refused provider counts nothing.
+                counted = self._live_provider_for(sid, skill_events=True) or self
             logger.warning("on_skill_lifecycle: dropping %s event for skill '%s': %s", action or "?", skill_name or "?", why)
-            self._record_drop("lifecycle")
+            counted._record_drop("lifecycle")
             return
         target._on_skill_lifecycle_impl(*args, **kwargs)
 
