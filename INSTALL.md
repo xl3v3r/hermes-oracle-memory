@@ -224,7 +224,43 @@ The suite also drops an inherited `HERMES_HOME` when it starts (the Hermes Deskt
 
 > **Warning:** do not run the test suite of v1.1.1.2 or older on a host with an installed plugin. Its drift test copied the checkout over `~/.hermes/plugins/oracle` and every profile copy. From v1.1.1.3 the drift check is read-only and opt-in: `HERMES_ORACLE_DRIFT_DIR=~/.hermes/plugins/oracle python -m pytest -q -k zero_drift`.
 
-### 3. Check Hermes Agent Status
+### 3. Check the Deployment with the Doctor
+
+`scripts/doctor.py` checks in one run what a session depends on: the driver, the settings, a `SELECT 1` against the database, `memory.provider`, both built-in memory switches, the optional rules in force and, per platform, whether the `oracle_*` tools reach a session. Run it with the interpreter Hermes itself runs on, from the plugin's directory (`$HERMES_HOME/plugins/oracle`):
+
+```bash
+<directory>/bin/python scripts/doctor.py --env-file <path to the env file>
+```
+
+- `<directory>` is the environment Hermes is installed in. `hermes doctor` names it under "Python Environment": `Runtime venv staged (<directory>)`. Where that line reads `Virtual environment active` instead, Hermes runs in a virtual environment that was made by hand: use its `python`.
+- `<path to the env file>` is `$HERMES_HOME/.env` (by default `~/.hermes/.env`). The script reads no file on its own.
+- For a profile or a service install, set `HERMES_HOME` to its home for the run.
+
+`probe: SELECT 1 ok` shows that Oracle answered. The last line is the verdict:
+
+| Last line | Exit | Meaning |
+|---|---|---|
+| `doctor: OK` | 0 | everything was checked and is fine |
+| `doctor: ATTENTION: no oracle_* tool reaches <platforms>; …` | 0 | as OK, but those platforms have no tools (see "Tools and the memory toolset" below) |
+| `doctor: FAILED: <n> problems, …` | 1 | a problem was found; each is a `PROBLEM:` line on stderr |
+| `doctor: INCOMPLETE: not checked: …` | 3 | what was checked is fine, and the checks named were not made |
+
+With `python3`, or any interpreter that cannot import Hermes, the script still checks the driver, the settings, the connection and the optional rules, but it cannot read the Hermes configuration. It then says how to run it so that it can and ends with `doctor: INCOMPLETE` (or `doctor: FAILED`), never with `doctor: OK`. `hermes memory status` is no substitute: it opens no connection and does not look at the plugin's toolset. The README section "Checking a deployment: `scripts/doctor.py`" explains every line.
+
+### 4. Write and Read One Row from a Shell
+
+`scripts/memory_cli.py` is the supported way to add, search, read and delete a row outside Hermes. It runs the handlers the `oracle_*` tools use, so this round trip shows that the provider stores and finds a row in Oracle:
+
+```bash
+python3 scripts/memory_cli.py --env-file <path to the env file> add "The deploy window is Tuesday" --memory-id check:install --tags check
+python3 scripts/memory_cli.py --env-file <path to the env file> get --memory-id check:install
+python3 scripts/memory_cli.py --env-file <path to the env file> search "deploy window"
+python3 scripts/memory_cli.py --env-file <path to the env file> get --memory-id check:install --delete
+```
+
+Each command prints the tool's JSON reply. Exit `0` on success, `1` when the reply is a tool error, `2` on bad usage. It needs a Python that has `oracledb`; the interpreter of step 3 has it. `--env-file` comes before the command.
+
+### 5. Check Hermes Agent Status
 
 Check Hermes gateway and daemon services:
 
@@ -238,6 +274,12 @@ Test a session interactively:
 ```bash
 hermes chat -q "Remember that my preferred deployment target is Oracle Cloud OCI."
 hermes chat -q "Where is my preferred deployment target?"
+```
+
+A correct answer does not show which store answered: the built-in memory can answer the same question. Look for the fact in Oracle; an empty result means it was not stored there:
+
+```bash
+python3 scripts/memory_cli.py --env-file <path to the env file> search "preferred deployment target"
 ```
 
 ---
@@ -328,12 +370,14 @@ hook injects the memory rules on the first turn when the block was withheld.
   `memory.memory_enabled` off in a profile that relies on them without
   setting `oracle_only`.
 
-Operator diagnostics for a blank tool surface:
+Operator diagnostics for a blank tool surface (Step 5, part 3 has the command in full and the verdicts):
 
 ```bash
-python3 scripts/doctor.py --env-file <path to the env file>
+<directory>/bin/python scripts/doctor.py --env-file <path to the env file>   # both toolsets and the consequence, per platform
 hermes tools list --platform cli          # shows whether memory is on; the oracle toolset has no row there
 ```
+
+`hermes memory status` does not show this state: it reads `available` whenever the driver and the settings are present.
 
 ---
 

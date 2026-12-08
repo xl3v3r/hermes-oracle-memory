@@ -46,6 +46,11 @@ def _provider(table: str | None) -> Any:
 
 
 def run(args: argparse.Namespace) -> int:
+    # A usage error is answered before the provider is started: it must not
+    # open a connection to the database first.
+    if args.command == "get" and args.delete and not args.memory_id:
+        print("--delete needs --memory-id", file=sys.stderr)
+        return 2
     load_env(getattr(args, "env_file", None))
     provider = _provider(args.table)
     try:
@@ -68,9 +73,6 @@ def run(args: argparse.Namespace) -> int:
             out = provider.handle_tool_call("oracle_search", payload)
         elif args.command == "get":
             if args.delete:
-                if not args.memory_id:
-                    print("--delete needs --memory-id", file=sys.stderr)
-                    return 2
                 out = provider.handle_tool_call("oracle_delete", {"memory_id": args.memory_id})
             else:
                 payload = {}
