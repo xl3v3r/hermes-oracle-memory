@@ -3593,8 +3593,13 @@ class OracleMemoryProvider(MemoryProvider):
             "write_drops": drops,
             "write_failures": failures,
             "write_backlog": self._backlog_health(),
-            # The mode only: the scope itself names a user.
-            "scope": "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL,
+            # The mode only: the scope itself names a user. "refused": the
+            # session got no scope and no memory, which "off" would hide
+            # (#103); init_error has the reason.
+            "scope": (
+                "refused" if self._refused
+                else "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL
+            ),
         }
 
     def is_available(self) -> bool:
