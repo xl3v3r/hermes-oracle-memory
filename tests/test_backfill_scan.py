@@ -1,20 +1,25 @@
 """#69: which rows the start-up scan re-queues, and how often it runs.
 
 The scan (_requeue_null_embeddings) claims rows left without an embedding by
-two conditions, and each uses its own id:
+three conditions:
 
-- the skill-corpus prefix skill:<id>: uses the profile's own id
+- the skill-corpus prefix skill:<id>:, with the profile's own id
   (get_host_id(): <host>-<profile> for a named profile);
-- the metadata.host tag uses the bare host id (_bare_host_id()), the tag the
-  mirror rows of the built-in memory tool carry on every profile (#14).
+- the metadata.host tag, with the profile's own id;
+- a memory mirror id (md_...) whose metadata.host tag is the bare host id
+  (_bare_host_id()), the tag the mirror rows of the built-in memory tool
+  carry on every profile (#14).
 
 For the default profile and for an explicit HERMES_HOST_ID the two ids are
-the same. The scan runs once per process for each pair of pool configuration
-and host id, so every profile a process serves gets its own.
+the same and the third condition adds nothing to the second. A named profile
+gains its mirror rows and nothing else: it does not claim the skill rows of
+the default profile. The scan runs once per process for each pair of pool
+configuration and host id, so every profile a process serves gets its own.
 Fully mocked; no database.
 """
 
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -27,11 +32,27 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
+from scripts import sync_skills as ss  # noqa: E402
 
 Provider = oracle_plugin.OracleMemoryProvider
 IDENTITY_VARS = ("HERMES_HOST_ID", "HOSTNAME", "HERMES_HOME")
 USER = "what is the schedule of the billing export"
 MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+LIMIT = oracle_plugin._BACKFILL_STARTUP_LIMIT
+
+HOST_TAG = "JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host')"
+SCAN_HEAD = "SELECT memory_id, content FROM HERMES_AGENT_MEMORY WHERE embedding IS NULL AND content IS NOT NULL AND "
+SCAN_TAIL = " ORDER BY created_at DESC FETCH FIRST :n ROWS ONLY"
+# The statement the scan sends, whitespace folded.
+SCAN_SQL = (
+    SCAN_HEAD
+    + "(memory_id LIKE :skill_pfx ESCAPE '\\' "
+    + f"OR {HOST_TAG} = :host "
+    + f"OR (memory_id LIKE 'md\\_%' ESCAPE '\\' AND {HOST_TAG} = :bare_host))"
+    + SCAN_TAIL
+)
+# The statement before #69: two conditions, both with the profile's own id.
+OLD_SCAN_SQL = SCAN_HEAD + f"(memory_id LIKE :skill_pfx ESCAPE '\\' OR {HOST_TAG} = :host)" + SCAN_TAIL
 
 
 def _provider():
@@ -70,71 +91,119 @@ def _identity(hostname="TestBox.example.net", profile=None, explicit=None):
             yield
 
 
-def _scan_binds(p, cur, **kwargs):
+def _scan(p, cur, **kwargs):
+    """Run the scan; return the statement it sent, whitespace folded, and
+    its binds."""
     p._requeue_null_embeddings(**kwargs)
-    return cur.execute.call_args[0][1]
+    sql, binds = cur.execute.call_args[0]
+    return " ".join(sql.split()), dict(binds)
 
 
-def _mirror_tag(p):
-    """The metadata.host tag of the row a write of the built-in memory tool
-    is mirrored to, read when the hook is called."""
+def _scan_binds(p, cur, **kwargs):
+    return _scan(p, cur, **kwargs)[1]
+
+
+def _mirror_row(p, text="likes tea"):
+    """The row a write of the built-in memory tool is mirrored to, as
+    on_memory_write builds it under the current environment."""
     with patch.object(p, "_queue_memory_mirror") as queued:
-        p.on_memory_write("add", "memory", "likes tea")
-    return queued.call_args[0][0]["insert"]["metadata"]["host"]
+        p.on_memory_write("add", "memory", text)
+    return queued.call_args[0][0]["insert"]
 
 
-class TestWhichIdEachConditionBinds(unittest.TestCase):
-    def test_named_profile_binds_the_bare_id_for_the_tag_and_its_own_id_for_the_prefix(self):
+def _skill_row(host):
+    """The row a skill is stored as under *host*; no host is the host-less
+    legacy corpus."""
+    return ss.format_skill_payload(ss.SkillInfo(name="pdf", description="Reads PDF files"), "meta", host)[0]
+
+
+def _capture_rows(p):
+    """The three rows the provider writes on its own (#28), unembedded."""
+    p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True),
+                     capture=frozenset({"turn", "session", "skill_usage"}))
+    with patch.object(p, "_queue_background_insert") as queued:
+        p.sync_turn(USER, "it runs nightly")
+        p.on_session_end(MESSAGES)
+        p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
+    return [c.kwargs for c in queued.call_args_list]
+
+
+def _like(pattern, text):
+    """SQL's `text LIKE pattern ESCAPE '\\'`."""
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 1
+            out.append(re.escape(pattern[i]))
+        else:
+            out.append(".*" if ch == "%" else "." if ch == "_" else re.escape(ch))
+        i += 1
+    return re.fullmatch("".join(out), text, re.S) is not None
+
+
+def _claims(sql, binds, row):
+    """Whether the scan statement *sql* with *binds* selects *row*, a row
+    without an embedding. The host conditions are read out of the statement
+    itself: alternatives joined by OR, each one condition or several joined
+    by AND. A condition this reader does not know is an error, never a
+    silent False."""
+    where = re.fullmatch(re.escape(SCAN_HEAD) + r"\((.*)\)" + re.escape(SCAN_TAIL), sql)
+    if where is None:
+        raise AssertionError(f"not the scan statement: {sql}")
+    host = (row.get("metadata") or {}).get("host")
+
+    def holds(condition):
+        like = re.fullmatch(r"memory_id LIKE (?::(\w+)|'([^']*)') ESCAPE '\\'", condition)
+        if like:
+            return _like(binds[like.group(1)] if like.group(1) else like.group(2), row["memory_id"])
+        tag = re.fullmatch(r"HOST_TAG = :(\w+)", condition)
+        if tag:
+            return host is not None and host == binds[tag.group(1)]  # NULL equals nothing
+        raise AssertionError(f"unknown condition in the scan statement: {condition}")
+
+    alternatives = where.group(1).replace(HOST_TAG, "HOST_TAG").split(" OR ")
+    return any(all(holds(c) for c in alt.strip("()").split(" AND ")) for alt in alternatives)
+
+
+class TestStatementAndBinds(unittest.TestCase):
+    def test_the_statement_has_three_conditions(self):
+        p, _, cur = _provider()
+        for profile, explicit in ((None, None), ("work", None), ("work", "Box-1")):
+            with self.subTest(profile=profile, explicit=explicit):
+                with _identity(profile=profile, explicit=explicit):
+                    sql, binds = _scan(p, cur, limit=7)
+                self.assertEqual(sql, SCAN_SQL)
+                self.assertEqual(sorted(binds), ["bare_host", "host", "n", "skill_pfx"])
+                self.assertEqual(binds["n"], 7)
+
+    def test_named_profile_binds_its_own_id_twice_and_the_bare_id_for_mirror_rows(self):
         p, _, cur = _provider()
         with _identity(profile="work"):
             binds = _scan_binds(p, cur)
-            tag = _mirror_tag(p)
+            mirror = _mirror_row(p)
             self.assertEqual(oracle_plugin.get_host_id(), "testbox-work")
         self.assertEqual(binds, {
-            "n": oracle_plugin._BACKFILL_STARTUP_LIMIT,
-            "host": "testbox",
-            "skill_pfx": "skill:testbox-work:%",
+            "n": LIMIT, "skill_pfx": "skill:testbox-work:%", "host": "testbox-work", "bare_host": "testbox",
         })
-        # The id the scan asks for is the id the profile's mirror rows carry.
-        self.assertEqual(binds["host"], tag)
+        # The bare id the scan asks for is the id the profile's mirror rows carry.
+        self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
-    def test_default_profile_binds_one_id_for_both(self):
+    def test_default_profile_binds_one_id_for_all_three(self):
         p, _, cur = _provider()
         with _identity():
             binds = _scan_binds(p, cur)
-            tag = _mirror_tag(p)
-        self.assertEqual(binds, {
-            "n": oracle_plugin._BACKFILL_STARTUP_LIMIT,
-            "host": "testbox",
-            "skill_pfx": "skill:testbox:%",
-        })
-        self.assertEqual(binds["host"], tag)
+            mirror = _mirror_row(p)
+        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:testbox:%", "host": "testbox", "bare_host": "testbox"})
+        self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
-    def test_explicit_host_id_is_bound_verbatim_for_both_under_a_named_profile(self):
+    def test_explicit_host_id_is_bound_verbatim_for_all_three_under_a_named_profile(self):
         p, _, cur = _provider()
         with _identity(hostname="Other", profile="work", explicit="Box-1"):
             binds = _scan_binds(p, cur)
-            tag = _mirror_tag(p)
-        self.assertEqual(binds, {
-            "n": oracle_plugin._BACKFILL_STARTUP_LIMIT,
-            "host": "Box-1",
-            "skill_pfx": "skill:Box-1:%",
-        })
-        self.assertEqual(binds["host"], tag)
-
-    def test_the_statement_keeps_its_two_conditions(self):
-        p, _, cur = _provider()
-        with _identity(profile="work"):
-            p._requeue_null_embeddings(limit=7)
-        sql = " ".join(cur.execute.call_args[0][0].split())
-        self.assertIn(
-            "WHERE embedding IS NULL AND content IS NOT NULL "
-            "AND (memory_id LIKE :skill_pfx ESCAPE '\\' "
-            "OR JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host') = :host) "
-            "ORDER BY created_at DESC FETCH FIRST :n ROWS ONLY",
-            sql,
-        )
-        self.assertEqual(cur.execute.call_args[0][1]["n"], 7)
+            mirror = _mirror_row(p)
+        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:Box-1:%", "host": "Box-1", "bare_host": "Box-1"})
+        self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
     def test_ids_handed_in_are_bound_as_given(self):
         # The start-up scan hands in both ids, resolved where it was
@@ -143,75 +212,208 @@ class TestWhichIdEachConditionBinds(unittest.TestCase):
         with patch.object(oracle_plugin, "get_host_id") as profile_id, \
                 patch.object(oracle_plugin, "_bare_host_id") as bare_id:
             binds = _scan_binds(p, cur, host_id="hosta-work", bare_host_id="hosta")
-        self.assertEqual(binds["host"], "hosta")
-        self.assertEqual(binds["skill_pfx"], "skill:hosta-work:%")
+        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:hosta-work:%", "host": "hosta-work", "bare_host": "hosta"})
         profile_id.assert_not_called()
         bare_id.assert_not_called()
 
     def test_an_id_not_handed_in_is_resolved_on_its_own(self):
         # One id says nothing about the other: a caller that names only the
-        # profile's id does not get it as the tag, and the other way round.
+        # profile's id does not get it as the bare id, and the other way round.
         p, _, cur = _provider()
         with patch.object(oracle_plugin, "get_host_id", return_value="hostb-dev"), \
                 patch.object(oracle_plugin, "_bare_host_id", return_value="hostb"):
-            only_profile = dict(_scan_binds(p, cur, host_id="hosta-work"))
-            only_bare = dict(_scan_binds(p, cur, bare_host_id="hosta"))
-        self.assertEqual((only_profile["skill_pfx"], only_profile["host"]), ("skill:hosta-work:%", "hostb"))
-        self.assertEqual((only_bare["skill_pfx"], only_bare["host"]), ("skill:hostb-dev:%", "hosta"))
+            only_profile = _scan_binds(p, cur, host_id="hosta-work")
+            only_bare = _scan_binds(p, cur, bare_host_id="hosta")
+        self.assertEqual(
+            only_profile, {"n": LIMIT, "skill_pfx": "skill:hosta-work:%", "host": "hosta-work", "bare_host": "hostb"})
+        self.assertEqual(
+            only_bare, {"n": LIMIT, "skill_pfx": "skill:hostb-dev:%", "host": "hostb-dev", "bare_host": "hosta"})
 
-    def test_wildcards_are_escaped_in_the_prefix_and_left_alone_in_the_tag(self):
-        # The prefix is a LIKE pattern, the tag an equality: an explicit
+    def test_wildcards_are_escaped_in_the_prefix_and_left_alone_in_the_tags(self):
+        # The prefix is a LIKE pattern, the tags are equalities: an explicit
         # HERMES_HOST_ID is used verbatim, so only the pattern needs escaping.
         p, _, cur = _provider()
         binds = _scan_binds(p, cur, host_id="Box%1_a", bare_host_id="Box%1_a")
-        self.assertEqual(binds["skill_pfx"], "skill:Box\\%1\\_a:%")
-        self.assertEqual(binds["host"], "Box%1_a")
+        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:Box\\%1\\_a:%", "host": "Box%1_a", "bare_host": "Box%1_a"})
+
+    def test_the_mirror_condition_names_the_prefix_mirror_ids_are_built_with(self):
+        # on_memory_write builds the id, _delete_memory_mirror finds mirrors
+        # by the same prefix, and the scan's third condition uses it too.
+        p, _, cur = _provider()
+        with _identity(profile="work"):
+            sql, _ = _scan(p, cur)
+            mirror = _mirror_row(p)
+        self.assertRegex(mirror["memory_id"], r"\Amd_[0-9a-f]{16}\Z")
+        self.assertIn("memory_id LIKE 'md\\_%' ESCAPE '\\'", sql)
+        self.assertTrue(_like("md\\_%", mirror["memory_id"]))
+        self.assertFalse(_like("md\\_%", "mdx" + mirror["memory_id"][3:]))  # the underscore is literal
+        p._delete_memory_mirror("memory", "likes tea", host="testbox")
+        self.assertIn("memory_id LIKE 'md\\_%' ESCAPE '\\'", " ".join(cur.execute.call_args[0][0].split()))
 
 
-class TestCaptureRowsMatchNeitherCondition(unittest.TestCase):
+class TestWhichRowsEachProfileClaims(unittest.TestCase):
+    """The statement the scan sent, read against the rows the plugin stores.
+    One machine, testbox, with the default profile and the named profiles
+    work and dev; every row is without an embedding."""
+
+    def _rows(self):
+        p, _, _ = _provider()
+        with _identity():
+            mirror = _mirror_row(p)
+            capture = _capture_rows(p)
+        with _identity(profile="work"):
+            mirror_of_work = _mirror_row(p, "prefers coffee")
+        with _identity(hostname="OtherBox"):
+            mirror_elsewhere = _mirror_row(p)
+        rows = {
+            "mirror row written under the default profile": mirror,
+            "mirror row written under the profile work": mirror_of_work,
+            "mirror row of another machine": mirror_elsewhere,
+            "mirror row older than the tag": dict(mirror, metadata={"kind": "builtin"}),
+            "skill row of the default profile": _skill_row("testbox"),
+            "skill row of the profile work": _skill_row("testbox-work"),
+            "skill row of the profile dev": _skill_row("testbox-dev"),
+            "skill row of another machine": _skill_row("otherbox"),
+            "skill row of the host-less legacy corpus": _skill_row(""),
+            "fact stored by a tool": {"memory_id": "fact_0123456789abcdef", "metadata": {"kind": "tool"}},
+            "row under a caller-chosen id that begins like a mirror id": {
+                "memory_id": "md_notes", "metadata": {"kind": "tool", "tags": ["notes"]}},
+            "row outside the corpus tagged with the bare id": {
+                "memory_id": "fact_aaaaaaaaaaaaaaaa", "metadata": {"host": "testbox"}},
+            "row outside the corpus tagged with the id of work": {
+                "memory_id": "fact_bbbbbbbbbbbbbbbb", "metadata": {"host": "testbox-work"}},
+        }
+        self.assertEqual(len(capture), 3)
+        rows.update({f"capture row {i} ({c['metadata']['kind']})": c for i, c in enumerate(capture)})
+        return rows
+
+    def _claimed(self, rows, profile=None, explicit=None, hostname="TestBox.example.net"):
+        """(names claimed by the statement the scan sends, names claimed by
+        the statement of before #69 with the binds it had)."""
+        p, _, cur = _provider()
+        with _identity(hostname=hostname, profile=profile, explicit=explicit):
+            sql, binds = _scan(p, cur)
+        old_binds = {"n": binds["n"], "skill_pfx": binds["skill_pfx"], "host": binds["host"]}
+        return (
+            {name for name, row in rows.items() if _claims(sql, binds, row)},
+            {name for name, row in rows.items() if _claims(OLD_SCAN_SQL, old_binds, row)},
+        )
+
+    def test_the_rows_are_what_the_writers_store(self):
+        rows = self._rows()
+        self.assertEqual(rows["mirror row written under the profile work"]["metadata"]["host"], "testbox")
+        self.assertEqual(rows["mirror row of another machine"]["metadata"]["host"], "otherbox")
+        default_skill = rows["skill row of the default profile"]
+        self.assertEqual((default_skill["memory_id"], default_skill["metadata"]["host"]), ("skill:testbox:pdf:c0", "testbox"))
+        work_skill = rows["skill row of the profile work"]
+        self.assertEqual((work_skill["memory_id"], work_skill["metadata"]["host"]), ("skill:testbox-work:pdf:c0", "testbox-work"))
+        legacy = rows["skill row of the host-less legacy corpus"]
+        self.assertEqual((legacy["memory_id"], "host" in legacy["metadata"]), ("skill:pdf:c0", False))
+
+    def test_a_named_profile_claims_its_skill_rows_and_the_mirror_rows_under_the_bare_id(self):
+        new, old = self._claimed(self._rows(), profile="work")
+        self.assertEqual(new, {
+            "mirror row written under the default profile",
+            "mirror row written under the profile work",
+            "skill row of the profile work",
+            "row outside the corpus tagged with the id of work",
+        })
+        # What #69 adds for a named profile: the mirror rows, and only them.
+        self.assertEqual(new - old, {
+            "mirror row written under the default profile",
+            "mirror row written under the profile work",
+        })
+        self.assertEqual(old - new, set())
+
+    def test_a_named_profile_does_not_claim_the_default_profiles_skill_rows(self):
+        # They carry the bare id as their tag, as mirror rows do, and their
+        # id says whose they are.
+        rows = self._rows()
+        for profile in ("work", "dev"):
+            new, _ = self._claimed(rows, profile=profile)
+            self.assertNotIn("skill row of the default profile", new)
+            self.assertNotIn("row outside the corpus tagged with the bare id", new)
+            self.assertIn("mirror row written under the default profile", new)
+        self.assertNotIn("skill row of the profile work", self._claimed(rows, profile="dev")[0])
+
+    def test_the_default_profile_claims_what_it_claimed(self):
+        new, old = self._claimed(self._rows())
+        self.assertEqual(new, old)
+        self.assertEqual(new, {
+            "mirror row written under the default profile",
+            "mirror row written under the profile work",
+            "skill row of the default profile",
+            "row outside the corpus tagged with the bare id",
+        })
+
+    def test_an_explicit_host_id_claims_what_it_claimed(self):
+        p, _, _ = _provider()
+        with _identity(hostname="Other", profile="work", explicit="Box-1"):
+            mirror = _mirror_row(p)
+        rows = dict(self._rows(), **{
+            "mirror row under the explicit id": mirror,
+            "skill row under the explicit id": _skill_row("Box-1"),
+            "skill row of the machine's own name": _skill_row("other"),
+        })
+        new, old = self._claimed(rows, hostname="Other", profile="work", explicit="Box-1")
+        self.assertEqual(new, old)
+        self.assertEqual(new, {"mirror row under the explicit id", "skill row under the explicit id"})
+
+    def test_no_profile_claims_less_than_before(self):
+        rows = self._rows()
+        for profile, explicit in ((None, None), ("work", None), ("dev", None), (None, "Box-1"), ("work", "testbox")):
+            with self.subTest(profile=profile, explicit=explicit):
+                new, old = self._claimed(rows, profile=profile, explicit=explicit)
+                self.assertEqual(old - new, set())
+
+    def test_rows_without_a_host_tag_are_claimed_by_no_profile(self):
+        rows = self._rows()
+        untagged = {name for name, row in rows.items() if "host" not in (row.get("metadata") or {})}
+        self.assertEqual(len(untagged), 7)  # three capture rows, the old mirror, the legacy skill, two tool rows
+        for profile, explicit in ((None, None), ("work", None), ("work", "Box-1")):
+            with self.subTest(profile=profile, explicit=explicit):
+                new, _ = self._claimed(rows, profile=profile, explicit=explicit)
+                self.assertEqual(new & untagged, set())
+
+
+class TestCaptureRowsMatchNoCondition(unittest.TestCase):
     """#28: the turn, session and skill-use rows are stored without an
-    embedding on purpose. They carry no host tag and no skill-corpus id, so
-    neither condition of the scan can claim them, under any profile."""
+    embedding on purpose. They carry no host tag, no skill-corpus id and no
+    mirror id, so no condition of the scan can claim them, under any
+    profile."""
 
-    def _capture_rows(self, p):
-        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True),
-                         capture=frozenset({"turn", "session", "skill_usage"}))
-        p._queue_background_insert = MagicMock()
-        p.sync_turn(USER, "it runs nightly")
-        p.on_session_end(MESSAGES)
-        p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
-        return [c.kwargs for c in p._queue_background_insert.call_args_list]
-
-    def test_no_capture_row_carries_a_host_tag_or_a_skill_corpus_id(self):
+    def test_no_capture_row_carries_a_host_tag_a_skill_corpus_id_or_a_mirror_id(self):
         for profile, explicit in ((None, None), ("work", None), ("work", "Box-1")):
             with self.subTest(profile=profile, explicit=explicit):
                 p, _, cur = _provider()
                 with _identity(profile=profile, explicit=explicit):
-                    binds = _scan_binds(p, cur)
-                    rows = self._capture_rows(p)
-                self.assertEqual(len(rows), 3)
+                    sql, binds = _scan(p, cur)
+                    rows = _capture_rows(p)
+                self.assertEqual(sorted(r["metadata"]["kind"] for r in rows), ["session_end", "skill_usage", "turn"])
                 # The pattern is the literal prefix and one trailing wildcard.
                 prefix = binds["skill_pfx"][:-1]
                 self.assertTrue(prefix.startswith("skill:") and prefix.endswith(":"), prefix)
                 self.assertNotIn("%", prefix)
                 for row in rows:
                     self.assertFalse(row["embed"], row)
-                    # metadata.host is absent: the tag condition compares NULL.
+                    # metadata.host is absent: both tag conditions compare NULL.
                     self.assertNotIn("host", row["metadata"], row)
                     self.assertFalse(row["memory_id"].startswith("skill:"), row)
+                    self.assertFalse(row["memory_id"].startswith("md_"), row)
+                    self.assertFalse(_claims(sql, binds, row), row)
 
-    def test_a_mirror_row_is_what_the_tag_condition_is_for(self):
+    def test_a_mirror_row_is_what_the_third_condition_is_for(self):
         # The contrast: the one row kind the provider writes with a host tag
-        # outside the skill corpus, and the tag is the one the scan binds.
+        # outside the skill corpus. Its tag is the bare id the scan binds,
+        # and it is embedded like any explicit write.
         p, _, cur = _provider()
         with _identity(profile="work"):
-            binds = _scan_binds(p, cur)
-            with patch.object(p, "_queue_memory_mirror") as queued:
-                p.on_memory_write("add", "memory", "likes tea")
-        row = queued.call_args[0][0]["insert"]
+            sql, binds = _scan(p, cur)
+            row = _mirror_row(p)
         self.assertTrue(row["memory_id"].startswith("md_"))
-        self.assertEqual(row["metadata"]["host"], binds["host"])
-        self.assertNotIn("embed", row)  # embedded like any explicit write
+        self.assertEqual(row["metadata"], {"kind": "builtin", "host": binds["bare_host"]})
+        self.assertNotIn("embed", row)
+        self.assertTrue(_claims(sql, binds, row))
 
 
 def _scan_provider(fingerprint):
@@ -346,8 +548,9 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
         here = threading.current_thread()
         self.assertEqual(sorted(scheduled), sorted([("profile", here), ("bare", here)]))
         self.assertEqual(resolved_on, scheduled)  # nothing resolved on the scan thread
-        binds = cur.execute.call_args[0][1]
-        self.assertEqual((binds["skill_pfx"], binds["host"]), ("skill:testbox-work:%", "testbox"))
+        self.assertEqual(cur.execute.call_args[0][1], {
+            "n": LIMIT, "skill_pfx": "skill:testbox-work:%", "host": "testbox-work", "bare_host": "testbox",
+        })
 
     def test_one_scan_for_each_profile_under_a_race(self):
         ids = {"work": ("testbox-work", "testbox"), "dev": ("testbox-dev", "testbox")}

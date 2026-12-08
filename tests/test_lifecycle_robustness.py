@@ -324,30 +324,29 @@ class TestBackfillWorker(unittest.TestCase):
         sql = self.cur.execute.call_args[0][0]
         self.assertIn("embedding IS NULL", sql)
         # Host-scoped (#41): only this host's skill rows and rows tagged with
-        # its host id are claimed; the limit bind is unchanged.
+        # its host id are claimed; the limit bind is unchanged. The bare host
+        # id is bound for the memory mirror rows (#69).
         self.assertIn("memory_id LIKE :skill_pfx ESCAPE '\\'", sql)
         self.assertIn("JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host') = :host", sql)
         self.assertEqual(
             self.cur.execute.call_args[0][1],
-            {"n": 7, "host": "testhost", "skill_pfx": "skill:testhost:%"},
+            {"n": 7, "host": "testhost", "bare_host": "testhost", "skill_pfx": "skill:testhost:%"},
         )
         self.assertEqual([c.args for c in q.call_args_list], [("a", "x"), ("c", "z")])
 
     def test_requeue_scan_escapes_like_wildcards_in_an_explicit_host(self):
-        # An explicit HERMES_HOST_ID is used verbatim (#14 option B) and is
-        # both ids of the scan (#69), so a wildcard inside it must not widen
-        # the LIKE prefix.
+        # An explicit HERMES_HOST_ID is used verbatim (#14 option B), so a
+        # wildcard inside it must not widen the LIKE prefix.
         self.cur.fetchall.return_value = []
-        self.p._requeue_null_embeddings(host_id="Box%1", bare_host_id="Box%1")
+        self.p._requeue_null_embeddings(host_id="Box%1")
         binds = self.cur.execute.call_args[0][1]
         self.assertEqual(binds["skill_pfx"], "skill:Box\\%1:%")
         self.assertEqual(binds["host"], "Box%1")
 
     def test_requeue_scan_claims_only_the_resolved_host_id(self):
-        """#41 + #14 option B: the scan's skill prefix is get_host_id() -- the
+        """#41 + #14 option B: the scan's host filter is get_host_id() -- the
         bare id for the default profile, -<profile> for a named profile, an
-        explicit HERMES_HOST_ID verbatim. Its host tag is the bare host id on
-        every profile, the tag the memory mirror rows carry (#69)."""
+        explicit HERMES_HOST_ID verbatim."""
         self.cur.fetchall.return_value = []
 
         def _resolved_host(hostname, hermes_home=None, hermes_host_id=None):
@@ -364,16 +363,14 @@ class TestBackfillWorker(unittest.TestCase):
                         patch.dict(sys.modules, {"hermes_constants": None}), \
                         patch("pathlib.Path.home", return_value=root):
                     self.p._requeue_null_embeddings()
-                    binds = self.cur.execute.call_args[0][1]
-                    return binds["skill_pfx"], binds["host"]
+                    return self.cur.execute.call_args[0][1]["host"]
 
-        self.assertEqual(_resolved_host("TestBox.example.net"), ("skill:testbox:%", "testbox"))
+        self.assertEqual(_resolved_host("TestBox.example.net"), "testbox")
         with tempfile.TemporaryDirectory() as td:
             prof = Path(td).resolve() / "profiles" / "work"
             prof.mkdir(parents=True)
-            self.assertEqual(
-                _resolved_host("TestBox", hermes_home=str(prof)), ("skill:testbox-work:%", "testbox"))
-        self.assertEqual(_resolved_host("Other", hermes_host_id="Box-1"), ("skill:Box-1:%", "Box-1"))
+            self.assertEqual(_resolved_host("TestBox", hermes_home=str(prof)), "testbox-work")
+        self.assertEqual(_resolved_host("Other", hermes_host_id="Box-1"), "Box-1")
 
     def test_startup_scan_once_per_fingerprint_and_primary_only(self):
         self.p._pool_fingerprint = "fp-test-scan-%d" % id(self)
