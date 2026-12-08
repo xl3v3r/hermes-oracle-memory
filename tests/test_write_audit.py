@@ -1027,6 +1027,38 @@ class TestLogScan(_AuditCase):
                          ("lifecycle-event-dropped", "edited", "my-skill"))
         self.assertEqual((event["session"], event["session_from"]), ("sess-tagged", "log tag"))
 
+    def test_skill_event_drop_lines_as_the_provider_logs_them(self):
+        # The reason of this line is an argument of its format string: the scan names
+        # both reasons the provider gives, each taken from the provider itself.
+        import tests.conftest  # noqa: F401
+        import __init__ as oracle_plugin
+
+        cases = {
+            "u:owui:alice": "this provider is user-scoped and no provider that writes skill events is live "
+                            "in this process",
+            None: "no usable Oracle provider in this process",
+        }
+        for scope, reason in cases.items():
+            with self.subTest(scope=scope):
+                p = oracle_plugin.OracleMemoryProvider()
+                p._scope_id = scope
+                with patch.object(p, "_revive_with_last_config", return_value=False), \
+                        self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+                    p.on_skill_lifecycle(action="edited", skill_name="my-skill")
+                message = logs.records[0].getMessage()
+                self.assertTrue(message.startswith("on_skill_lifecycle: dropping edited event for skill 'my-skill': "),
+                                message)
+                files = {"agent.log": _log_line(message, tag=" [sess-tagged]")}
+                events = self._events(files)
+                self.assertEqual(len(events), 1)
+                event = events[0]
+                self.assertEqual((event["kind"], event["action"], event["skill"], event["reason"]),
+                                 ("lifecycle-event-dropped", "edited", "my-skill", reason))
+                self.assertEqual((event["memory_id"], event["row_kind"], event["session"]),
+                                 (None, None, "sess-tagged"))
+                self.assertFalse(event["recoverable"])
+                self.assertIn(f"reason={reason!r}", self._scan_text(files))
+
     def test_rotated_logs_are_read(self):
         report = self._scan({
             "agent.log": _log_line("oracle background insert dropped: provider shut down; kind=turn "

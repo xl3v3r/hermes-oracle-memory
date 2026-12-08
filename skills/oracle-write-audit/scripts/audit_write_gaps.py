@@ -180,6 +180,7 @@ LOG_REASONS: tuple[str, ...] = (
     "session note not built",
     "not queued",
     "no usable Oracle provider in this process",
+    "this provider is user-scoped and no provider that writes skill events is live in this process",
     "usage row not built",
     "cannot resolve skill roots",
 )
