@@ -279,17 +279,31 @@ either way.
   provider-tool surface and the rules block. The `oracle` toolset copy survives.
 - **The `memory` relationship**: `hermes tools enable memory` restores the
   built-in path; with it on, the `oracle` toolset copy is redundant but harmless.
-- **Default-on**: the `oracle` toolset is on for a platform until an operator
-  saves a toolset list without it.
-- **To disable**: `hermes tools disable oracle` (add `--platform <p>` for
-  another platform). `hermes tools enable oracle` turns it back on.
+- **Default-on**: the `oracle` toolset is on for a platform until it is
+  switched off there.
+- **`hermes tools` does not know it**: `hermes tools list` has no `oracle` row,
+  and `hermes tools enable oracle` and `hermes tools disable oracle` print
+  `Unknown toolset 'oracle'` (run on Hermes 0.21.6 and 0.23.6): that command
+  does not load a memory-provider plugin. The toolset is switched in
+  `config.yaml` instead.
+- **To switch it off**: list `oracle` in `agent.disabled_toolsets`, for example
+  with `hermes config set agent.disabled_toolsets '["oracle"]'` where that list
+  is otherwise empty. It applies to every platform.
+- **To get the tools back** for a session that has none: where the toolset is
+  switched off, take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.<platform>` exists, add `oracle` to it, then start a new session.
+  Where it did not register, run `hermes tools enable memory --platform <platform>`, then start a new session.
+  This is the operator's decision: the texts a session receives say who can
+  make the change, and that the agent does not make it on its own.
+  The README section "If the `oracle_*` tools are missing" has the details.
 - **Never silent**: if the rules block is withheld and the `oracle_*` tools
   cannot reach the session anyway — the `oracle` toolset is off too, or this
   Hermes build exposes no `PluginContext.register_tool` — the first-turn rules
-  digest carries an explicit warning instead: it names the situation, gives the
-  command that fixes it, and tells the agent not to fall back to a side-process
-  import or to `MEMORY.md`. The same warning goes to `agent.log`, and a partial
-  registry failure is logged at load time naming the tools affected.
+  digest carries an explicit warning instead: it names the situation, says who
+  can bring the tools back and how, and tells the agent not to fall back to a
+  side-process import or to `MEMORY.md`. A warning with the plain instruction
+  goes to `agent.log`, and a partial registry failure is logged at load time
+  naming the tools affected. From the second turn on, recall carries the same
+  state in its skills heading.
 
 Under `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` the plugin also enforces the
 policy directly: a `pre_tool_call` hook refuses the built-in `memory` tool and
@@ -318,7 +332,7 @@ Operator diagnostics for a blank tool surface:
 
 ```bash
 python3 scripts/doctor.py --env-file <path to the env file>
-hermes tools list --platform cli          # shows whether memory / oracle are on
+hermes tools list --platform cli          # shows whether memory is on; the oracle toolset has no row there
 ```
 
 ---

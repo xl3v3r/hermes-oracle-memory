@@ -57,8 +57,12 @@ STATEMENT = (
     + ORDER + " FETCH FIRST :lim ROWS ONLY"
 )
 
-# SHA-256 of the prompt text on the base of this change (master 6aca6ed), for
-# a provider with agent id "test-agent". A profile without oracle_only must
+# SHA-256 of the prompt text of the code without the standing-instructions
+# change (#72), for a provider with agent id "test-agent". The "block" and
+# "no-pool" rows are taken on the base of that change (master 6aca6ed). The
+# "digest" and "digest-w" rows are taken on 4bcb9ad, the commit that changed
+# the first-turn note for #71 and does not contain the standing-instructions
+# change. A profile without oracle_only must
 # keep receiving exactly this text; a profile with oracle_only receives it
 # too while no row carries both tags. A deliberate edit of a rule text
 # changes these: the failing assertion prints the new value.
@@ -81,21 +85,21 @@ BASE = {
     },
     # pre_llm_call on the first turn with the block withheld, tools offered
     "digest": {
-        "none": "709a50f7c7dd28c34baf62ee8b44d868d3314e1aa85c403473e3c4583b9ada86",
-        "write_ahead": "d3d240647190fe92b3f10307c40d45f8c268b00a35514ebf9525613b52988612",
-        "confidence_tags": "261c9626fcb0515ec778a7f43d8987fd47cbcbbe444c22d936a45b82d3775777",
-        "write_ahead+confidence_tags": "7cf451b4053840d6b1be891cebd0953fb324655baced15322013f5ebc659e659",
-        "oracle_only": "32b5335f26e75ef20c68fb67156275922f0d4707cc5149a53d1eb0d27d884c24",
-        "oracle_only+write_ahead+confidence_tags": "db70651c70a95df9df0725f8a25f69d3cce2dd119eba4899cd4add19d2ae84dc",
+        "none": "f16ebcb9af809d5b60a2991fd5a35a9c9e26f4699344608384038b62093b6165",
+        "write_ahead": "aa54871b2c0b30eac9f73d37ad183f018e5ed5badffc2b27003d233df923e281",
+        "confidence_tags": "e909f503ea7aa2673c5f337b1be574f3f67ef8eb3cb8b6f0c54f5b8c1970c3d2",
+        "write_ahead+confidence_tags": "bb5fbdc705428cc17ddf188783528ed3169ff45d6e3578b901ec3c97d6b7ffd3",
+        "oracle_only": "52c0758cba0e5f2836c4d69ad9f42ab96252fb85098ea03d91dced9771b7d604",
+        "oracle_only+write_ahead+confidence_tags": "0dc10ff9cc4d813102e65140f4f35dd9a41882001116050dd50e4a4b716df1d2",
     },
     # the same with the plugin's own toolset disabled (the digest warns)
     "digest-w": {
-        "none": "4c204ae7ad4f736ac57f4b97056e41dc0b91e07c34b971ad416b60faebdec214",
-        "write_ahead": "df6108b339147422c80a4d5f0a48191b35d027dc555ba0d153aa2ff720fe598d",
-        "confidence_tags": "c68e73c1525000126204a66c471ce7f862e7cad75e3f2e9d85f7c51c6307cbc2",
-        "write_ahead+confidence_tags": "f122c5d19f7a0b1690531253a2c0a4cd0431b404e46df575760ce78963669aae",
-        "oracle_only": "a3db0f1b1e757b8dfead692c0b3b369c0ac272f291f9b3be77091776717b94c8",
-        "oracle_only+write_ahead+confidence_tags": "dbc8db1ad5619252aafd2efc1a2484a22e9e1d359ab1f7a87d601fe4a3bbc514",
+        "none": "a12679b0d64f232b3e1ebd4f8ea83fd99c3a44f979a294794178597422cbcc33",
+        "write_ahead": "341a62e077fb35a78eb70ec2157de060c7214f3c0a853c463e604d2933cb3ffb",
+        "confidence_tags": "20b8ad21beb9369d41c0d28d5a616aaefca15c58de6a93be42e1086ebc4afbe9",
+        "write_ahead+confidence_tags": "c0f80f4151c8b49f5aa6f3491640844ef0eff0ffb777d1971b42e7d33017b128",
+        "oracle_only": "89e54b352dff5d91df6407b9a9f930e798bbd2d73ab77531e364bdd4cb087ab3",
+        "oracle_only+write_ahead+confidence_tags": "6e81cce2c1ef94ed7b8e5464b263413ec26c82f1441393d311d9578fd24fc2cf",
     },
 }
 WITHOUT_ONLY = ("none", "write_ahead", "confidence_tags", "write_ahead+confidence_tags")

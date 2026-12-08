@@ -330,15 +330,27 @@ either way.
   `oracle` toolset copy survives that.
 - **The `memory` relationship**: `hermes tools enable memory` restores the
   built-in path; with it on, the `oracle` toolset copy is redundant but harmless.
-- **Default-on**: the `oracle` toolset is on for a platform until an operator
-  saves a toolset list without it.
-- **To disable**: `hermes tools disable oracle` (add `--platform <p>` for
-  another platform). `hermes tools enable oracle` turns it back on.
+- **Default-on**: the `oracle` toolset is on for a platform until it is
+  switched off there.
+- **`hermes tools` does not know it**: `hermes tools list` has no `oracle` row,
+  and `hermes tools enable oracle` and `hermes tools disable oracle` print
+  `Unknown toolset 'oracle'` (run on Hermes 0.21.6 and 0.23.6): that command
+  takes plugin toolsets from general plugin discovery, which does not load a
+  memory-provider plugin, so the name exists only in a process that runs
+  sessions. The toolset is switched in `config.yaml` instead.
+- **To switch it off**: list `oracle` in `agent.disabled_toolsets`, for example
+  with `hermes config set agent.disabled_toolsets '["oracle"]'` where that list
+  is otherwise empty. It applies to every platform. To switch it back on, see
+  [If the `oracle_*` tools are missing](#if-the-oracle_-tools-are-missing).
+- **In the deferred catalog**: with `memory` off, Hermes may keep the tools out
+  of the model's tool list and offer them through its tool catalog instead
+  (`tool_search`, then `tool_describe`, then `tool_call`). The first-turn rules
+  digest says so.
 - **Never silent**: if the rules block is withheld and the `oracle_*` tools
   cannot reach the session anyway — the `oracle` toolset is off too, or this
   Hermes build exposes no `PluginContext.register_tool` — the first-turn rules
-  digest carries an explicit warning instead: it names the situation, gives the
-  command that fixes it, and tells the agent not to fall back to a side-process
+  digest carries an explicit warning instead: it names the situation, says what
+  brings the tools back, and tells the agent not to fall back to a side-process
   import or to `MEMORY.md`. The same warning goes to `agent.log`, and a partial
   registry failure is logged at load time naming the tools affected.
 
@@ -361,6 +373,47 @@ See [POSTMORTEM.md](POSTMORTEM.md).
   `write_failures` and the `write_loss` note are not touched.
 - The user's standing instructions are sent with every session:
   [Standing instructions under `oracle_only`](#standing-instructions-under-oracle_only).
+
+### If the `oracle_*` tools are missing
+
+A session has no `oracle_*` tool when the `memory` toolset is off for its
+platform and the plugin's own `oracle` toolset does not reach it either: it is
+switched off (`oracle` in `agent.disabled_toolsets`, or listed under
+`known_plugin_toolsets.<platform>` and absent from `platform_toolsets.<platform>`),
+or it did not register in that process. The plugin recognises the state with or
+without a saved toolset list for the platform: without one Hermes resolves the
+platform's defaults minus what `agent.disabled_toolsets` names, and the plugin
+asks Hermes. A toolset that is off can be the operator's choice, for example on
+a gateway that faces the public.
+
+- **What the session is told**: the first-turn warning above, once. It says
+  that no `oracle_*` tool is offered, that an operator or the user can switch
+  the tools back on and how, and that the agent does not make that change
+  itself: it tells the user when the missing tools matter for what they asked,
+  and changes the configuration only if the user asks. On every later turn
+  recall says it in short, without a key or a command: the skills heading reads
+  "listed for reference: they cannot be loaded in this session; the operator can
+  switch the tools back on, not you: see this session's first note or the
+  README" where it used to name `oracle_load_skill`, and one line above the
+  recalled rows says that they are cut to a fixed length and cannot be opened in
+  full. The state is taken once per session, so a change shows in the next
+  session.
+- **Toolset switched off**: take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.<platform>` exists, add `oracle` to it, then start a new session.
+  `<platform>` is the key of the session's platform (`cli` for the desktop app
+  and the terminal UI too); the line in `agent.log` names it. Run on Hermes
+  0.21.6, the oldest the plugin supports, and on 0.23.6: a platform without a
+  saved list has the toolset again once `agent.disabled_toolsets` no longer
+  names it, and a platform with one once the list has the entry, which a later
+  `hermes tools` save keeps.
+- **Toolset not registered**: run `hermes tools enable memory --platform <platform>`, then start a new session.
+  The tools then arrive through the `memory` toolset, together with the built-in
+  `memory` tool, which the plugin refuses under `oracle_only` (above). The
+  command also takes `memory` out of `agent.disabled_toolsets`.
+- **What not to do**: do not import the plugin in a side process to reach the
+  database, and do not write facts to `MEMORY.md` instead. An agent does not
+  make this change on its own: it tells the user, and changes the Hermes
+  configuration only when the user asks it to. The bundled skills carry this
+  section too.
 
 ### Duplicates on `oracle_add`
 

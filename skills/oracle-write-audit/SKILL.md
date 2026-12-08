@@ -21,6 +21,13 @@ Companion to issues #40/#42 in `xl3v3r/hermes-oracle-memory`: the plugin now rep
 - When switching devices and facts established on one device never show up on another.
 - On a schedule (cron) to proactively detect gaps between what sessions attempted and what Oracle holds.
 
+## If the `oracle_*` tools are missing
+
+A session can be without them: the `memory` toolset is off for its platform, and the plugin's own `oracle` toolset is off too or did not register. That can be the operator's choice. The audit script needs no tool and runs all the same; the recovery steps that re-issue or verify a call through an `oracle_*` tool cannot run from that session.
+
+- **Who can get them back**: An operator or the user can switch the tools back on: where the plugin's `oracle` toolset is switched off, by taking `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.<platform>` exists, adding `oracle` to it; where it did not register, by running `hermes tools enable memory --platform <platform>`. A session started after that has them. Do not make this change yourself: tell the user when the missing tools matter for what they asked, and change the Hermes configuration only if the user asks you to.
+- **What not to do**: do not import the plugin in a side process to reach the database, and do not write the facts to `MEMORY.md` instead. Say what is missing and stop.
+
 ## Quick start
 
 ```bash
