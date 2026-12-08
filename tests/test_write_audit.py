@@ -863,6 +863,7 @@ _KIND_OF_FORMAT = (
 # WARNINGs of the same families that report no lost row: nothing was dropped
 # (the write waits in the queue) or the skill text itself is at fault.
 _NOT_A_LOSS = (
+    "oracle background insert: writer not started",  # #85: the row waits in the queue too
     "oracle memory mirror: writer not started",
     # #72: the write was mirrored; the line reports that it happened under oracle_only
     "oracle memory mirror: a built-in memory write happened although oracle_only is on",

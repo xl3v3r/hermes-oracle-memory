@@ -1158,9 +1158,10 @@ class TestApiServerRefusedSession(unittest.TestCase):
             with self.subTest(mode=mode, setting=setting, kwargs=kwargs):
                 with self.assertLogs(oracle_plugin.logger, level="ERROR"):
                     p, pool = _initialize(mode, setting, **kwargs)
+                # Nothing is reported either: the refusal was the report (#103).
                 with patch.object(oracle_plugin, "_acquire_shared_pool") as create_pool, \
                         patch.object(p, "_search") as search, patch.object(p, "_insert") as insert, \
-                        self.assertLogs(oracle_plugin.logger, level="WARNING"):
+                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
                     p.on_turn_start(1, "what did we decide about the launch date")
                     p.queue_prefetch("what did we decide about the launch date")
                     self.assertEqual(p.prefetch("what did we decide about the launch date"), "")

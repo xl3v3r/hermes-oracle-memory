@@ -344,15 +344,14 @@ class TestNotKept(_Home):
             p.initialize("sess-1", hermes_home=str(self.home), platform="telegram")
         self.assertIn("no memory scope can be bound", p._init_error)
         p._tuning = _tuning("turn")
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        # It has no row to keep: the turn is not queued, not reported and
+        # not counted (#85, #103), so the store is never asked.
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             p.sync_turn("please remember that the deploy window is Tuesday", "noted")
-        self.assertEqual(len(_messages(cm)), 1)
-        self.assertIn("oracle background insert dropped: provider not initialized; kind=turn", _messages(cm)[0])
-        self.assertTrue(_messages(cm)[0].endswith(" kept=no (no memory scope)"))
         self.assertFalse(self.store_file().parent.exists())
         health = p.health()
-        self.assertEqual(health["write_drops"]["background"], 1)  # counted as before (#85)
-        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 1))
+        self.assertEqual(health["write_drops"]["background"], 0)
+        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 0))
 
     def test_a_provider_that_was_never_initialized_keeps_nothing(self):
         p = oracle_plugin.OracleMemoryProvider()

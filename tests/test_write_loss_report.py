@@ -560,5 +560,98 @@ class TestLossSummary(unittest.TestCase):
         self.assertEqual(h["write_failures"], 1)
 
 
+class TestWriterThatCannotStart(unittest.TestCase):
+    """#85 point 2: the row is put on the queue before the writer thread is
+    started. When the start fails the row is still queued, and the next call
+    that starts the writer stores it. That is not a loss: one WARNING says
+    what happened, nothing is counted, and nothing is raised into the hook.
+    It was counted as a drop for the session note ("session note not built")
+    and for a skill-use row ("usage row not built"), and raised out of
+    sync_turn."""
+
+    NOT_STARTED = (
+        r"^oracle background insert: writer not started \(can't start new thread\); the row stays queued; "
+        r"kind=%s memory_id=%s_[0-9a-f]{16} session=%s$"
+    )
+
+    def tearDown(self):
+        with oracle_plugin._LIVE_PROVIDERS_LOCK:
+            oracle_plugin._LIVE_PROVIDERS.clear()
+
+    def _no_thread(self):
+        return patch.object(oracle_plugin, "_spawn_thread", side_effect=RuntimeError("can't start new thread\nmore"))
+
+    def _assert_one_line_and_no_count(self, p, cm, kind, prefix, session):
+        msgs = _messages(cm)
+        self.assertEqual(len(msgs), 1, msgs)
+        self.assertRegex(msgs[0], self.NOT_STARTED % (kind, prefix, session))
+        self.assertNotIn("more", msgs[0])  # the first line of the error only
+        health = p.health()
+        self.assertEqual((health["write_drops"], health["write_failures"]), (ZERO, 0))
+        self.assertEqual(p._write_queue.qsize(), 1)  # the row waits
+
+    def test_turn_stays_queued_and_is_not_counted(self):
+        p = _pooled()
+        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            try:
+                p.sync_turn(USER, "noted", session_id="s1")
+            except RuntimeError as e:
+                self.fail(f"sync_turn raised into its caller with the row queued: {e!r}")
+        self._assert_one_line_and_no_count(p, cm, "turn", "turn", "s1")
+        self.assertNotIn("deploy window", _messages(cm)[0])  # never the row content
+        # A later turn starts the writer: both rows are stored, the count stays at zero.
+        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            p.sync_turn(USER, "noted again", session_id="s1")
+            _settle(p)
+        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["turn", "turn"])
+        self.assertEqual(p.health()["write_drops"], ZERO)
+
+    def test_session_note_stays_queued_and_is_not_counted(self):
+        p = _pooled()
+        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_session_end(MESSAGES)
+        self._assert_one_line_and_no_count(p, cm, "session_end", "sess", "sess-1")
+        self.assertNotIn("not built", _messages(cm)[0])
+        self.assertEqual(_summaries(cm), [])  # no loss, so no summary
+        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            p.sync_turn(USER, "noted", session_id="s1")
+            _settle(p)
+            p._log_loss_summary("shutdown")
+        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["session_end", "turn"])
+        self.assertEqual(p.health()["write_drops"], ZERO)
+
+    def test_skill_use_row_stays_queued_and_is_not_counted(self):
+        p = _pooled("turn", "skill_usage")
+        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p._on_skill_lifecycle_impl(action="used", skill_name="probe", session_id="s1")
+        self._assert_one_line_and_no_count(p, cm, "skill_usage", "skill", "s1")
+        self.assertNotIn("on_skill_lifecycle: dropping", _messages(cm)[0])
+        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            p.sync_turn(USER, "noted", session_id="s1")
+            _settle(p)
+        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["skill_usage", "turn"])
+        self.assertEqual(p.health()["write_drops"], ZERO)
+
+    def test_a_note_that_cannot_be_built_is_still_a_counted_loss(self):
+        # The other half of the old "except": nothing was queued, so the
+        # note is lost and the report says so.
+        p = _pooled()
+        with patch.object(oracle_plugin, "_is_internal_gateway_turn", side_effect=RuntimeError("boom")), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_session_end(MESSAGES)
+        drops = [m for m in _messages(cm) if m.startswith("oracle background insert dropped: session note not built")]
+        self.assertEqual(len(drops), 1, _messages(cm))
+        self.assertTrue(p._write_queue.empty())
+        self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
+        self.assertEqual(len(_summaries(cm)), 1)
+
+    def test_the_readme_names_the_line_and_says_it_is_not_counted(self):
+        with open(os.path.join(root_dir, "README.md"), encoding="utf-8") as fh:
+            section = fh.read().split("### Write failures\n", 1)[1].split("\n#", 1)[0]
+        lines = [line for line in section.splitlines() if "`oracle background insert: writer not started`" in line]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("not counted", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()
