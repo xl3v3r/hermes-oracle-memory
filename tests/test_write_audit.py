@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -32,9 +33,13 @@ def _load_module():
     return mod
 
 
-def _make_state_db(path, *, with_ids=False, sessions=None):
+def _make_state_db(path, *, with_ids=False, sessions=None, archive=False):
     """with_ids adds messages.tool_call_id, as the Hermes schema has it; the
     table without it stands for session data that carries no tool call id.
+    archive adds the columns of a current Hermes store: the archive flag
+    (compacted), the tool call id and the identity columns (message_uid,
+    tool_call_uids, tool_call_uid); the table without them stands for the
+    store of an older Hermes.
     sessions: rows of (id, source, profile_name, session_key, user_id,
     parent_session_id) that replace the default 'sess-1'."""
     conn = sqlite3.connect(path)
@@ -52,8 +57,15 @@ def _make_state_db(path, *, with_ids=False, sessions=None):
             active INTEGER
         );
     """)
-    if with_ids:
+    if with_ids or archive:
         conn.execute("ALTER TABLE messages ADD COLUMN tool_call_id TEXT")
+    if archive:
+        conn.executescript("""
+            ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN message_uid TEXT;
+            ALTER TABLE messages ADD COLUMN tool_call_uids TEXT;
+            ALTER TABLE messages ADD COLUMN tool_call_uid TEXT;
+        """)
     if sessions is None:
         conn.execute(
             "INSERT INTO sessions (id, source, started_at, message_count)"
@@ -72,14 +84,21 @@ def _make_state_db(path, *, with_ids=False, sessions=None):
 
 
 def _add_message(conn, *, mid, session="sess-1", role="assistant", tool_name=None,
-                 tool_calls=None, content="", ts=1795000000.0, active=1, tool_call_id=None):
+                 tool_calls=None, content="", ts=1795000000.0, active=1, tool_call_id=None,
+                 compacted=None, message_uid=None, tool_call_uids=None, tool_call_uid=None):
+    """compacted, message_uid, tool_call_uids (a dict) and tool_call_uid need
+    a fixture made with archive=True."""
     conn.execute(
         "INSERT INTO messages (id, session_id, role, tool_name, tool_calls,"
         " content, timestamp, display_order, active) VALUES (?,?,?,?,?,?,?,?,?)",
         (mid, session, role, tool_name, tool_calls, content, ts, mid, active),
     )
-    if tool_call_id is not None:
-        conn.execute("UPDATE messages SET tool_call_id = ? WHERE id = ?", (tool_call_id, mid))
+    if isinstance(tool_call_uids, dict):
+        tool_call_uids = json.dumps(tool_call_uids, sort_keys=True)
+    for column, value in (("tool_call_id", tool_call_id), ("compacted", compacted), ("message_uid", message_uid),
+                          ("tool_call_uids", tool_call_uids), ("tool_call_uid", tool_call_uid)):
+        if value is not None:
+            conn.execute(f"UPDATE messages SET {column} = ? WHERE id = ?", (value, mid))
     conn.commit()
 
 
@@ -113,14 +132,15 @@ class _AuditCase(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = _load_module()
 
-    def _run_raw(self, build, *extra_args, fmt="json", with_ids=False, sessions=None, live=None):
+    def _run_raw(self, build, *extra_args, fmt="json", with_ids=False, sessions=None, live=None,
+                 archive=False):
         """build(conn, tmp_dir) populates the fixture. Returns (report text,
         stderr text, ids the live check was asked for). live: the set of ids
         the database holds; None leaves the live check out."""
         asked = []
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "state.db"
-            conn = _make_state_db(str(db), with_ids=with_ids, sessions=sessions)
+            conn = _make_state_db(str(db), with_ids=with_ids, sessions=sessions, archive=archive)
             try:
                 build(conn, Path(td))
             finally:
@@ -1539,6 +1559,602 @@ class TestMentionsAndPresence(_AuditCase):
         self.assertEqual([(g["level"], g["memory_id"], g["status"]) for g in report["gaps"]],
                          [("MEDIUM", "fact_capped_2", "Oracle check unavailable for this id")])
         self.assertIn("--max-live-checks is 2", err.getvalue())
+
+
+# The states of a messages row in a current Hermes store (its transcript is
+# "active = 1 OR compacted = 1"): live; archived by a compaction or a prune,
+# whose calls ran; removed by rewind, undo or replace.
+LIVE = {"active": 1, "compacted": 0}
+ARCHIVED = {"active": 0, "compacted": 1}
+REMOVED = {"active": 0, "compacted": 0}
+
+# What Hermes leaves in place of a tool result it shortened. The shapes are
+# those of its context compressor; they are data here, not imported.
+STUB_SIZE_ONLY = "[oracle_add] memory_id=fact_long_1 content=the text of the fact (312 chars result)"
+STUB_SHAPES = {
+    "placeholder": "[Old tool output cleared to save context space]",
+    "summary": STUB_SIZE_ONLY,
+    "summary that quotes an error code": "[oracle_add] content=we saw ORA-04036 and DPY-4005 once (312 chars result)",
+    "summary with a pointer to the saved original":
+        STUB_SIZE_ONLY + " — full result: /srv/app/cache/pruned/local-0a1b_20261201T000000Z_oracle_add_1f.json",
+    "long summary with a pointer": "[oracle_add] memory_id=fact_long_1 content=" + "the text of the fact, " * 14
+                                   + "(1,312 chars result) — full result: /srv/app/cache/pruned/local-"
+                                   + "0a1b" * 12 + "_20261201T000000Z_oracle_add_1f.json",
+    "demoted at compaction": "[oracle_add output demoted at compaction — 1,812 chars preserved in session history. "
+                             "Recover with session_search(query=..., session_id='sess-1', role_filter='tool', "
+                             "detail='full')]",
+    "duplicate": "[Duplicate tool output — same content as a more recent call]",
+}
+STUB_FAILED = ("[oracle_add] memory_id=fact_long_1 content=the text of the fact (298 chars result) "
+               "FAILED: DPY-4005: timed out waiting for the connection pool to return a connect")
+LONG_STORED = json.dumps({"result": "Fact stored.", "memory_id": "fact_long_1", "upserted": False,
+                          "similar": [{"memory_id": f"fact_near_{n}", "score": 0.9} for n in range(8)]})
+
+
+class TestArchivedRows(_AuditCase):
+    """A compaction or a prune archives a row (active=0, compacted=1): its
+    calls ran and its results are the real ones, so it is read. One call is
+    judged once however many copies of its rows the store holds."""
+
+    def _archived(self, build, *extra, **kw):
+        return self._run(build, *extra, archive=True, **kw)
+
+    def _one_write(self, conn, *, state, result, mid=1, ts=100.0, memory_id="fact_arch_1", uid=None, **more):
+        """An oracle_add and its result, both in *state*."""
+        uids = {"message_uid": f"m-{uid}", "tool_call_uids": {f"tc-{mid}": f"u-{uid}"}} if uid else {}
+        _add_message(conn, mid=mid, tool_calls=_oracle_add_call(f"tc-{mid}", memory_id=memory_id, content="body"),
+                     ts=ts, tool_call_id=None, **state, **uids, **more)
+        uids = {"message_uid": f"r-{uid}", "tool_call_uid": f"u-{uid}"} if uid else {}
+        _add_message(conn, mid=mid + 1, role="tool", tool_name="oracle_add", tool_call_id=f"tc-{mid}",
+                     content=result, ts=ts + 1, **state, **uids)
+
+    def test_write_whose_call_and_error_result_are_archived_is_a_gap(self):
+        report = self._archived(lambda conn: self._one_write(conn, state=ARCHIVED, result=_error(DPY_4005)))
+        self.assertEqual([(g["level"], g["memory_id"], g["call_count"]) for g in report["gaps"]],
+                         [("CRITICAL", "fact_arch_1", 1)])
+        self.assertIn("dpy-driver-error", report["gaps"][0]["failure_evidence"])
+        self.assertEqual(report["recovery_plan"][0]["content"], "body")
+        self.assertEqual(report["write_calls"], {"total": 1, "stored": 0, "failed": 1, "refused": 0, "no_result": 0})
+        rows = report["rows_read"]
+        self.assertEqual((rows["archive_flag"], rows["live"], rows["archived"], rows["removed"]), (True, 0, 2, 0))
+        self.assertEqual(rows["write_calls_archived_only"], 1)
+
+    def test_archived_write_whose_result_is_success_is_not_a_gap(self):
+        report = self._archived(lambda conn: self._one_write(conn, state=ARCHIVED, result=_stored("fact_arch_1")))
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["verify_memory_ids"], ["fact_arch_1"])
+        self.assertEqual(report["write_calls"]["stored"], 1)
+
+    def test_archived_failed_write_without_memory_id_is_a_gap(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", content="a fact with no id"), ts=100.0,
+                         **ARCHIVED)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_error(DPY_4005), ts=101.0, **ARCHIVED)
+            _add_message(conn, mid=3, role="user", content="[summary of the earlier conversation]", ts=500.0)
+
+        report = self._archived(build)
+        self.assertEqual([(g["level"], g["memory_id"], g["op_type"]) for g in report["gaps"]],
+                         [("CRITICAL", None, "oracle_add")])
+
+    def test_archived_failed_write_that_was_retried_live_is_not_a_gap(self):
+        def build(conn):
+            self._one_write(conn, state=ARCHIVED, result=_error(DPY_4005))
+            self._one_write(conn, state=LIVE, result=_stored("fact_arch_1"), mid=10, ts=900.0)
+
+        report = self._archived(build)
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual((report["write_calls"]["total"], report["write_calls"]["failed"]), (2, 1))
+
+    def test_call_present_live_and_archived_is_one_call_with_one_result(self):
+        # The copy is recognised by the message uid, by the per-call uid, or by the
+        # timestamp and tool call id the copy keeps.
+        cases = {
+            "message uid, per-call uid, timestamp": ({"uid": "a"}, 0.0),
+            "uids only: the copy has a new timestamp": ({"uid": "a"}, 400.0),
+            "timestamp and tool call id only": ({}, 0.0),
+        }
+        for name, (ids, shift) in cases.items():
+            with self.subTest(identity=name):
+                def build(conn, ids=ids, shift=shift):
+                    self._one_write(conn, state=ARCHIVED, result=_error(DPY_4005), **ids)
+                    _add_message(conn, mid=5, role="user", content="[summary]", ts=300.0)
+                    conn.execute("INSERT INTO messages (id, session_id, role, tool_name, tool_calls, content,"
+                                 " timestamp, display_order, active, tool_call_id, compacted, message_uid,"
+                                 " tool_call_uids, tool_call_uid) SELECT id + 10, session_id, role, tool_name,"
+                                 " tool_calls, content, timestamp + ?, id + 10, 1, tool_call_id, 0, message_uid,"
+                                 " tool_call_uids, tool_call_uid FROM messages WHERE id IN (1, 2)", (shift,))
+                    conn.commit()
+
+                report = self._archived(build)
+                self.assertEqual([(g["level"], g["memory_id"], g["call_count"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_arch_1", 1)])
+                self.assertEqual(report["write_calls"],
+                                 {"total": 1, "stored": 0, "failed": 1, "refused": 0, "no_result": 0})
+                self.assertEqual(len(report["recovery_plan"]), 1)
+                rows = report["rows_read"]
+                self.assertEqual((rows["live"], rows["archived"], rows["copies_counted_once"]), (3, 2, 2))
+                self.assertEqual(rows["write_calls_archived_only"], 0)
+
+    def test_same_provider_call_id_in_two_messages_is_two_calls(self):
+        # Hermes mints the same call id for an identical call: a retry is not a copy.
+        for with_uids in (True, False):
+            with self.subTest(with_uids=with_uids):
+                def build(conn, with_uids=with_uids):
+                    for n, (mid, ts, result) in enumerate(((1, 100.0, _error(DPY_4005)),
+                                                           (3, 200.0, _stored("fact_twice_9")))):
+                        uids = ({"message_uid": f"m{n}", "tool_call_uids": {"call_same": f"u{n}"}}
+                                if with_uids else {})
+                        _add_message(conn, mid=mid, tool_calls=_oracle_add_call(
+                            "call_same", memory_id="fact_twice_9", content="body"), ts=ts, **ARCHIVED, **uids)
+                        uids = {"message_uid": f"r{n}", "tool_call_uid": f"u{n}"} if with_uids else {}
+                        _add_message(conn, mid=mid + 1, role="tool", tool_name="oracle_add",
+                                     tool_call_id="call_same", content=result, ts=ts + 1, **ARCHIVED, **uids)
+
+                report = self._archived(build)
+                self.assertEqual(report["write_calls"],
+                                 {"total": 2, "stored": 1, "failed": 1, "refused": 0, "no_result": 0})
+                self.assertEqual(report["gaps"], [])  # the retry was stored
+
+    def test_rows_with_one_timestamp_and_other_call_ids_are_two_rows(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=json.dumps([
+                _tool_call("oracle_add", "tc1", memory_id="fact_first_1", content="one"),
+                _tool_call("oracle_add", "tc2", memory_id="fact_second_2", content="two")]), ts=100.0, **ARCHIVED)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_stored("fact_first_1"), ts=101.0, **ARCHIVED)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add", tool_call_id="tc2",
+                         content=_error(DPY_4005), ts=101.0, **ARCHIVED)
+
+        report = self._archived(build)
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_second_2")])
+        self.assertEqual(report["rows_read"]["copies_counted_once"], 0)
+
+    def test_result_is_matched_by_the_uid_of_its_call(self):
+        # The results carry the uid of their call and no tool call id, and arrive in the other order.
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=json.dumps([
+                _tool_call("oracle_add", "tc1", memory_id="fact_first_1", content="one"),
+                _tool_call("oracle_add", "tc2", memory_id="fact_second_2", content="two")]), ts=100.0,
+                tool_call_uids={"tc1": "u1", "tc2": "u2"}, **ARCHIVED)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=101.0,
+                         tool_call_uid="u2", **ARCHIVED)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add", content=_stored("fact_first_1"),
+                         ts=102.0, tool_call_uid="u1", **ARCHIVED)
+
+        report = self._archived(build)
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_second_2")])
+        self.assertEqual(report["verify_memory_ids"], ["fact_first_1"])
+
+    def test_copy_under_a_bridge_call_id_is_known_by_its_uid(self):
+        # A "call id|item id" pair: Hermes keys the uid by the part before the bar.
+        def build(conn):
+            for mid, ts, state, message_uid in ((1, 100.0, ARCHIVED, "m1"), (11, 700.0, LIVE, "m2")):
+                _add_message(conn, mid=mid, tool_calls=_oracle_add_call(
+                    "call_9|item_4", memory_id="fact_bridge_1", content="c"), ts=ts, message_uid=message_uid,
+                    tool_call_uids={"call_9": "u9"}, **state)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id="call_9",
+                         content=_error(DPY_4005), ts=101.0, tool_call_uid="u9", **ARCHIVED)
+
+        report = self._archived(build)
+        self.assertEqual(report["write_calls"], {"total": 1, "stored": 0, "failed": 1, "refused": 0, "no_result": 0})
+        self.assertEqual([(g["memory_id"], g["call_count"]) for g in report["gaps"]], [("fact_bridge_1", 1)])
+
+    def test_one_call_id_named_twice_in_a_message_is_two_calls_with_their_own_uids(self):
+        def build(conn):
+            for n, (mid, ts, result) in enumerate(((1, 100.0, _error(DPY_4005)), (3, 200.0, _stored("fact_same_1")))):
+                _add_message(conn, mid=mid, tool_calls=_oracle_add_call(
+                    "call_same", memory_id=f"fact_same_{n}", content="body"), ts=ts, message_uid=f"m{n}",
+                    tool_call_uids={"call_same": f"u{n}"}, **ARCHIVED)
+                _add_message(conn, mid=mid + 1, role="tool", tool_name="oracle_add", tool_call_id="call_same",
+                             content=result, ts=ts + 1, message_uid=f"r{n}", tool_call_uid=f"u{n}", **ARCHIVED)
+            # the two messages folded into one live message: the id maps to one uid per occurrence
+            _add_message(conn, mid=20, tool_calls=json.dumps([
+                _tool_call("oracle_add", "call_same", memory_id="fact_same_0", content="body"),
+                _tool_call("oracle_add", "call_same", memory_id="fact_same_1", content="body")]),
+                ts=100.0, message_uid="m0", tool_call_uids={"call_same": ["u0", "u1"]})
+
+        report = self._archived(build)
+        self.assertEqual(report["write_calls"], {"total": 2, "stored": 1, "failed": 1, "refused": 0, "no_result": 0})
+        self.assertEqual([(g["memory_id"], g["call_count"]) for g in report["gaps"]], [("fact_same_0", 1)])
+
+    def test_removed_call_that_another_message_holds_is_not_counted_as_unjudged(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", memory_id="fact_moved_1", content="c"),
+                         ts=100.0, message_uid="m1", tool_call_uids={"tc1": "u1"}, **REMOVED)
+            _add_message(conn, mid=5, tool_calls=_oracle_add_call("tc1", memory_id="fact_moved_1", content="c"),
+                         ts=400.0, message_uid="m5", tool_call_uids={"tc1": "u1"})
+            _add_message(conn, mid=6, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_stored("fact_moved_1"), ts=401.0, tool_call_uid="u1")
+
+        report = self._archived(build)
+        self.assertEqual(report["write_calls"]["total"], 1)
+        self.assertEqual(report["rows_read"]["removed_write_calls"], {"not_judged": 0, "copies_of_judged_calls": 1})
+
+    def test_calls_of_two_archived_messages_folded_into_one_live_message_are_two_calls(self):
+        def build(conn):
+            for n, (mid, ts) in enumerate(((1, 100.0), (3, 200.0))):
+                _add_message(conn, mid=mid, tool_calls=_oracle_add_call(
+                    f"tc{n}", memory_id=f"fact_fold_{n}", content="body"), ts=ts, message_uid=f"m{n}",
+                    tool_call_uids={f"tc{n}": f"u{n}"}, **ARCHIVED)
+                _add_message(conn, mid=mid + 1, role="tool", tool_name="oracle_add", tool_call_id=f"tc{n}",
+                             content=_error(DPY_4005), ts=ts + 1, message_uid=f"r{n}", tool_call_uid=f"u{n}",
+                             **ARCHIVED)
+            # one live message that holds both calls and keeps the first message's uid
+            _add_message(conn, mid=20, tool_calls=json.dumps([
+                _tool_call("oracle_add", "tc0", memory_id="fact_fold_0", content="body"),
+                _tool_call("oracle_add", "tc1", memory_id="fact_fold_1", content="body")]),
+                ts=100.0, message_uid="m0", tool_call_uids={"tc0": "u0", "tc1": "u1"})
+
+        report = self._archived(build)
+        self.assertEqual(report["write_calls"]["total"], 2)
+        self.assertEqual(sorted((g["memory_id"], g["call_count"]) for g in report["gaps"]),
+                         [("fact_fold_0", 1), ("fact_fold_1", 1)])
+
+    def _stub_and_original(self, conn, *, stub, original, with_uids=True, call_ids=True):
+        """An in-place prune: the live result row holds the stub, and a newer
+        archived row with the same timestamp holds what the tool returned."""
+        call_id = "tc1" if call_ids else None
+        uid = {"message_uid": "r1", "tool_call_uid": "u1"} if with_uids else {}
+        _add_message(conn, mid=1, tool_calls=json.dumps([
+            {"id": call_id, "function": {"name": "oracle_add", "arguments": json.dumps(
+                {"memory_id": "fact_long_1", "content": "the text of the fact"})}}]),
+            ts=100.0, **({"message_uid": "m1", "tool_call_uids": {"tc1": "u1"}} if with_uids and call_ids else {}))
+        _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id=call_id, content=stub,
+                     ts=101.0, **LIVE, **uid)
+        if original is not None:
+            _add_message(conn, mid=9, role="tool", tool_name="oracle_add", tool_call_id=call_id,
+                         content=original, ts=101.0, **ARCHIVED, **uid)
+
+    def test_live_stub_with_archived_original_error_is_a_gap(self):
+        for name, kw in (("uids", {}), ("no uids: timestamp and tool call id", {"with_uids": False}),
+                         ("no tool call id: message uid", {"call_ids": False})):
+            with self.subTest(identity=name):
+                report = self._archived(lambda conn, kw=kw: self._stub_and_original(
+                    conn, stub=STUB_SIZE_ONLY, original=_error(DPY_4005), **kw))
+                self.assertEqual([(g["level"], g["memory_id"], g["source"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_long_1", "tool_call")])
+                self.assertIn("dpy-driver-error", report["gaps"][0]["failure_evidence"])
+                self.assertEqual(report["rows_read"]["pruned_results"], {"judged_by_original": 1, "stub_only": 0})
+
+    def test_original_that_names_a_size_is_not_taken_for_a_stub(self):
+        # Only text in Hermes' bracket form is a stub: the tool's own JSON reply never is.
+        original = _error("ORA-12899: value too large for column CONTENT (actual: 4,200 chars)")
+        report = self._archived(lambda conn: self._stub_and_original(conn, stub=STUB_SIZE_ONLY, original=original))
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_long_1")])
+        self.assertIn("ora-error", report["gaps"][0]["failure_evidence"])
+
+    def test_live_stub_with_archived_original_success_is_stored(self):
+        report = self._archived(lambda conn: self._stub_and_original(
+            conn, stub=STUB_FAILED.replace("FAILED", "was"), original=LONG_STORED))
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["write_calls"], {"total": 1, "stored": 1, "failed": 0, "refused": 0, "no_result": 0})
+
+    def test_original_wins_whichever_row_comes_first(self):
+        # A compaction's copy: the archived original has the lower row id. The two rows are
+        # tied by their message uid, or only by the tool call id they answer.
+        for name, uid, order in (("one message, original first", {"message_uid": "r1"}, (2, 8)),
+                                 ("two rows, original first", {}, (2, 8)),
+                                 ("two rows, stub first", {}, (8, 2))):
+            with self.subTest(case=name):
+                def build(conn, uid=uid, order=order):
+                    _add_message(conn, mid=1, tool_calls=_oracle_add_call(
+                        "tc1", memory_id="fact_long_1", content="c"), ts=100.0, **ARCHIVED)
+                    _add_message(conn, mid=order[0], role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                                 content=_error(DPY_4005), ts=101.0 + order[0], **ARCHIVED, **uid)
+                    _add_message(conn, mid=order[1], role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                                 content=STUB_SIZE_ONLY, ts=101.0 + order[1], **LIVE, **uid)
+
+                report = self._archived(build)
+                self.assertEqual([(g["level"], g["memory_id"], g["source"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_long_1", "tool_call")])
+                self.assertEqual(report["write_calls"]["failed"], 1)
+
+    def test_second_answer_to_an_answered_call_is_left_alone(self):
+        # Not a copy and not a stub: the first answer stands, and the other row is a mention.
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", memory_id="fact_kept_1", content="c"),
+                         ts=100.0, **ARCHIVED)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_stored("fact_kept_1"), ts=101.0, **ARCHIVED)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_error(DPY_4005), ts=9000.0)
+
+        report = self._archived(build)
+        self.assertEqual(report["write_calls"], {"total": 1, "stored": 1, "failed": 0, "refused": 0, "no_result": 0})
+        self.assertEqual([(g["level"], g["source"]) for g in report["gaps"]], [("LOW", "failure_mention")])
+
+    def test_live_stub_alone_is_unknown(self):
+        for name, stub in STUB_SHAPES.items():
+            with self.subTest(stub=name):
+                report = self._archived(lambda conn, stub=stub: self._stub_and_original(
+                    conn, stub=stub, original=None))
+                self.assertEqual(report["gaps"], [])
+                self.assertEqual(report["recovery_plan"], [])
+                self.assertEqual(report["write_calls"],
+                                 {"total": 1, "stored": 0, "failed": 0, "refused": 0, "no_result": 1})
+                self.assertEqual(report["verify_memory_ids"], ["fact_long_1"])
+                self.assertEqual(report["rows_read"]["pruned_results"], {"judged_by_original": 0, "stub_only": 1})
+
+    def test_stub_is_unknown_in_a_store_without_the_archive_flag_too(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", memory_id="fact_long_1", content="c"),
+                         ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=STUB_SIZE_ONLY, ts=101.0)
+
+        report = self._run(build)
+        self.assertEqual(report["write_calls"]["no_result"], 1)
+        self.assertEqual(report["gaps"], [])
+
+    def test_stub_that_states_the_failure_is_an_error(self):
+        # The stub itself carries the outcome of a failed call.
+        cases = {
+            "FAILED with the error": (STUB_FAILED, "dpy-driver-error"),
+            "FAILED and a pointer": (STUB_FAILED + " — full result: /srv/app/cache/pruned/local-0a_oracle_add_1.json",
+                                     "dpy-driver-error"),
+            "FAILED without a message": ("[oracle_add] memory_id=fact_long_1 (212 chars result) FAILED",
+                                         "tool-error"),
+            "blocked, not run": ("[oracle_add] BLOCKED, not run", "tool-error"),
+        }
+        for name, (stub, label) in cases.items():
+            with self.subTest(stub=name):
+                report = self._archived(lambda conn, stub=stub: self._stub_and_original(
+                    conn, stub=stub, original=None))
+                self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_long_1")])
+                self.assertIn(label, report["gaps"][0]["failure_evidence"])
+                self.assertIn("result-pruned", report["gaps"][0]["failure_evidence"])
+                self.assertEqual(report["write_calls"]["failed"], 1)
+
+    def test_text_in_brackets_that_is_no_stub_is_judged_as_before(self):
+        for text, outcome in (("[note] stored without trouble", "stored"),
+                              ("[oracle_add] took 4 chars) of padding " + "x" * 500, "stored")):
+            with self.subTest(text=text[:30]):
+                report = self._archived(lambda conn, text=text: self._stub_and_original(
+                    conn, stub=text, original=None))
+                self.assertEqual(report["write_calls"][outcome], 1)
+
+    def test_rewound_write_is_not_judged_and_is_counted(self):
+        for archive in (True, False):
+            with self.subTest(archive_flag=archive):
+                def build(conn, archive=archive):
+                    state = REMOVED if archive else {"active": 0}
+                    _add_message(conn, mid=1, tool_calls=_oracle_add_call(
+                        "tc1", memory_id="fact_undone_1", content="body"), ts=100.0, **state)
+                    _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_stored("fact_undone_1"),
+                                 ts=101.0, **state)
+                    _add_message(conn, mid=3, role="user", content="hello again", ts=200.0)
+
+                report = self._run(build, archive=archive)
+                self.assertEqual(report["gaps"], [])
+                self.assertEqual(report["verify_memory_ids"], [])
+                self.assertEqual(report["write_calls"]["total"], 0)
+                rows = report["rows_read"]
+                self.assertEqual((rows["archive_flag"], rows["live"], rows["removed"]), (archive, 1, 2))
+                self.assertEqual(rows["removed_write_calls"], {"not_judged": 1, "copies_of_judged_calls": 0})
+                text = self._text(build, archive=archive)
+                self.assertIn("Not judged: 1 oracle write call", text)
+                self.assertIn("may have run", text)
+
+    def test_removed_original_of_a_carried_copy_is_judged_through_its_copy(self):
+        # A compaction carries the newest rows forward: the copy is live and
+        # the original takes the flags of a removed row.
+        for with_uids in (True, False):
+            with self.subTest(with_uids=with_uids):
+                def build(conn, with_uids=with_uids):
+                    ids = {"uid": "a"} if with_uids else {}
+                    self._one_write(conn, state=REMOVED, result=_error(DPY_4005), **ids)
+                    self._one_write(conn, state=LIVE, result=_error(DPY_4005), mid=11, **ids)
+                    conn.execute("UPDATE messages SET tool_call_id = 'tc-1' WHERE id = 12")
+                    conn.execute("UPDATE messages SET tool_calls = (SELECT tool_calls FROM messages WHERE id = 1),"
+                                 " tool_call_uids = (SELECT tool_call_uids FROM messages WHERE id = 1)"
+                                 " WHERE id = 11")
+                    conn.commit()
+
+                report = self._archived(build)
+                self.assertEqual([(g["memory_id"], g["call_count"]) for g in report["gaps"]], [("fact_arch_1", 1)])
+                self.assertEqual(report["write_calls"]["total"], 1)
+                self.assertEqual(report["rows_read"]["removed_write_calls"],
+                                 {"not_judged": 0, "copies_of_judged_calls": 1})
+                self.assertNotIn("Not judged: 1", self._text(build, archive=True))
+
+    def test_order_rule_holds_when_an_archived_original_sits_between_live_results(self):
+        # No tool call ids: the second of two results must still go to the second call.
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=json.dumps([
+                {"function": {"name": "oracle_add", "arguments": json.dumps(
+                    {"memory_id": "fact_first_1", "content": "one"})}},
+                {"function": {"name": "oracle_add", "arguments": json.dumps(
+                    {"memory_id": "fact_second_2", "content": "two"})}}]), ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=STUB_SIZE_ONLY,
+                         ts=101.0, message_uid="r1", **LIVE)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add",
+                         content=_stored("fact_second_2"), ts=102.0, **LIVE)
+            # the archived original of the first result: written last, same timestamp as its stub
+            _add_message(conn, mid=9, role="tool", tool_name="oracle_add", content=_error(DPY_4005),
+                         ts=101.0, message_uid="r1", **ARCHIVED)
+
+        report = self._archived(build)
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_first_1")])
+        self.assertEqual(report["verify_memory_ids"], ["fact_second_2"])
+
+    def test_archived_and_live_rows_are_judged_in_the_order_of_the_conversation(self):
+        def build(conn):
+            # summarized away, then the summary, then a carried copy that keeps its older timestamp
+            _add_message(conn, mid=1, tool_calls=json.dumps([{"function": {"name": "oracle_add", "arguments":
+                         json.dumps({"memory_id": "fact_old_1", "content": "one"})}}]), ts=100.0, **ARCHIVED)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=101.0,
+                         **ARCHIVED)
+            _add_message(conn, mid=3, tool_calls=json.dumps([{"function": {"name": "oracle_add", "arguments":
+                         json.dumps({"memory_id": "fact_tail_2", "content": "two"})}}]), ts=110.0, **REMOVED)
+            _add_message(conn, mid=4, role="tool", tool_name="oracle_add", content=_stored("fact_tail_2"),
+                         ts=111.0, **REMOVED)
+            _add_message(conn, mid=50, role="user", content="[summary]", ts=900.0)
+            _add_message(conn, mid=51, tool_calls=json.dumps([{"function": {"name": "oracle_add", "arguments":
+                         json.dumps({"memory_id": "fact_tail_2", "content": "two"})}}]), ts=110.0)
+            _add_message(conn, mid=52, role="tool", tool_name="oracle_add", content=_stored("fact_tail_2"),
+                         ts=111.0)
+
+        report = self._archived(build)
+        self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]], [("CRITICAL", "fact_old_1")])
+        self.assertEqual(report["verify_memory_ids"], ["fact_tail_2"])
+        self.assertEqual(report["write_calls"]["total"], 2)
+
+    def test_archived_result_is_never_matched_across_sessions(self):
+        def build(conn):
+            _add_message(conn, mid=1, session="sess-a", tool_calls=_oracle_add_call(
+                "tc1", memory_id="fact_in_a_1", content="a"), ts=100.0, **ARCHIVED)
+            _add_message(conn, mid=2, session="sess-b", role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_error(DPY_4005), ts=101.0, tool_call_uid="u1", **ARCHIVED)
+            conn.execute("UPDATE messages SET tool_call_uids = ? WHERE id = 1", (json.dumps({"tc1": "u1"}),))
+            conn.commit()
+
+        report = self._archived(build, sessions=[("sess-a", "tui"), ("sess-b", "tui")])
+        self.assertEqual([g for g in report["gaps"] if g["source"] == "tool_call"], [])
+        self.assertEqual(report["verify_memory_ids"], ["fact_in_a_1"])
+
+    def test_copy_of_a_message_is_one_mention(self):
+        def build(conn):
+            for mid, state in ((1, ARCHIVED), (7, LIVE)):
+                _add_message(conn, mid=mid, role="user", content="we hit ORA-04036 during a big sort", ts=100.0,
+                             message_uid="q1", **state)
+                _add_message(conn, mid=mid + 1, content='I meant to run oracle_add(memory_id="fact_quoted_1",'
+                             ' content="x") then.', ts=101.0, message_uid="q2", **state)
+
+        report = self._archived(build)
+        self.assertEqual(sorted((g["level"], g["source"], g["call_count"]) for g in report["gaps"]),
+                         [("LOW", "failure_mention", 1), ("MEDIUM", "prose_mention", 1)])
+
+    def test_no_row_of_a_judged_result_is_a_loose_mention(self):
+        # Neither the stub, which quotes the arguments, nor the original that decided.
+        report = self._archived(lambda conn: self._stub_and_original(
+            conn, stub=STUB_SHAPES["summary that quotes an error code"],
+            original=json.dumps({"result": "Fact stored.", "memory_id": "fact_long_1",
+                                 "note": "an earlier ORA-04036 is in the similar row"})))
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["write_calls"]["stored"], 1)
+
+    def test_pruned_result_of_a_read_is_not_a_mention(self):
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_call("oracle_search", "tc1", query="ORA-04036 in May"), ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_search", tool_call_id="tc1",
+                         content="[oracle_search] query=ORA-04036 in May (5,120 chars result)", ts=101.0)
+
+        self.assertEqual(self._archived(build)["gaps"], [])
+
+    def test_text_report_says_which_rows_were_read(self):
+        def build(conn):
+            self._one_write(conn, state=ARCHIVED, result=_error(DPY_4005))
+            _add_message(conn, mid=5, role="user", content="[summary]", ts=300.0)
+
+        text = self._text(build, archive=True)
+        self.assertIn("Rows read: 1 live, 2 archived by a compaction or a prune", text)
+        self.assertIn("Not judged: 0 oracle write call", text)
+        older = self._text(lambda conn: _add_message(conn, mid=1, role="user", content="hello", ts=100.0))
+        self.assertIn("no archive flag", older)
+
+    def _mixed_history(self, conn):
+        """One case of each kind the earlier tests judge, all rows live."""
+        _add_message(conn, mid=1, tool_calls=_oracle_add_call("a1", memory_id="fact_lost_1", content="one"), ts=100.0)
+        _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=101.0)
+        _add_message(conn, mid=3, tool_calls=_oracle_add_call("a2", memory_id="fact_kept_2", content="two"), ts=110.0)
+        _add_message(conn, mid=4, role="tool", tool_name="oracle_add", content=_stored("fact_kept_2"), ts=111.0)
+        _add_message(conn, mid=5, tool_calls=_oracle_add_call("a3", content="a fact with no id"), ts=120.0)
+        _add_message(conn, mid=6, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=121.0)
+        _add_message(conn, mid=7, tool_calls=_call("oracle_delete", "a4", memory_id="fact_old_4"), ts=130.0)
+        _add_message(conn, mid=8, role="tool", tool_name="oracle_delete",
+                     content=json.dumps({"result": "deleted", "memory_id": "fact_old_4"}), ts=131.0)
+        _add_message(conn, mid=9, tool_calls=_oracle_add_call("a5", memory_id="skill:my-notes", content="c"), ts=140.0)
+        _add_message(conn, mid=10, role="tool", tool_name="oracle_add", content=_error(
+            "memory_id prefix 'skill:' is reserved for the skill corpus (written by oracle_sync_skills)"), ts=141.0)
+        _add_message(conn, mid=11, tool_calls=json.dumps([
+            _tool_call("oracle_add", "a6", memory_id="fact_pair_6", content="six"),
+            _tool_call("oracle_chunk", "a7", content="word " * 40)]), ts=150.0)
+        _add_message(conn, mid=12, role="tool", tool_name="oracle_add", content=_stored("fact_pair_6"), ts=151.0)
+        _add_message(conn, mid=13, role="tool", tool_name="oracle_chunk", content=_error(DPY_4005), ts=152.0)
+        _add_message(conn, mid=14, role="user", content="what does ORA-04036 mean in general?", ts=9000.0)
+        _add_message(conn, mid=15, content='oracle_add(memory_id="fact_prose_9", content="x") was planned', ts=9100.0)
+        _add_message(conn, mid=16, tool_calls=_oracle_add_call("a8", memory_id="fact_hidden_8", content="h"),
+                     ts=9200.0, active=0)
+
+    def test_store_without_the_archive_flag_gives_the_same_judgement(self):
+        old = self._run(self._mixed_history)
+        new = self._run(self._mixed_history, archive=True)
+        self.assertGreaterEqual(len(old["gaps"]), 5)
+        for key in ("gaps", "recovery_plan", "verify_memory_ids", "verify_absent_ids", "write_calls",
+                    "refused_writes", "accounted_for", "summary"):
+            self.assertEqual(old[key], new[key], key)
+        self.assertEqual((old["rows_read"]["archive_flag"], new["rows_read"]["archive_flag"]), (False, True))
+        for rows in (old["rows_read"], new["rows_read"]):
+            self.assertEqual((rows["live"], rows["archived"], rows["removed"]), (15, 0, 1))
+            self.assertEqual(rows["removed_write_calls"], {"not_judged": 1, "copies_of_judged_calls": 0})
+
+    def test_rows_without_a_tool_call_id_are_not_tied_by_their_timestamp(self):
+        # A timestamp alone is no identity: two results that share one are two results.
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=json.dumps([
+                {"function": {"name": "oracle_add", "arguments": json.dumps(
+                    {"memory_id": "fact_first_1", "content": "one"})}},
+                {"function": {"name": "oracle_add", "arguments": json.dumps(
+                    {"memory_id": "fact_second_2", "content": "two"})}}]), ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", content=_stored("fact_first_1"), ts=101.0)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add", content=_error(DPY_4005), ts=101.0)
+
+        for archive in (True, False):
+            with self.subTest(archive_flag=archive):
+                report = self._run(build, archive=archive)
+                self.assertEqual([(g["level"], g["memory_id"]) for g in report["gaps"]],
+                                 [("CRITICAL", "fact_second_2")])
+
+    def test_rows_are_not_folded_in_a_store_without_the_archive_flag(self):
+        # An older store holds no copies: two rows with one timestamp and one tool call id
+        # are read as before, the first as the answer and the second as a mention.
+        def build(conn):
+            _add_message(conn, mid=1, tool_calls=_oracle_add_call("tc1", memory_id="fact_kept_1", content="c"),
+                         ts=100.0)
+            _add_message(conn, mid=2, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_stored("fact_kept_1"), ts=9000.0)
+            _add_message(conn, mid=3, role="tool", tool_name="oracle_add", tool_call_id="tc1",
+                         content=_error(DPY_4005), ts=9000.0)
+
+        report = self._run(build, with_ids=True)
+        self.assertEqual([(g["level"], g["source"]) for g in report["gaps"]], [("LOW", "failure_mention")])
+        self.assertEqual(report["rows_read"]["copies_counted_once"], 0)
+        folded = self._run(build, archive=True)
+        self.assertEqual(folded["gaps"], [])
+        self.assertEqual(folded["rows_read"]["copies_counted_once"], 1)
+
+
+class TestReportFile(_AuditCase):
+    """The JSON report holds memory content: the file is the owner's only."""
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_output_file_is_readable_by_its_owner_only(self):
+        for fmt in ("json", "text"):
+            for existing in (False, True):
+                with self.subTest(fmt=fmt, existing=existing), tempfile.TemporaryDirectory() as td:
+                    db = Path(td) / "state.db"
+                    conn = _make_state_db(str(db))
+                    _add_message(conn, mid=1, role="user", content="hello", ts=100.0)
+                    conn.close()
+                    out = Path(td) / "report.out"
+                    if existing:
+                        out.write_text("an older report", encoding="utf-8")
+                        os.chmod(out, 0o644)
+                    old_umask = os.umask(0o022)
+                    try:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            self.assertEqual(self.mod.main(
+                                ["--db", str(db), "--format", fmt, "--output", str(out)]), 0)
+                    finally:
+                        os.umask(old_umask)
+                    self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+                    self.assertNotIn("an older report", out.read_text(encoding="utf-8"))
+
+    def test_skill_doc_says_which_rows_are_read_and_how_the_report_file_is_made(self):
+        doc = (SCRIPT.parent.parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("compacted", doc)
+        self.assertIn("0600", doc)
 
 
 class _Boom(Exception):

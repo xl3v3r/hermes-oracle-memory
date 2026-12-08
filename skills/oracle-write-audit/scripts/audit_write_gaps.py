@@ -19,6 +19,14 @@ How a write is judged (#65):
   a write the plugin refused by design is reported as refused, not lost.
 * After an oracle_delete, a row that is still present is the gap.
 
+Which rows of state.db are read: the live ones, and the ones a context
+compaction or a prune archived (messages.active = 0, compacted = 1): their
+calls ran and their results are the real ones. A call or result that the
+store holds in several copies is judged once, and a result that was pruned
+to a stub is judged by its archived original. Rows removed by rewind, undo or
+replace (active = 0, compacted = 0) are not judged; the report counts the
+write calls in them.
+
 The rows the provider writes on its own (turn capture, session notes, skill
 use, the memory mirror, skill events) are not tool calls: state.db does not
 record them. The plugin reports each lost one with a WARNING in its log, and
@@ -105,6 +113,19 @@ RESERVED_ID_PREFIX = "skill:"
 STAGING_ID_PREFIX = "wal_"
 # oracle_update / oracle_delete of a row that is not there.
 NOT_FOUND_FRAGMENT = "Memory not found"
+
+# What Hermes leaves in a tool result row when a prune or a compaction shortens
+# it (its context compressor; the shapes are that code's own). The row no
+# longer says what the tool returned, so a stub is never read as success.
+PRUNED_PLACEHOLDER = "[Old tool output cleared to save context space]"
+_STUB_DUPLICATE_PREFIX = "[Duplicate tool output"
+_STUB_DEMOTED_RE = re.compile(
+    r"\[[^\s\]]* output demoted at compaction \u2014 [\d,]+ chars preserved in session history\.")
+_STUB_POINTER_RE = re.compile(r" \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
+_STUB_SIZE_MARKS = (" chars)", " chars result)")
+_STUB_NOT_RUN_RE = re.compile(r"\[[^\s\]]+\].*(?:BLOCKED, not run|awaiting the user's approval, not run)")
+# A stub keeps the outcome of a failed call after its size: " FAILED: <start of the error>".
+_STUB_FAILED_RE = re.compile(r" chars(?: result)?\) FAILED(?:: (?P<error>.*?))?(?: \u2014 full result: \S+)?$")
 
 _ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY)-\d{4,5}\b")
 _TIMEOUT_RE = re.compile(r"(?i)\btim(?:ed|e)[ -]?out\b|\btimeout\b")
@@ -258,6 +279,15 @@ def fetch_messages(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         sys.exit(1)
 
 
+def _pairing_id(tc: dict[str, Any]) -> str:
+    """The id Hermes pairs a result with: call_id, else id, up to a "|"."""
+    for raw in (tc.get("call_id"), tc.get("id")):
+        value = raw.strip() if isinstance(raw, str) else ""
+        if value:
+            return value.split("|", 1)[0].strip() or value
+    return ""
+
+
 def _all_tool_calls(tool_calls_json: Any) -> list[dict[str, Any]]:
     """Every tool call of a messages.tool_calls JSON blob, in order."""
     if not tool_calls_json or tool_calls_json == "null":
@@ -289,6 +319,7 @@ def _all_tool_calls(tool_calls_json: Any) -> list[dict[str, Any]]:
         results.append({
             "tool_call_id": str(tc.get("id") or ""),
             "call_ids": [str(v) for v in (tc.get("id"), tc.get("call_id")) if v],
+            "pairing_id": _pairing_id(tc),
             "function_name": name,
             "args": args,
             "is_write": name in WRITE_FUNCTIONS,
@@ -339,80 +370,268 @@ def _content_from_raw(raw: str) -> str:
     return body
 
 
-def _is_active(msg: dict[str, Any]) -> bool:
-    active = msg.get("active")
+def _flag(value: Any, default: bool) -> bool:
     try:
-        return active is None or bool(int(active))
+        return default if value is None else bool(int(value))
     except (TypeError, ValueError):
-        return True
+        return default
 
 
-def pair_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every tool call of the active assistant messages with its own tool
-    result (#65), oldest first.
+def row_state(msg: dict[str, Any]) -> str:
+    """'live', 'archived' or 'removed'.
 
-    A result is matched by its tool call id where the session data has one,
-    else by order within the session: the first call of the latest assistant
-    message that still waits for a result (and has the result's tool name,
-    when the result carries one). A result never crosses a session, and a
-    user message ends the wait."""
+    Hermes shows a transcript as the rows with active = 1 OR compacted = 1.
+    A context compaction or a prune archives a row as active = 0,
+    compacted = 1: its tool calls ran and its tool results are the real ones.
+    Rewind, undo and replace leave active = 0, compacted = 0, and so does a
+    compaction on the original of a row it carried forward as a copy. A store
+    without the compacted column (an older Hermes) has live rows and removed
+    rows only."""
+    if _flag(msg.get("active"), True):
+        return "live"
+    return "archived" if _flag(msg.get("compacted"), False) else "removed"
+
+
+def stub_kind(content: Any) -> str | None:
+    """'pruned' for a tool result Hermes shortened to a stub, 'pruned-failed'
+    for a stub that itself says the call failed or was not run, None for
+    anything else. Only the shapes Hermes writes are recognised; any other
+    text is judged as text."""
+    if not isinstance(content, str):
+        return None
+    line = content.strip().split("\n", 1)[0]
+    if not line.startswith("["):
+        return None
+    not_run = len(line) < 200 and _STUB_NOT_RUN_RE.match(line) is not None
+    if not (
+        line == PRUNED_PLACEHOLDER
+        or line.startswith(_STUB_DUPLICATE_PREFIX)
+        or (len(line) < 1000 and _STUB_DEMOTED_RE.match(line) is not None)
+        or (len(line) < 2000 and _STUB_POINTER_RE.search(line) is not None)
+        or (len(line) < 400 and any(mark in line for mark in _STUB_SIZE_MARKS))
+        or not_run
+    ):
+        return None
+    return "pruned-failed" if not_run or _STUB_FAILED_RE.search(line) else "pruned"
+
+
+def _occurrence_uids(msg: dict[str, Any], parsed: list[dict[str, Any]]) -> list[str | None]:
+    """The uid Hermes gave each tool call of an assistant row
+    (messages.tool_call_uids: {tool call id: uid}, or a list of uids when the
+    row names one id several times). Tool call ids repeat within a session;
+    this uid does not, and the copies of a call share it."""
+    try:
+        stored = json.loads(msg.get("tool_call_uids") or "{}")
+    except (TypeError, ValueError):
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    seen: Counter[str] = Counter()
+    uids: list[str | None] = []
+    for tc in parsed:
+        key = next((k for k in (tc["pairing_id"], *tc["call_ids"]) if k in stored), None)
+        value = stored.get(key) if key is not None else None
+        if isinstance(value, list):
+            nth = seen[key]
+            seen[key] += 1
+            value = value[nth] if nth < len(value) else None
+        uids.append(value if isinstance(value, str) and value else None)
+    return uids
+
+
+def logical_rows(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The physical rows grouped into messages, in the order of the first row
+    of each: {"session", "role", "members": [positions]}.
+
+    A current Hermes store can hold one message in several rows: a prune
+    rewrites a row in place and keeps its former self as an archived copy, and
+    a compaction re-inserts the rows it carries forward. Two rows of a session
+    with the same role are copies of one message when they carry the same
+    message_uid, or the same timestamp and the same tool call id(s): a copy
+    keeps all three. A row without a tool call id is tied by its message_uid
+    only: a timestamp alone is no identity. A store without the compacted
+    column holds no such copies, and every row there is a message of its own."""
+    groups: list[dict[str, Any]] = []
+    index: dict[tuple[Any, ...], dict[str, Any]] = {}
+    fold = bool(messages) and "compacted" in messages[0]
+    for position, msg in enumerate(messages):
+        session = str(msg.get("session_id") or "")
+        role = str(msg.get("role") or "")
+        keys: list[tuple[Any, ...]] = []
+        if fold:
+            uid = msg.get("message_uid")
+            if isinstance(uid, str) and uid:
+                keys.append((session, role, "uid", uid))
+            ids: Any = None
+            if role == "assistant":
+                ids = tuple(tc["pairing_id"] for tc in _all_tool_calls(msg.get("tool_calls")))
+                ids = ids if ids and all(ids) else None
+            elif role == "tool":
+                ids = str(msg.get("tool_call_id") or "") or None
+            if ids is not None and msg.get("timestamp") is not None:
+                keys.append((session, role, "at", msg["timestamp"], ids))
+        group = next((index[key] for key in keys if key in index), None)
+        if group is None:
+            group = {"session": session, "role": role, "members": []}
+            groups.append(group)
+        group["members"].append(position)
+        for key in keys:
+            index.setdefault(key, group)
+    return groups
+
+
+def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Every tool call of the live and the archived assistant rows with its
+    own tool result (#65), oldest first, and what was read to get there.
+
+    The rows are judged as messages (logical_rows), so a call or a result the
+    store holds in several copies counts once. A result is matched by the uid
+    of its call where the store has one, else by its tool call id, else by
+    order within the session: the first call of the latest assistant message
+    that still waits for a result (and has the result's tool name, when the
+    result carries one). A result never crosses a session, and a user message
+    ends the wait. When the copies of a result differ, one that is not a
+    pruned stub decides.
+
+    Rows removed by rewind, undo or replace are not paired and not judged:
+    their calls may have run, and the count of the Oracle write calls in them
+    is returned. A removed row that is a copy of a row that was read is the
+    original of a carried row, and is counted apart."""
+    states = [row_state(msg) for msg in messages]
     calls: list[dict[str, Any]] = []
     waiting: dict[str, list[dict[str, Any]]] = {}
     by_call_id: dict[tuple[str, str], dict[str, Any]] = {}
-    for index, msg in enumerate(messages):
-        if not _is_active(msg):
-            continue  # superseded/hidden message: its calls never ran
-        session = str(msg.get("session_id") or "")
-        role = str(msg.get("role") or "")
+    by_uid: dict[tuple[str, str], dict[str, Any]] = {}
+    copy_positions: set[int] = set()
+    copies_counted_once = 0
+    removed_only: list[dict[str, Any]] = []
+    removed_copies = 0
+
+    def removed_write_calls(positions: list[int]) -> list[tuple[str | None, dict[str, Any]]]:
+        """(uid, call) of the Oracle write calls of one removed message."""
+        for position in positions:
+            parsed = _all_tool_calls(messages[position].get("tool_calls"))
+            uids = _occurrence_uids(messages[position], parsed)
+            found = [(uid, tc) for uid, tc in zip(uids, parsed) if tc["function_name"] in WRITE_FUNCTIONS]
+            if found:
+                return found
+        return []
+
+    for group in logical_rows(messages):
+        session, role = group["session"], group["role"]
+        members = group["members"]
+        copy_positions.update(members[1:])
+        visible = [i for i in members if states[i] != "removed"]
+        if not visible:
+            if role == "assistant":
+                removed_only.append(group)
+            continue
+        copies_counted_once += len(visible) - 1
         if role == "assistant":
-            parsed = _all_tool_calls(msg.get("tool_calls"))
-            if not parsed:
-                continue
-            batch = []
-            for tc in parsed:
-                call = {
-                    "message_id": msg.get("id"),
-                    "message_index": index,
-                    "session_id": session,
-                    "timestamp": _as_epoch(msg.get("timestamp")),
-                    "tool_call_id": tc["tool_call_id"],
-                    "function_name": tc["function_name"],
-                    "args": tc["args"],
-                    "result": None,
-                    "result_index": None,
-                }
-                calls.append(call)
-                batch.append(call)
-                for call_id in tc["call_ids"]:
-                    by_call_id[(session, call_id)] = call
-            waiting[session] = batch
+            removed_copies += len(removed_write_calls([i for i in members if states[i] == "removed"]))
+            row_calls: dict[tuple[str, int], dict[str, Any]] = {}
+            for position in visible:
+                msg = messages[position]
+                parsed = _all_tool_calls(msg.get("tool_calls"))
+                slots: Counter[str] = Counter()
+                for tc, uid in zip(parsed, _occurrence_uids(msg, parsed)):
+                    slot = (tc["pairing_id"], slots[tc["pairing_id"]])
+                    slots[tc["pairing_id"]] += 1
+                    call = by_uid.get((session, uid)) if uid else None
+                    if call is None:
+                        call = row_calls.get(slot)
+                    if call is not None:  # a copy of a call that is already known
+                        call["archived_only"] = call["archived_only"] and states[position] == "archived"
+                        row_calls.setdefault(slot, call)
+                        continue
+                    call = {
+                        "message_id": msg.get("id"),
+                        "message_index": position,
+                        "session_id": session,
+                        "timestamp": _as_epoch(msg.get("timestamp")),
+                        "tool_call_id": tc["tool_call_id"],
+                        "function_name": tc["function_name"],
+                        "args": tc["args"],
+                        "result": None,
+                        "result_index": None,
+                        "result_indices": [],
+                        "archived_only": states[position] == "archived",
+                        "stub_replaced": False,
+                    }
+                    calls.append(call)
+                    row_calls[slot] = call
+                    if uid:
+                        by_uid[(session, uid)] = call
+                    for call_id in tc["call_ids"]:
+                        by_call_id[(session, call_id)] = call
+            if row_calls:
+                waiting[session] = list(row_calls.values())
         elif role == "tool":
-            call = None
-            result_id = str(msg.get("tool_call_id") or "")
-            known = by_call_id.get((session, result_id)) if result_id else None
-            if known is not None:
-                call = known if known["result"] is None else None
-            else:
-                name = str(msg.get("tool_name") or "")
-                for candidate in waiting.get(session, []):
-                    if candidate["result"] is None and (not name or candidate["function_name"] == name):
-                        call = candidate
-                        break
-            if call is not None:
-                call["result"] = msg
-                call["result_index"] = index
+            # the copies of one result: one that is not a pruned stub decides
+            best = next((i for i in visible if stub_kind(messages[i].get("content")) is None), visible[0])
+            uid = next((u for u in (messages[i].get("tool_call_uid") for i in visible)
+                        if isinstance(u, str) and u), None)
+            result_id = next((str(messages[i]["tool_call_id"]) for i in visible
+                              if messages[i].get("tool_call_id")), "")
+            call = by_uid.get((session, uid)) if uid else None
+            if call is None and result_id:
+                call = by_call_id.get((session, result_id))
+            if call is None:
+                name = str(messages[best].get("tool_name") or "")
+                call = next((c for c in waiting.get(session, [])
+                             if c["result"] is None and (not name or c["function_name"] == name)), None)
+            if call is None:
+                continue
+            best_is_stub = stub_kind(messages[best].get("content")) is not None
+            if call["result"] is None:
+                call["result"], call["result_index"] = messages[best], best
+                call["stub_replaced"] = not best_is_stub and best != visible[0]
+            elif stub_kind(call["result"].get("content")) is not None and not best_is_stub:
+                # another row for an answered call: it replaces a stub, and nothing else
+                call["result"], call["result_index"], call["stub_replaced"] = messages[best], best, True
+            elif not best_is_stub:
+                continue  # a second answer to an answered call is left alone
+            call["result_indices"] += members
         else:
             waiting.pop(session, None)
-    return calls
+
+    not_judged = 0
+    for group in removed_only:
+        for uid, _tc in removed_write_calls(group["members"]):
+            if uid and (group["session"], uid) in by_uid:
+                removed_copies += 1  # the call is known through another message that holds it
+            else:
+                not_judged += 1
+    counts = Counter(states)
+    return {
+        "calls": calls,
+        "copy_positions": frozenset(copy_positions),
+        "rows": {
+            "archive_flag": bool(messages) and "compacted" in messages[0],
+            "live": counts.get("live", 0),
+            "archived": counts.get("archived", 0),
+            "removed": counts.get("removed", 0),
+            "copies_counted_once": copies_counted_once,
+            "removed_write_calls": {"not_judged": not_judged, "copies_of_judged_calls": removed_copies},
+        },
+    }
+
+
+def pair_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every tool call that is judged, with its own tool result (read_history)."""
+    return read_history(messages)["calls"]
 
 
 def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
     """What a call's own tool result says: outcome 'success', 'error',
     'refused' (an error the plugin returns by design) or 'unknown' (no result
-    recorded, or an empty one). The error text itself is not kept: the labels
-    of its failure signatures and the name of the refusal are."""
+    recorded, an empty one, or one that was pruned to a stub: the stub does
+    not say what the tool returned, unless it says the call failed). The
+    error text itself is not kept: the labels of its failure signatures and
+    the name of the refusal are."""
     verdict: dict[str, Any] = {
         "outcome": "unknown", "evidence": [], "refusal": None, "not_found": False, "write_loss": None,
+        "stub": False,
     }
     content = result.get("content") if result else None
     if not isinstance(content, str) or not content.strip():
@@ -430,6 +649,13 @@ def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
             error_text = str(parsed["error"])
         elif parsed.get("success") is False:
             error_text = str(parsed.get("message") or "")
+    elif stub_kind(content):
+        verdict["stub"] = True
+        if stub_kind(content) != "pruned-failed":
+            return verdict
+        line = content.strip().split("\n", 1)[0]
+        failed = _STUB_FAILED_RE.search(line)
+        error_text = (failed.group("error") or "") if failed else "not run"
     else:
         head = content.strip()[:2000]
         if (_TEXT_ERROR_RE.match(head) or re.match(r'\s*\{\s*"error"\s*:', head) or _TIMEOUT_RE.search(head)
@@ -449,7 +675,7 @@ def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
         evidence.append("timeout")
     if verdict["not_found"]:
         evidence.append("not-found")
-    verdict["evidence"] = evidence or ["tool-error"]
+    verdict["evidence"] = (evidence or ["tool-error"]) + (["result-pruned"] if verdict["stub"] else [])
     return verdict
 
 
@@ -491,6 +717,9 @@ def write_calls_from(paired: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "not_found": verdict["not_found"],
             "write_loss": verdict["write_loss"],
             "args_cut": args_cut,
+            "result_pruned": verdict["stub"],
+            "stub_replaced": bool(call.get("stub_replaced")),
+            "archived_only": bool(call.get("archived_only")),
         }
         if fn == "oracle_chunk":
             entry["chunk"] = {
@@ -513,8 +742,12 @@ def collect_write_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return write_calls_from(pair_tool_calls(messages))
 
 
-def collect_prose_mentions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Write calls quoted in message text but never executed as tool calls."""
+def collect_prose_mentions(
+    messages: list[dict[str, Any]], skip: frozenset[int] = frozenset()
+) -> list[dict[str, Any]]:
+    """Write calls quoted in message text but never executed as tool calls.
+    *skip* holds the positions of rows that are a copy of a message already
+    read (read_history)."""
     executed: set[tuple[str, str]] = set()
     for msg in messages:
         if str(msg.get("role") or "") != "assistant":
@@ -525,9 +758,9 @@ def collect_prose_mentions(messages: list[dict[str, Any]]) -> list[dict[str, Any
                 if memory_id:
                     executed.add((str(msg.get("session_id") or ""), memory_id))
     mentions: list[dict[str, Any]] = []
-    for msg in messages:
+    for index, msg in enumerate(messages):
         content = str(msg.get("content") or "")
-        if not content or "oracle_" not in content.lower():
+        if index in skip or not content or "oracle_" not in content.lower():
             continue
         for m in PROSE_CALL_RE.finditer(content):
             fn = f"oracle_{m.group(1).lower()}"
@@ -556,8 +789,9 @@ def scan_failure_hits(
     messages: list[dict[str, Any]], skip: frozenset[int] = frozenset()
 ) -> list[dict[str, Any]]:
     """Every message carrying a known failure signature, oldest first.
-    *skip* holds the positions of messages that are not mentions: the tool
-    results already judged as the result of their own Oracle call."""
+    *skip* holds the positions of rows that are not mentions: the tool
+    results already judged as the result of their own Oracle call, and the
+    rows that are a copy of a message already read."""
     hits: list[dict[str, Any]] = []
     for index, msg in enumerate(messages):
         if index in skip:
@@ -585,16 +819,17 @@ def judged_result_positions(paired: list[dict[str, Any]]) -> frozenset[int]:
     """Positions of the tool results that are judged with their own Oracle
     call and are therefore no loose failure mention: the result of every
     Oracle write call, and the result of an Oracle read that did not fail
-    (its text is recalled memory, which may quote any error code)."""
-    positions = set()
+    (its text is recalled memory, which may quote any error code). Every row
+    that holds the result counts: the one that decided and its copies."""
+    positions: set[int] = set()
     for call in paired:
         if call["result_index"] is None:
             continue
         fn = call["function_name"]
-        if fn in WRITE_FUNCTIONS:
-            positions.add(call["result_index"])
-        elif fn in READ_FUNCTIONS and classify_result(call["result"])["outcome"] == "success":
-            positions.add(call["result_index"])
+        # a read that was pruned to a stub quotes its own arguments: no mention either
+        if fn in WRITE_FUNCTIONS or (
+                fn in READ_FUNCTIONS and classify_result(call["result"])["outcome"] in ("success", "unknown")):
+            positions.update(call.get("result_indices") or [call["result_index"]])
     return frozenset(positions)
 
 
@@ -1421,6 +1656,7 @@ def build_report(
     scope_check: dict[str, Any],
     background: dict[str, Any] | None,
     write_loss_notes: list[dict[str, Any]],
+    rows_read: dict[str, Any],
 ) -> dict[str, Any]:
     """The whole report as one structure: the JSON report is this, and the
     text report is written from it."""
@@ -1455,6 +1691,14 @@ def build_report(
         "state_db": db_path,
         "sessions_scanned": len(sessions),
         "messages_analyzed": len(messages),
+        "rows_read": {
+            **rows_read,
+            "write_calls_archived_only": sum(1 for c in write_calls if c.get("archived_only")),
+            "pruned_results": {
+                "judged_by_original": sum(1 for c in write_calls if c.get("stub_replaced")),
+                "stub_only": sum(1 for c in write_calls if c.get("result_pruned")),
+            },
+        },
         "window": {"first": _fmt_ts(min(epochs)) if epochs else None,
                    "last": _fmt_ts(max(epochs)) if epochs else None},
         "sessions_by_source": dict(sorted(Counter(str(s.get("source") or "?") for s in sessions).items())),
@@ -1524,6 +1768,29 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(f"State DB: {report['state_db']}")
     lines.append(f"Sessions scanned: {report['sessions_scanned']}")
     lines.append(f"Messages analyzed: {report['messages_analyzed']}")
+    rows = report["rows_read"]
+    if rows["archive_flag"]:
+        line = (f"Rows read: {rows['live']} live, {rows['archived']} archived by a compaction or a prune "
+                "(their calls ran, and are judged)")
+        if rows["copies_counted_once"]:
+            line += f"; {rows['copies_counted_once']} of them are copies of a row already read, counted once"
+        lines.append(line)
+    else:
+        lines.append(f"Rows read: {rows['live']} live (this store has no archive flag: an older Hermes)")
+    removed = rows["removed_write_calls"]
+    line = (f"Not judged: {removed['not_judged']} oracle write call(s) in rows removed by rewind, undo or "
+            f"replace ({rows['removed']} such row(s) in all)")
+    if removed["not_judged"]:
+        line += "; such a call may have run"
+    if removed["copies_of_judged_calls"]:
+        line += (f". {removed['copies_of_judged_calls']} more call(s) there are originals of rows a compaction "
+                 "carried forward, and are judged through their copy")
+    lines.append(line)
+    pruned = rows["pruned_results"]
+    if pruned["judged_by_original"] or pruned["stub_only"]:
+        lines.append(
+            f"Pruned results: {pruned['judged_by_original']} judged by the archived original, "
+            f"{pruned['stub_only']} left as a stub only (never read as stored)")
     if report["window"]["first"]:
         lines.append(f"Window: {report['window']['first']} .. {report['window']['last']}")
     if report["sessions_by_source"]:
@@ -1534,6 +1801,8 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(
         f"Oracle write calls: {calls['total']} (stored {calls['stored']}, failed {calls['failed']}, "
         f"refused {calls['refused']}, no result recorded {calls['no_result']})"
+        + (f"; {rows['write_calls_archived_only']} of them only in archived rows"
+           if rows["write_calls_archived_only"] else "")
     )
     if report["offline_mode"] and report["live_check_error"]:
         lines.append(f"Mode: live check requested but unavailable: {report['live_check_error']}")
@@ -1703,6 +1972,20 @@ def format_json(report: dict[str, Any]) -> str:
     return json.dumps(report, indent=2, default=str)
 
 
+def write_private(path: str, text: str) -> None:
+    """Write a report file that only its owner can read (mode 0600), where
+    the platform has file modes: the JSON report holds memory content. A file
+    that already exists is brought to that mode too."""
+    fd = os.open(os.path.expanduser(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass  # a file system without modes: the report is still written
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit local session state for Oracle memory writes that never landed."
@@ -1710,7 +1993,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", default=None, help="Path to state.db (default: $HERMES_HOME/state.db or ~/.hermes/state.db)")
     parser.add_argument("--format", choices=["text", "json"], default="text",
                         help="text prints no memory content; json carries the content of every entry")
-    parser.add_argument("--output", default=None, help="Write the report to this file instead of stdout")
+    parser.add_argument("--output", default=None,
+                        help="Write the report to this file instead of stdout (created readable by its owner only)")
     parser.add_argument("--offline", action="store_true", help="Skip the Oracle cross-check (default behaviour)")
     parser.add_argument("--check-live", action="store_true",
                         help="Verify memory_ids against Oracle with read-only SELECTs")
@@ -1739,14 +2023,16 @@ def main(argv: list[str] | None = None) -> int:
         conn.close()
     sessions_by_id = {str(s.get("id") or ""): s for s in sessions}
 
-    paired = pair_tool_calls(messages)
+    history = read_history(messages)
+    paired = history["calls"]
     write_calls = write_calls_from(paired)
     attach_session_info(write_calls, sessions_by_id)
-    prose_mentions = collect_prose_mentions(messages)
-    failure_hits = scan_failure_hits(messages, judged_result_positions(paired))
+    prose_mentions = collect_prose_mentions(messages, history["copy_positions"])
+    failure_hits = scan_failure_hits(messages, judged_result_positions(paired) | history["copy_positions"])
     attach_session_info(prose_mentions, sessions_by_id)
     attach_session_info(failure_hits, sessions_by_id)
-    print(f"  {len(sessions)} sessions, {len(messages)} messages, "
+    print(f"  {len(sessions)} sessions, {len(messages)} messages "
+          f"({history['rows']['archived']} archived, {history['rows']['removed']} removed), "
           f"{len(write_calls)} oracle write calls, {len(prose_mentions)} prose mentions, "
           f"{len(failure_hits)} failure-signature hits", file=sys.stderr)
 
@@ -1778,13 +2064,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {background['logs']['files_read']} log files, {background['events_total']} rows or events "
               "reported lost by the plugin", file=sys.stderr)
     report = build_report(db_path, sessions, messages, write_calls, result, plan, offline, live_error,
-                          scope_check, background, collect_write_loss_notes(paired, sessions_by_id))
+                          scope_check, background, collect_write_loss_notes(paired, sessions_by_id),
+                          history["rows"])
 
     output = format_json(report) if args.format == "json" else format_report(report)
 
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as fh:
-            fh.write(output)
+        write_private(args.output, output)
         print(f"Report written to {args.output}", file=sys.stderr)
     else:
         print(output)

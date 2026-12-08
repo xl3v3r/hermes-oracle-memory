@@ -51,6 +51,8 @@ The log directory is the `logs` directory of the Hermes home, next to `state.db`
 | Prose in message text | Write calls quoted but never executed as tool calls (e.g. swallowed by context compaction between plan and act) |
 | Log files, with `--logs DIR` | The plugin's own WARNING for every row or event it lost in the background (see below) |
 
+**Which rows are read.** The live rows of `messages`, and the rows a context compaction or a prune archived (`active = 0`, `compacted = 1`): their calls ran and their results are the real ones. A call or result the store holds in several copies is judged once, and a result that was pruned to a stub is judged by its archived original; a stub with no original is never read as stored. Rows removed by rewind, undo or replace (`active = 0`, `compacted = 0`) are not judged: the report counts the write calls in them (`rows_read`; text report: "Not judged"), because such a call may have run. A store without the `compacted` column (an older Hermes) is read as before: its live rows.
+
 ## How a write is judged
 
 A call is judged by its own tool result. A result that reports success is not a gap; a result that is an error is one, with or without a caller-chosen `memory_id`. An error code in another message of the session changes nothing.
@@ -102,7 +104,7 @@ Each event is reported by kind, session and `memory_id` where the line carries t
 
 ## Recovery (opt-in, user confirms)
 
-The script never writes. For CRITICAL/HIGH/MEDIUM gaps with recoverable content it builds a recovery plan: the calls to re-issue. The text report lists each call with its `memory_id`, its tags and the size of its content, and **prints no memory content**. The content of every entry is in the JSON report only (`--format json --output FILE`); treat that file as sensitive. To recover:
+The script never writes. For CRITICAL/HIGH/MEDIUM gaps with recoverable content it builds a recovery plan: the calls to re-issue. The text report lists each call with its `memory_id`, its tags and the size of its content, and **prints no memory content**. The content of every entry is in the JSON report only (`--format json --output FILE`); treat that file as sensitive. `--output` creates the file readable by its owner only (mode 0600) where the platform has file modes, and brings an existing file to that mode. To recover:
 
 1. Run the audit with `--format json --output FILE` and read the plan.
 2. Present each entry to the user; recover only what they confirm.
