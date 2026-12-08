@@ -183,6 +183,99 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, 0)
 
+    def test_startup_scan_claims_rows_by_the_host_id_they_carry(self):
+        """#69 on a real database: the statement of the start-up scan runs,
+        and a named profile gains its memory mirror rows and nothing else.
+        Five rows are stored without an embedding under this test's own
+        session id, for a host name no other row has: a memory mirror row
+        tagged with the bare host id, a skill row of a named profile, a row
+        outside the skill corpus tagged with that profile's id, a skill row
+        of the default profile (its id and its tag are the bare id), and a
+        turn row, which carries no tag and has no embedding by design (#28).
+
+        A scan with the named profile's two ids claims the first three. It
+        leaves the default profile's skill row and the turn row alone, and
+        the backfill embeds exactly the three. A scan with the default
+        profile's ids claims the mirror row and its own skill row."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-scan-{marker}"
+        bare = f"relay{marker}"
+        profile_id = f"{bare}-work"
+        rows = {
+            "mirror": (f"md_{uuid.uuid4().hex[:16]}", "fact", {"kind": "builtin", "host": bare}),
+            "skill of the profile": (
+                f"skill:{profile_id}:relay-{marker}:c0", "skill",
+                {"kind": "skill_ingest", "skill_name": f"relay-{marker}", "host": profile_id}),
+            "tagged with the profile's id": (f"fact_{uuid.uuid4().hex[:16]}", "fact", {"kind": "tool", "host": profile_id}),
+            "skill of the default profile": (
+                f"skill:{bare}:relay-{marker}:c0", "skill",
+                {"kind": "skill_ingest", "skill_name": f"relay-{marker}", "host": bare}),
+            "turn": (f"turn_{marker}", "turn", {"kind": "turn"}),
+        }
+        text = {name: f"The harbor relay {marker} keeps a {name} row." for name in rows}
+        ids = {name: row[0] for name, row in rows.items()}
+        named = ("mirror", "skill of the profile", "tagged with the profile's id")
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                # The provider's own start-up scan, if this start ran one, is
+                # over before the scans below are observed.
+                own_scan = provider._backfill_scan_thread
+                if own_scan is not None:
+                    own_scan.join(60)
+                    self.assertFalse(own_scan.is_alive(), "the provider's start-up scan did not finish")
+                for name, (memory_id, role, metadata) in rows.items():
+                    provider._insert(
+                        memory_id=memory_id, session_id=session_id, role=role, content=text[name],
+                        target="memory", metadata=metadata, embed=False,
+                    )
+
+                def embedded():
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT memory_id, CASE WHEN embedding IS NULL THEN 0 ELSE 1 END "  # nosec B608
+                            f"FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )
+                        return {str(mid): has_vec for mid, has_vec in cur.fetchall()}
+
+                def claimed_by(host_id, bare_host_id):
+                    """The rows a scan with these ids claims; nothing is embedded."""
+                    claimed = []
+                    with patch.object(provider, "_queue_embed_backfill", lambda mid, content: claimed.append((mid, content))):
+                        count = provider._requeue_null_embeddings(host_id=host_id, bare_host_id=bare_host_id)
+                    self.assertEqual(count, len(claimed))
+                    return sorted(claimed)
+
+                def expected(*names):
+                    return sorted((ids[name], text[name]) for name in names)
+
+                self.assertEqual(embedded(), dict.fromkeys(ids.values(), 0))
+                self.assertEqual(claimed_by(profile_id, bare), expected(*named))
+                self.assertEqual(claimed_by(bare, bare), expected("mirror", "skill of the default profile"))
+
+                # The named profile's scan with the backfill behind it.
+                self.assertEqual(provider._requeue_null_embeddings(host_id=profile_id, bare_host_id=bare), 3)
+                worker = provider._embed_worker
+                if worker is not None:
+                    worker.join(120)
+                self.assertFalse(provider._embed_pending, "the backfill did not finish")
+                self.assertEqual(embedded(), {ids[name]: int(name in named) for name in rows})
+                # Nothing is left for the named profile to claim; the default
+                # profile's skill row still waits for its own profile.
+                self.assertEqual(claimed_by(profile_id, bare), [])
+                self.assertEqual(claimed_by(bare, bare), expected("skill of the default profile"))
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
     def _session_rows(self, provider, session_id, delete=False):
         with provider._pool.acquire() as conn, conn.cursor() as cur:
             if delete:

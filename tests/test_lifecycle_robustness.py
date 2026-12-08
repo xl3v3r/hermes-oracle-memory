@@ -319,16 +319,18 @@ class TestBackfillWorker(unittest.TestCase):
     def test_requeue_null_embeddings(self):
         self.cur.fetchall.return_value = [("a", "x"), ("b", None), ("c", "z")]
         with patch.object(self.p, "_queue_embed_backfill") as q:
-            self.assertEqual(self.p._requeue_null_embeddings(limit=7, host_id="testhost"), 2)
+            self.assertEqual(
+                self.p._requeue_null_embeddings(limit=7, host_id="testhost", bare_host_id="testhost"), 2)
         sql = self.cur.execute.call_args[0][0]
         self.assertIn("embedding IS NULL", sql)
         # Host-scoped (#41): only this host's skill rows and rows tagged with
-        # its host id are claimed; the limit bind is unchanged.
+        # its host id are claimed; the limit bind is unchanged. The bare host
+        # id is bound for the memory mirror rows (#69).
         self.assertIn("memory_id LIKE :skill_pfx ESCAPE '\\'", sql)
         self.assertIn("JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host') = :host", sql)
         self.assertEqual(
             self.cur.execute.call_args[0][1],
-            {"n": 7, "host": "testhost", "skill_pfx": "skill:testhost:%"},
+            {"n": 7, "host": "testhost", "bare_host": "testhost", "skill_pfx": "skill:testhost:%"},
         )
         self.assertEqual([c.args for c in q.call_args_list], [("a", "x"), ("c", "z")])
 
@@ -377,13 +379,14 @@ class TestBackfillWorker(unittest.TestCase):
             self.p._start_backfill_scan()
             self.assertIsNone(self.p._backfill_scan_thread)
             self.p._agent_context = "primary"
-            # The host id is resolved on the scheduling thread (#14/#41) and
-            # handed to the scan: the background thread never re-resolves it.
-            with patch.object(oracle_plugin, "get_host_id", return_value="hosta"):
+            # Both ids are resolved on the scheduling thread (#14/#41) and
+            # handed to the scan: the background thread never re-resolves them.
+            with patch.object(oracle_plugin, "get_host_id", return_value="hosta-work"), \
+                    patch.object(oracle_plugin, "_bare_host_id", return_value="hosta"):
                 self.p._start_backfill_scan()
-            self.p._backfill_scan_thread.join(2)
-            self.p._start_backfill_scan()  # same fingerprint: no second scan
-        rq.assert_called_once_with(host_id="hosta")
+                self.p._backfill_scan_thread.join(2)
+                self.p._start_backfill_scan()  # same fingerprint and host id: no second scan
+        rq.assert_called_once_with(host_id="hosta-work", bare_host_id="hosta")
 
 
 # --------------------------------------------------------------------------- #8
