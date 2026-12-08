@@ -5,10 +5,14 @@ The default profile keeps the bare host id; a named Hermes profile gets
 mirrors keep the bare tag on every profile. The relabel command moves the rows
 a named profile stored under the bare id onto its own id."""
 import ast
+import contextlib
+import io
+import json
 import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -519,6 +523,693 @@ class TestRelabelProfileRows(unittest.TestCase):
             rep = ss.relabel_profile_rows(conn, "T", plans, dry_run=True)
             self.assertEqual(rep["moved_skills"], {"beta": ["b"]})
             self.assertEqual(rep["left_by_reason"], {"outside_roots": 1})
+
+
+class _FakeTable:
+    """The skill rows of a memory table, held in memory, answering the
+    statements the relabel sends: the two prefix SELECTs, the UPDATE of a
+    move and the DELETE of a superseded row. A write changes the rows only
+    when its own conditions hold, and rollback() restores the last commit,
+    so a test reads which rows are left instead of counting calls.
+
+    *rows* is a sequence of (memory_id, stored path, total_chunks)."""
+
+    def __init__(self, rows):
+        self.rows = {
+            mid: {"conv_ref": mid.rsplit(":c", 1)[0], "path": path, "total": total, "host": mid.split(":")[1]}
+            for mid, path, total in rows
+        }
+        self._committed = {k: dict(v) for k, v in self.rows.items()}
+        self.statements = []   # (sql, binds) in the order sent
+        self.commits = 0
+        self.rollbacks = 0
+        self.before_write = {}  # "UPDATE" / "DELETE" -> callable run just before that statement
+        self.rowcount = None
+        self._result = []
+
+    # -- what a test reads -------------------------------------------------
+    def ids(self):
+        return sorted(self.rows)
+
+    def writes(self):
+        return [sql for sql, _ in self.statements if not sql.lstrip().upper().startswith("SELECT")]
+
+    def sent(self, word):
+        return [(sql, binds) for sql, binds in self.statements if sql.lstrip().upper().startswith(word)]
+
+    # -- the connection the relabel is given --------------------------------
+    def conn(self):
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = self
+        conn.commit.side_effect = self._commit
+        conn.rollback.side_effect = self._rollback
+        return conn
+
+    def _commit(self):
+        self.commits += 1
+        self._committed = {k: dict(v) for k, v in self.rows.items()}
+
+    def _rollback(self):
+        self.rollbacks += 1
+        self.rows = {k: dict(v) for k, v in self._committed.items()}
+
+    @staticmethod
+    def _prefix(like):
+        assert like.endswith("%"), like
+        return like[:-1].replace("\\_", "_").replace("\\%", "%").replace("\\\\", "\\")
+
+    def execute(self, sql, binds=None):
+        self.statements.append((sql, binds))
+        head = sql.lstrip().upper()
+        assert head.startswith("SELECT"), f"single-row write the fake does not know: {sql}"
+        assert "role = 'skill'" in sql and "memory_id LIKE :pfx ESCAPE" in sql, sql
+        hits = [(mid, r) for mid, r in sorted(self.rows.items()) if mid.startswith(self._prefix(binds["pfx"]))]
+        if "conv_ref" in sql:
+            self._result = [(mid, r["conv_ref"], r["path"]) for mid, r in hits]
+        elif "total_chunks" in sql:
+            self._result = [(mid, None if r["total"] is None else str(r["total"])) for mid, r in hits]
+        else:
+            self._result = [(mid,) for mid, r in hits]
+
+    def fetchall(self):
+        out, self._result = self._result, []
+        return out
+
+    def executemany(self, sql, binds):
+        head = sql.lstrip().upper()
+        kind = "UPDATE" if head.startswith("UPDATE") else "DELETE" if head.startswith("DELETE") else None
+        assert kind, sql
+        hook = self.before_write.get(kind)
+        if hook:
+            hook()
+        self.statements.append((sql, list(binds)))
+        n = 0
+        for b in binds:
+            row = self.rows.get(b["old_id"])
+            if row is None:
+                continue
+            if kind == "UPDATE":
+                del self.rows[b["old_id"]]
+                self.rows[b["new_id"]] = dict(row, conv_ref=b["new_ref"], host=b["host"])
+            else:
+                # The conditions of the DELETE (pinned as text in
+                # test_delete_statement_and_binds): the stored path is still
+                # the one that was judged, and the target copy is still there.
+                if row["path"] != b["path"] or b["target"] not in self.rows:
+                    continue
+                del self.rows[b["old_id"]]
+            n += 1
+        self.rowcount = n
+
+
+class TestDropSuperseded(unittest.TestCase):
+    """#68: --drop-superseded removes the bare-id copy of a skill that the
+    named profile already stores whole under its own id. The skill is the
+    unit; without the flag the relabel does what it did, plus a hint."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name).resolve()
+        self.work = self.root / "profiles" / "work" / "skills"
+        self.work2 = self.root / "profiles" / "work2" / "skills"
+        self.default = self.root / "skills"
+        home = self.root / "home"
+        home.mkdir()
+        p = patch("pathlib.Path.home", return_value=home)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def plan(self, profile="work"):
+        return {"profile": profile, "old_host": "testhost", "new_host": f"testhost-{profile}",
+                "roots": [self.root / "profiles" / profile / "skills"]}
+
+    @staticmethod
+    def copy(host, name, where, chunks, total="full"):
+        """Rows of one stored copy: *chunks* indexes; total_chunks is the
+        number of rows ("full"), or the given value on every row."""
+        chunks = list(chunks)
+        n = len(chunks) if total == "full" else total
+        return [(f"skill:{host}:{name}:c{i}", str(where / name / "SKILL.md"), n) for i in chunks]
+
+    def run_relabel(self, table, profiles=("work",), **kw):
+        return ss.relabel_profile_rows(table.conn(), "T", [self.plan(p) for p in profiles], **kw)
+
+    # -- without the flag ----------------------------------------------------
+
+    def test_collision_without_the_flag_changes_nothing_but_the_hint(self):
+        # The issue's "How to see it".
+        t = _FakeTable(self.copy("testhost-work", "dual", self.work, [0])
+                       + self.copy("testhost", "dual", self.work, [0]))
+        before = t.ids()
+        rep = self.run_relabel(t, dry_run=False)
+        hint = rep.pop("hint")
+        self.assertEqual(rep, {
+            "dry_run": False, "moved_rows": 0, "moved_skills": {},
+            "collisions": [{"memory_id": "skill:testhost:dual:c0", "target": "skill:testhost-work:dual:c0"}],
+            "ambiguous": [], "left_rows": 1, "left_by_reason": {}, "left_examples": [],
+        })
+        self.assertIn("--drop-superseded", hint)
+        self.assertIn("--apply", hint)
+        self.assertIn("collision", hint.lower())
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(t.writes(), [])
+        self.assertEqual((t.commits, t.rollbacks), (0, 0))
+        # The statements are the ones the relabel sent before the flag existed.
+        self.assertFalse(any("total_chunks" in sql for sql, _ in t.statements))
+
+    def test_no_collision_no_hint_and_the_report_keeps_its_shape(self):
+        t = _FakeTable(self.copy("testhost", "alpha", self.work, [0, 1]))
+        rep = self.run_relabel(t, dry_run=False)
+        self.assertEqual(sorted(rep), ["ambiguous", "collisions", "dry_run", "left_by_reason", "left_examples",
+                                       "left_rows", "moved_rows", "moved_skills"])
+        self.assertEqual(t.ids(), ["skill:testhost-work:alpha:c0", "skill:testhost-work:alpha:c1"])
+
+    def test_without_the_flag_a_partly_taken_skill_still_moves_its_free_chunks(self):
+        # Today's row-by-row rule, kept as it is without the flag.
+        t = _FakeTable(self.copy("testhost-work", "alpha", self.work, [0], total=3)
+                       + self.copy("testhost", "alpha", self.work, [0, 1]))
+        rep = self.run_relabel(t, dry_run=False)
+        self.assertEqual(rep["moved_rows"], 1)
+        self.assertEqual([c["memory_id"] for c in rep["collisions"]], ["skill:testhost:alpha:c0"])
+        self.assertIn("skill:testhost:alpha:c0", t.ids())
+        self.assertIn("skill:testhost-work:alpha:c1", t.ids())
+
+    # -- with the flag ---------------------------------------------------------
+
+    def _mixed_table(self):
+        return _FakeTable(
+            # alpha: stored by the profile under both ids -> the bare-id copy goes
+            self.copy("testhost-work", "alpha", self.work, [0, 1])
+            + self.copy("testhost", "alpha", self.work, [0, 1])
+            # beta: only under the bare id -> moves, as before
+            + self.copy("testhost", "beta", self.work, [0])
+            # gamma: the default profile's own skill of a name the profile also has
+            + self.copy("testhost-work", "gamma", self.work, [0])
+            + self.copy("testhost", "gamma", self.default, [0])
+            # delta: a sibling profile whose name starts with this one's
+            + self.copy("testhost-work2", "delta", self.work2, [0])
+            + self.copy("testhost", "delta", self.work2, [0])
+            # another host's copy and a host-less legacy row of the same name
+            + self.copy("otherhost", "alpha", self.work, [0, 1])
+            + [("skill:alpha:c0", str(self.work / "alpha" / "SKILL.md"), 1)]
+        )
+
+    def test_flag_deletes_the_superseded_skill_and_nothing_else(self):
+        t = self._mixed_table()
+        before = set(t.ids())
+        rep = self.run_relabel(t, dry_run=False, drop_superseded=True)
+        gone = {"skill:testhost:alpha:c0", "skill:testhost:alpha:c1", "skill:testhost:beta:c0"}
+        self.assertEqual(set(t.ids()), (before - gone) | {"skill:testhost-work:beta:c0"})
+        self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0", "skill:testhost:alpha:c1"])
+        self.assertEqual(rep["dropped_rows"], 2)
+        self.assertEqual(rep["dropped_skills"], {"work": ["alpha"]})
+        self.assertEqual(rep["not_dropped"], [])
+        self.assertTrue(rep["drop_superseded"])
+        self.assertEqual(rep["moved_rows"], 1)
+        self.assertEqual(rep["moved_skills"], {"work": ["beta"]})
+        self.assertEqual(rep["collisions"], [])
+        self.assertEqual(rep["left_rows"], 2)  # gamma (default profile) and delta (sibling)
+        self.assertEqual(rep["left_by_reason"], {"outside_roots": 2})
+        self.assertEqual((t.commits, t.rollbacks), (1, 0))
+        self.assertEqual(len(t.sent("UPDATE")), 1)
+        self.assertEqual(len(t.sent("DELETE")), 1)
+
+    def test_dry_run_with_the_flag_sends_no_write_statement(self):
+        t = self._mixed_table()
+        before = t.ids()
+        for kw in ({}, {"dry_run": True}):
+            rep = self.run_relabel(t, drop_superseded=True, **kw)
+            self.assertTrue(rep["dry_run"])
+            self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0", "skill:testhost:alpha:c1"])
+            self.assertEqual(rep["dropped_rows"], 2)
+            self.assertEqual(rep["moved_rows"], 1)
+            self.assertIn("--apply", rep["hint"])
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(t.writes(), [])
+        self.assertTrue(all(sql.lstrip().upper().startswith("SELECT") for sql, _ in t.statements))
+        self.assertEqual((t.commits, t.rollbacks), (0, 0))
+
+    def test_delete_statement_and_binds(self):
+        t = _FakeTable(self.copy("testhost-work", "alpha", self.work, [0, 1])
+                       + self.copy("testhost", "alpha", self.work, [0, 1, 2]))
+        self.run_relabel(t, dry_run=False, drop_superseded=True)
+        (sql, binds), = t.sent("DELETE")
+        flat = " ".join(sql.split())
+        self.assertEqual(
+            flat,
+            "DELETE FROM T b WHERE b.memory_id = :old_id AND b.role = 'skill' "
+            "AND json_value(b.metadata, '$.path') = :path "
+            "AND EXISTS (SELECT 1 FROM T t WHERE t.memory_id = :target AND t.role = 'skill')",
+        )
+        path = str(self.work / "alpha" / "SKILL.md")
+        self.assertEqual(binds, [
+            {"old_id": f"skill:testhost:alpha:c{i}", "path": path, "target": "skill:testhost-work:alpha:c0"}
+            for i in (0, 1, 2)
+        ])
+
+    def test_only_drops_and_no_move_is_still_written(self):
+        t = _FakeTable(self.copy("testhost-work", "alpha", self.work, [0])
+                       + self.copy("testhost", "alpha", self.work, [0]))
+        rep = self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertEqual(t.ids(), ["skill:testhost-work:alpha:c0"])
+        self.assertEqual((rep["moved_rows"], rep["dropped_rows"], rep["left_rows"]), (0, 1, 0))
+        self.assertEqual(t.sent("UPDATE"), [])
+        self.assertEqual(t.commits, 1)
+
+    def test_default_profiles_copy_of_the_same_name_survives(self):
+        # The bare-id row is stored from the default profile's skills dir; the
+        # named profile has a skill of that name under its own id.
+        t = _FakeTable(self.copy("testhost-work", "dual", self.work, [0, 1])
+                       + self.copy("testhost", "dual", self.default, [0, 1]))
+        before = t.ids()
+        rep = self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(t.writes(), [])
+        self.assertEqual(rep["dropped"], [])
+        self.assertEqual(rep["left_by_reason"], {"outside_roots": 2})
+
+    def test_row_from_another_profiles_dir_survives(self):
+        # 'dev' stored the bare-id row; the relabel runs for 'work' only, and
+        # 'work' has a skill of that name.
+        dev = self.root / "profiles" / "dev" / "skills"
+        t = _FakeTable(self.copy("testhost-work", "dual", self.work, [0])
+                       + self.copy("testhost", "dual", dev, [0]))
+        before = t.ids()
+        rep = self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(rep["dropped"], [])
+
+    def test_sibling_profile_with_a_prefix_name_is_untouched(self):
+        rows = (self.copy("testhost-work", "alpha", self.work, [0])
+                + self.copy("testhost", "alpha", self.work, [0])
+                + self.copy("testhost-work2", "beta", self.work2, [0])
+                + self.copy("testhost", "beta", self.work2, [0])
+                # 'work2' has gamma under its own id; 'work' only under the bare id
+                + self.copy("testhost-work2", "gamma", self.work2, [0])
+                + self.copy("testhost", "gamma", self.work, [0]))
+        t = _FakeTable(rows)
+        rep = self.run_relabel(t, profiles=("work",), dry_run=False, drop_superseded=True)
+        self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0"])
+        # work2's target is not work's: gamma moves, it does not collide.
+        self.assertEqual(rep["moved_skills"], {"work": ["gamma"]})
+        self.assertEqual(t.ids(), sorted([
+            "skill:testhost-work:alpha:c0", "skill:testhost-work:gamma:c0",
+            "skill:testhost-work2:beta:c0", "skill:testhost:beta:c0", "skill:testhost-work2:gamma:c0",
+        ]))
+        # And the other way round: a run for 'work2' leaves 'work' rows alone.
+        t = _FakeTable(rows)
+        rep = self.run_relabel(t, profiles=("work2",), dry_run=False, drop_superseded=True)
+        self.assertEqual(rep["dropped"], ["skill:testhost:beta:c0"])
+        self.assertEqual(rep["moved_rows"], 0)
+        self.assertIn("skill:testhost:alpha:c0", t.ids())
+        self.assertIn("skill:testhost:gamma:c0", t.ids())
+
+    def test_two_profiles_in_one_run(self):
+        dev = self.root / "profiles" / "dev" / "skills"
+        t = _FakeTable(
+            self.copy("testhost-work", "alpha", self.work, [0]) + self.copy("testhost", "alpha", self.work, [0])
+            + self.copy("testhost-dev", "beta", dev, [0, 1]) + self.copy("testhost", "beta", dev, [0])
+            # 'dev' has gamma whole; the bare-id gamma is stored from work's dir and work has none
+            + self.copy("testhost-dev", "gamma", dev, [0]) + self.copy("testhost", "gamma", self.work, [0])
+        )
+        rep = self.run_relabel(t, profiles=("work", "dev"), dry_run=False, drop_superseded=True)
+        self.assertEqual(rep["dropped_skills"], {"dev": ["beta"], "work": ["alpha"]})
+        self.assertEqual(sorted(rep["dropped"]), ["skill:testhost:alpha:c0", "skill:testhost:beta:c0"])
+        self.assertEqual(rep["moved_skills"], {"work": ["gamma"]})
+        self.assertEqual(t.ids(), sorted([
+            "skill:testhost-work:alpha:c0", "skill:testhost-dev:beta:c0", "skill:testhost-dev:beta:c1",
+            "skill:testhost-dev:gamma:c0", "skill:testhost-work:gamma:c0",
+        ]))
+
+    # -- the skill is the unit -------------------------------------------------
+
+    def _unit(self, target, bare):
+        t = _FakeTable(target + bare)
+        before = t.ids()
+        rep = self.run_relabel(t, dry_run=False, drop_superseded=True)
+        return t, before, rep
+
+    def test_whole_target_with_fewer_chunks_supersedes_every_bare_chunk(self):
+        bare = self.copy("testhost", "alpha", self.work, [0, 1, 2, 3])
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0, 1]), bare)
+        self.assertEqual(rep["dropped"], [r[0] for r in bare])
+        self.assertEqual(rep["moved_rows"], 0)  # c2 and c3 are not moved onto the newer copy
+        self.assertEqual(t.ids(), ["skill:testhost-work:alpha:c0", "skill:testhost-work:alpha:c1"])
+
+    def test_whole_target_with_more_chunks_supersedes_the_bare_copy(self):
+        bare = self.copy("testhost", "alpha", self.work, [0, 1])
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0, 1, 2, 3]), bare)
+        self.assertEqual(rep["dropped"], [r[0] for r in bare])
+        self.assertEqual(len(t.ids()), 4)
+
+    def test_whole_one_row_document_supersedes_the_bare_copy(self):
+        # A document with no body is one row that declares one chunk: whole,
+        # unlike a meta row, which declares none.
+        bare = self.copy("testhost", "alpha", self.work, [0, 1, 2])
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0], total=1), bare)
+        self.assertEqual(rep["dropped"], [r[0] for r in bare])
+        self.assertEqual(t.ids(), ["skill:testhost-work:alpha:c0"])
+
+    def test_bare_chunks_past_the_target_are_superseded_too(self):
+        # No bare row shares an index with the target: without the flag both
+        # would move onto the target's id as chunks of another version.
+        bare = self.copy("testhost", "alpha", self.work, [2, 3], total=4)
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0, 1]), bare)
+        self.assertEqual(rep["dropped"], [r[0] for r in bare])
+        self.assertEqual(rep["moved_rows"], 0)
+
+    def test_incomplete_target_keeps_the_whole_bare_skill(self):
+        # The target says 3 chunks and holds 2.
+        for target in (
+            self.copy("testhost-work", "alpha", self.work, [0, 1], total=3),
+            self.copy("testhost-work", "alpha", self.work, [0, 2], total=3),
+            self.copy("testhost-work", "alpha", self.work, [1, 2], total=3),   # no meta row
+            self.copy("testhost-work", "alpha", self.work, [0, 1], total=None),  # two rows, no count
+            self.copy("testhost-work", "alpha", self.work, [0, 1], total="x"),
+            self.copy("testhost-work", "alpha", self.work, [0], total=2)
+            + self.copy("testhost-work", "alpha", self.work, [1], total=3),    # rows disagree
+            # c0 and c1 of a two-chunk copy plus a c2 that an earlier relabel
+            # without the flag moved there from a three-chunk bare-id copy
+            self.copy("testhost-work", "alpha", self.work, [0, 1], total=2)
+            + self.copy("testhost-work", "alpha", self.work, [2], total=3),
+            self.copy("testhost-work", "alpha", self.work, [3], total=None),   # one row, not the meta row
+        ):
+            with self.subTest(target=[(r[0], r[2]) for r in target]):
+                bare = self.copy("testhost", "alpha", self.work, [0, 1, 2])
+                t, before, rep = self._unit(target, bare)
+                self.assertEqual(t.ids(), before)       # nothing deleted, nothing moved
+                self.assertEqual(t.writes(), [])
+                self.assertEqual(rep["dropped"], [])
+                self.assertEqual(rep["moved_rows"], 0)  # not even the chunk whose target id is free
+                self.assertEqual(rep["not_dropped"],
+                                 [{"profile": "work", "skill": "alpha", "reason": "target_incomplete", "rows": 3}])
+                self.assertEqual(rep["left_rows"], 3)
+                taken = {r[0].replace("testhost-work", "testhost") for r in target}
+                self.assertEqual({c["memory_id"] for c in rep["collisions"]}, taken & {r[0] for r in bare})
+                self.assertIn("target_incomplete", rep["hint"])
+
+    def test_meta_only_target_does_not_supersede_a_document(self):
+        # The profile's own copy is one meta row (a sync in the default mode);
+        # the bare-id copy holds the document's chunks.
+        bare = self.copy("testhost", "alpha", self.work, [0, 1, 2])
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0], total=None), bare)
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(rep["dropped"], [])
+        self.assertEqual(rep["moved_rows"], 0)
+        self.assertEqual(rep["not_dropped"],
+                         [{"profile": "work", "skill": "alpha", "reason": "target_meta_only", "rows": 3}])
+        self.assertIn("--mode full", rep["hint"])
+
+    def test_meta_only_target_supersedes_a_meta_only_bare_copy(self):
+        for bare_total in (None, 1, 4):  # one row either way: no chunk of a document to lose
+            with self.subTest(bare_total=bare_total):
+                bare = self.copy("testhost", "alpha", self.work, [0], total=bare_total)
+                t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0], total=None), bare)
+                self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0"])
+                self.assertEqual(t.ids(), ["skill:testhost-work:alpha:c0"])
+
+    def test_skill_with_bare_rows_from_two_places_is_left_whole(self):
+        # c1 of the bare-id skill is not stored from this profile's skills dir:
+        # deleting c0 alone would leave half a skill behind.
+        bare = (self.copy("testhost", "alpha", self.work, [0], total=2)
+                + self.copy("testhost", "alpha", self.default, [1], total=2))
+        t, before, rep = self._unit(self.copy("testhost-work", "alpha", self.work, [0, 1]), bare)
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(t.writes(), [])
+        self.assertEqual(rep["not_dropped"],
+                         [{"profile": "work", "skill": "alpha", "reason": "mixed_paths", "rows": 1}])
+        self.assertIn("mixed_paths", rep["hint"])
+
+    def test_row_claimed_by_two_profiles_keeps_its_skill(self):
+        both = self.root / "both"
+        plans = [dict(self.plan("work"), roots=[both]), dict(self.plan("dev"), roots=[both])]
+        t = _FakeTable(self.copy("testhost-work", "alpha", both, [0]) + self.copy("testhost", "alpha", both, [0]))
+        before = t.ids()
+        rep = ss.relabel_profile_rows(t.conn(), "T", plans, dry_run=False, drop_superseded=True)
+        self.assertEqual(t.ids(), before)
+        self.assertEqual(rep["dropped"], [])
+        self.assertEqual(len(rep["ambiguous"]), 1)
+
+    # -- one transaction, counted ------------------------------------------------
+
+    def test_delete_count_mismatch_rolls_back_the_moves_too(self):
+        t = self._mixed_table()
+        before = t.ids()
+
+        def another_writer_replaces_a_row():
+            # Between the SELECT and the DELETE the default profile replaced
+            # alpha:c1 with its own copy: the stored path is no longer the
+            # one that was judged, so the row must stay.
+            t.rows["skill:testhost:alpha:c1"]["path"] = str(self.default / "alpha" / "SKILL.md")
+
+        t.before_write["DELETE"] = another_writer_replaces_a_row
+        with self.assertRaises(RuntimeError) as cm:
+            self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertIn("deleted 1 rows, planned 2", str(cm.exception))
+        self.assertIn("rolled back", str(cm.exception))
+        self.assertEqual((t.commits, t.rollbacks), (0, 1))
+        self.assertEqual(t.ids(), before)  # the move of beta is undone with it
+        self.assertEqual(len(t.sent("UPDATE")), 1)
+
+    def test_delete_count_mismatch_when_the_target_went_away(self):
+        t = _FakeTable(self.copy("testhost-work", "alpha", self.work, [0])
+                       + self.copy("testhost", "alpha", self.work, [0]))
+        t.before_write["DELETE"] = lambda: t.rows.pop("skill:testhost-work:alpha:c0")
+        with self.assertRaises(RuntimeError) as cm:
+            self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertIn("deleted 0 rows, planned 1", str(cm.exception))
+        self.assertIn("skill:testhost:alpha:c0", t.ids())
+        self.assertEqual((t.commits, t.rollbacks), (0, 1))
+
+    def test_update_count_mismatch_sends_no_delete(self):
+        t = self._mixed_table()
+        t.before_write["UPDATE"] = lambda: t.rows.pop("skill:testhost:beta:c0")
+        with self.assertRaises(RuntimeError) as cm:
+            self.run_relabel(t, dry_run=False, drop_superseded=True)
+        self.assertIn("updated 0 rows, planned 1", str(cm.exception))
+        self.assertEqual(t.sent("DELETE"), [])
+        self.assertEqual((t.commits, t.rollbacks), (0, 1))
+        self.assertIn("skill:testhost:alpha:c0", t.ids())
+
+    def test_count_error_is_a_runtime_error_of_its_own(self):
+        self.assertTrue(issubclass(ss.RelabelCountError, RuntimeError))
+
+
+class TestRelabelCommandLine(unittest.TestCase):
+    """#68: main() with --relabel-profile, against a mocked provider."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name).resolve()
+        self.work = self.root / "profiles" / "work" / "skills"
+        self.work.mkdir(parents=True)
+
+    def rows(self):
+        path = str(self.work / "alpha" / "SKILL.md")
+        other = str(self.work / "beta" / "SKILL.md")
+        return [
+            ("skill:testhost-work:alpha:c0", path, 2), ("skill:testhost-work:alpha:c1", path, 2),
+            ("skill:testhost:alpha:c0", path, 2), ("skill:testhost:alpha:c1", path, 2),
+            ("skill:testhost:beta:c0", other, 1),
+        ]
+
+    def run_main(self, argv, table=None, env=None):
+        """main() with *argv*; returns (exit code, stdout, stderr, provider,
+        table). The exit code is 0 when main() returns."""
+        table = table if table is not None else _FakeTable(self.rows())
+        provider = MagicMock()
+        provider.is_available.return_value = True
+        provider._table = "T"
+        provider._pool.acquire.return_value.__enter__.return_value = table.conn()
+        plugin = types.SimpleNamespace(OracleMemoryProvider=MagicMock(return_value=provider))
+        common = ss._load_common()
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        environ = _clean_env(HOSTNAME="testhost", HERMES_HOME=str(self.root))
+        environ.pop("HERMES_ORACLE_TABLE", None)
+        environ.update(env or {})
+        with patch.object(sys, "argv", ["sync_skills.py", *argv]), \
+                patch.object(common, "load_env") as load_env, \
+                patch.object(common, "load_plugin", return_value=plugin) as load_plugin, \
+                patch.object(ss.logging, "basicConfig"), \
+                patch.dict(sys.modules, {"hermes_constants": None}), \
+                patch.dict(os.environ, environ, clear=True), \
+                patch("pathlib.Path.home", return_value=self.root / "home"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                ss.main()
+            except SystemExit as e:
+                code = e.code
+        self.loaded = (load_env, load_plugin)
+        return code, out.getvalue(), err.getvalue(), provider, table
+
+    def test_dry_run_without_apply(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work"])
+        self.assertEqual(code, 0)
+        rep = json.loads(out)  # stdout is one JSON document
+        self.assertTrue(rep["dry_run"])
+        self.assertEqual(rep["moved_rows"], 1)
+        self.assertEqual(rep["moved_skills"], {"work": ["beta"]})
+        self.assertEqual(len(rep["collisions"]), 2)
+        self.assertEqual(table.writes(), [])       # no UPDATE, no DELETE
+        self.assertEqual((table.commits, table.rollbacks), (0, 0))
+        self.assertEqual(len(table.ids()), 5)
+        provider.shutdown.assert_called_once()
+        provider.initialize.assert_called_once_with("skill-sync")
+
+    def test_apply_writes_the_moves(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work", "--apply"])
+        self.assertEqual(code, 0)
+        rep = json.loads(out)
+        self.assertFalse(rep["dry_run"])
+        self.assertEqual(rep["moved_rows"], 1)
+        self.assertIn("skill:testhost-work:beta:c0", table.ids())
+        self.assertNotIn("skill:testhost:beta:c0", table.ids())
+        self.assertIn("skill:testhost:alpha:c0", table.ids())   # the collision stays without the flag
+        self.assertEqual(len(table.sent("UPDATE")), 1)
+        self.assertEqual(table.sent("DELETE"), [])
+        self.assertEqual(table.commits, 1)
+        provider.shutdown.assert_called_once()
+
+    def test_dry_run_flag_wins_over_apply(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work", "--apply", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["dry_run"])
+        self.assertEqual(table.writes(), [])
+        self.assertNotIn("Dry run: discovered", out)
+
+    def test_report_shape_and_hint_line(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work"])
+        rep = json.loads(out)
+        self.assertEqual(sorted(rep), ["ambiguous", "collisions", "dry_run", "hint", "left_by_reason",
+                                       "left_examples", "left_rows", "moved_rows", "moved_skills"])
+        self.assertEqual(rep["collisions"][0],
+                         {"memory_id": "skill:testhost:alpha:c0", "target": "skill:testhost-work:alpha:c0"})
+        self.assertIn("--drop-superseded", rep["hint"])
+        # The same hint as one line of text, on stderr: stdout stays JSON.
+        lines = [line for line in err.splitlines() if line.startswith("Hint: ")]
+        self.assertEqual(lines, ["Hint: " + rep["hint"]])
+
+    def test_no_collision_no_hint_line(self):
+        table = _FakeTable([r for r in self.rows() if "testhost-work" not in r[0]])
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work"], table=table)
+        self.assertEqual(code, 0)
+        self.assertNotIn("hint", json.loads(out))
+        self.assertNotIn("Hint:", err)
+
+    def test_drop_superseded_dry_run_then_apply(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "work", "--drop-superseded"])
+        self.assertEqual(code, 0)
+        rep = json.loads(out)
+        self.assertEqual(sorted(rep), ["ambiguous", "collisions", "drop_superseded", "dropped", "dropped_rows",
+                                       "dropped_skills", "dry_run", "hint", "left_by_reason", "left_examples",
+                                       "left_rows", "moved_rows", "moved_skills", "not_dropped"])
+        self.assertTrue(rep["dry_run"])
+        self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0", "skill:testhost:alpha:c1"])
+        self.assertEqual(table.writes(), [])
+        self.assertEqual(len(table.ids()), 5)
+        self.assertIn("Hint: ", err)
+
+        code, out, err, provider, table = self.run_main(
+            ["--relabel-profile", "work", "--drop-superseded", "--apply"])
+        self.assertEqual(code, 0)
+        rep = json.loads(out)
+        self.assertFalse(rep["dry_run"])
+        self.assertEqual(rep["dropped"], ["skill:testhost:alpha:c0", "skill:testhost:alpha:c1"])
+        self.assertEqual(table.ids(), ["skill:testhost-work:alpha:c0", "skill:testhost-work:alpha:c1",
+                                       "skill:testhost-work:beta:c0"])
+        self.assertEqual(table.commits, 1)
+        self.assertNotIn("hint", rep)
+        self.assertNotIn("Hint:", err)
+
+    def test_unknown_profile_exits_1(self):
+        code, out, err, provider, table = self.run_main(["--relabel-profile", "ghost", "--apply"])
+        self.assertEqual(code, 1)
+        self.assertIn("Error: no such profile", err)
+        self.assertEqual(out, "")
+        self.assertEqual(table.statements, [])
+        provider._pool.acquire.assert_not_called()
+        provider.shutdown.assert_called_once()
+
+    def test_invalid_profile_name_exits_1(self):
+        for name, message in (("Work", "Error: invalid profile name"), ("a/b", "Error: invalid profile name"),
+                              ("../work", "Error: invalid profile name"),
+                              ("", "Error: profile name '' yields an empty host suffix")):
+            with self.subTest(name=name):
+                code, out, err, provider, table = self.run_main(["--relabel-profile", name, "--apply"])
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+                self.assertEqual(out, "")
+                self.assertEqual(table.statements, [])
+
+    def test_duplicate_profile_exits_1(self):
+        code, out, err, provider, table = self.run_main(
+            ["--relabel-profile", "work", "--relabel-profile", "work", "--apply"])
+        self.assertEqual(code, 1)
+        self.assertIn("Error: duplicate --relabel-profile", err)
+        self.assertEqual(table.statements, [])
+
+    def test_explicit_host_id_exits_1(self):
+        code, out, err, provider, table = self.run_main(
+            ["--relabel-profile", "work", "--drop-superseded", "--apply"], env={"HERMES_HOST_ID": "Box-1"})
+        self.assertEqual(code, 1)
+        self.assertIn("Error: HERMES_HOST_ID is set", err)
+        self.assertEqual(table.statements, [])
+        provider._pool.acquire.assert_not_called()
+
+    def test_drop_superseded_without_relabel_profile_is_refused(self):
+        for argv in (["--drop-superseded"], ["--drop-superseded", "--apply"],
+                     ["--drop-superseded", "--migrate-host-identity"], ["--drop-superseded", "--prune"]):
+            with self.subTest(argv=argv):
+                code, out, err, provider, table = self.run_main(argv)
+                self.assertEqual(code, 2)  # a usage error, as argparse reports them
+                self.assertIn("--drop-superseded is valid only together with --relabel-profile", err)
+                # Refused before anything is loaded or connected.
+                load_env, load_plugin = self.loaded
+                load_env.assert_not_called()
+                load_plugin.assert_not_called()
+                provider.initialize.assert_not_called()
+                self.assertEqual(table.statements, [])
+
+    def test_count_mismatch_exits_1_and_names_the_counts(self):
+        table = _FakeTable(self.rows())
+
+        def replaced():
+            table.rows["skill:testhost:alpha:c1"]["path"] = str(self.root / "skills" / "alpha" / "SKILL.md")
+
+        table.before_write["DELETE"] = replaced
+        before = table.ids()
+        code, out, err, provider, table = self.run_main(
+            ["--relabel-profile", "work", "--drop-superseded", "--apply"], table=table)
+        self.assertEqual(code, 1)
+        self.assertIn("Error: ", err)
+        self.assertIn("deleted 1 rows, planned 2", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+        self.assertEqual(table.ids(), before)
+        self.assertEqual((table.commits, table.rollbacks), (0, 1))
+        provider.shutdown.assert_called_once()
+
+    def test_unavailable_provider_exits_1(self):
+        table = _FakeTable(self.rows())
+        provider = MagicMock()
+        provider.is_available.return_value = False
+        provider.unavailable_reason.return_value = "no settings"
+        plugin = types.SimpleNamespace(OracleMemoryProvider=MagicMock(return_value=provider))
+        common = ss._load_common()
+        err = io.StringIO()
+        with patch.object(sys, "argv", ["sync_skills.py", "--relabel-profile", "work", "--dry-run"]), \
+                patch.object(common, "load_env"), patch.object(common, "load_plugin", return_value=plugin), \
+                patch.object(ss.logging, "basicConfig"), \
+                patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(self.root)), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                ss.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("Error: Oracle memory provider unavailable: no settings", err.getvalue())
+        provider._pool.acquire.assert_not_called()
 
 
 if __name__ == "__main__":
