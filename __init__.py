@@ -6061,8 +6061,11 @@ class OracleMemoryProvider(MemoryProvider):
         provider that writes it. For skill events: peers must be able to
         process them -- user-scoped providers skip skill telemetry and corpus
         writes by design -- whatever their scope, because those rows are
-        operator-level shared data, not user data."""
-        if self._pool is not None and not self._write_stop.is_set():
+        operator-level shared data, not user data. The same holds for this
+        provider: while user-scoped it is not a target for a skill event
+        either, however live it is (#66). The provider of the event's own
+        session is found by _live_provider_of_session, not here."""
+        if self._pool is not None and not self._write_stop.is_set() and not (skill_events and self._user_scoped()):
             return self
         with _LIVE_PROVIDERS_LOCK:
             live = [p for p in _LIVE_PROVIDERS
@@ -6188,7 +6191,14 @@ class OracleMemoryProvider(MemoryProvider):
         re-initialized with its last configuration instead of being used as a
         dead fallback; only when even that fails is the event reported -- at
         WARNING every time, naming the skill and action, counted in health().
-        It is never dropped silently."""
+        It is never dropped silently.
+
+        A user-scoped provider skips skill events by design, so it is the
+        target of one only when the event comes from its own session (#66):
+        that skip is the intended outcome, with no WARNING and no count. Any
+        other event that reaches a user-scoped instance goes to a live peer
+        that writes skill events, or is reported; the instance is not
+        re-initialized for it, because the pool would be opened to do nothing."""
         data = args[0] if args and isinstance(args[0], dict) else {}
         sid = kwargs.get("session_id") or data.get("session_id") or ""
         sid = sid if isinstance(sid, str) else ""
@@ -6210,15 +6220,19 @@ class OracleMemoryProvider(MemoryProvider):
         # this instance may belong to another user's session. Skill events are
         # operator-level shared data (corpus rows and usage telemetry), never
         # one user's private memory: any live peer whose hook would process
-        # them is eligible, whatever its scope (#40). User-scoped peers are
-        # not: their own hook skips skill writes by design.
+        # them is eligible, whatever its scope (#40). User-scoped providers
+        # are not, this one included: their own hook skips skill writes by
+        # design, so only the event of its own session ends at one (#66).
         target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
-        if target is None and self._revive_with_last_config():
+        user_scoped = self._user_scoped()
+        if target is None and not user_scoped and self._revive_with_last_config():
             target = self
         if target is None:
             logger.warning(
-                "on_skill_lifecycle: dropping %s event for skill '%s': no usable Oracle provider in this process",
+                "on_skill_lifecycle: dropping %s event for skill '%s': %s",
                 action or "?", skill_name or "?",
+                "this provider is user-scoped and no provider that writes skill events is live in this process"
+                if user_scoped else "no usable Oracle provider in this process",
             )
             self._record_drop("lifecycle")
             return
@@ -6232,7 +6246,12 @@ class OracleMemoryProvider(MemoryProvider):
         registry (#28): a live pool of the same configuration is joined, never
         duplicated. Returns True when the pool is usable afterwards; False when
         there is no last configuration to revive or the database refuses the
-        connection."""
+        connection.
+
+        Only on_skill_lifecycle calls this, and never for a user-scoped
+        provider (#66). A provider revived here is registered as live again
+        and keeps its pool reference until the process ends: the agent that
+        owned it is gone, so nothing calls its shutdown()."""
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:

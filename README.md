@@ -108,7 +108,7 @@ A row the provider writes on its own can be lost: the database is unreachable, t
 | `oracle background insert failed:` | a queued row still failed after its retries | `write_failures` |
 | `oracle memory mirror dropped:` | a write of the built-in memory tool was not mirrored: no provider with an open pool to write it, or it could not be queued (`not queued`) | `write_drops["background"]` |
 | `oracle memory mirror failed:` | a queued mirror write still failed after its retries (`step=insert` or `step=delete` names the statement) | `write_failures` |
-| `on_skill_lifecycle: dropping` | a skill event reached no writer: no usable provider, skill roots not resolved, usage row not built, writer not started | `write_drops["lifecycle"]` |
+| `on_skill_lifecycle: dropping` | a skill event reached no writer: no usable provider, a user-scoped provider with no provider beside it that writes skill events, skill roots not resolved, usage row not built, writer not started | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: provider closed; dropping`, `on_skill_lifecycle: provider shutting down; dropping` | a skill writer found the pool closed, or stopped with an event still waiting | `write_drops["lifecycle"]` |
 | `on_skill_lifecycle: <operation> of '<skill>' failed:` | a skill write still failed after its retries | `write_drops["lifecycle"]` |
 | `oracle write loss at session end:`, `oracle write loss at shutdown:` | the summary: the counts by kind | both keys |
@@ -382,6 +382,9 @@ The `on_skill_lifecycle` hook synchronizes changes in real-time as skills are ma
 - Actions `created`, `edited`, `patched`, `installed`, `restored` replace this host's copy of the skill (skipped when the hash is unchanged).
 - Action `archived` deletes this host's copy only if no `SKILL.md` for the skill is left on disk.
 - The file lookup walks the skill roots at any depth, as the bulk sync does: hidden trees are skipped, each real directory is entered once (link loops end), and a `SKILL.md` that resolves into an ignored tree such as `.archive/` is not live.
+- Hermes binds the hook to one provider of the process. An event that names a session of this process goes to that session's provider. Any other event is written by the bound provider or, when it cannot, by another live provider of the process (pool open, not shutting down).
+- Skill rows and skill-use rows are the operator's, so a user-scoped provider writes none. It skips the events of its own session: that is intended, with no WARNING and no count. An event of no session of this process is never left with a user-scoped provider: a live provider that is not user-scoped writes it, and when there is none it is reported as `on_skill_lifecycle: dropping <action> event for skill '<skill>': this provider is user-scoped and no provider that writes skill events is live in this process` and counted (see [Write failures](#write-failures)).
+- When no provider is live, the bound provider is started again with its last configuration, unless it is user-scoped: no pool is opened for a provider that would skip the event. A provider started again for a skill event stays live, with its reference on the connection pool, until the process ends: the session that owned it is gone, so nothing shuts it down.
 
 ### Legacy Host-Identity Migration
 
