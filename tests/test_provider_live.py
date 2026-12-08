@@ -625,6 +625,152 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
+    def test_drop_superseded_deletes_only_the_superseded_bare_id_copy(self):
+        """#68 on a real database: `--relabel-profile NAME --drop-superseded`
+        deletes the bare-id copy of a skill the profile stores whole under its
+        own id, and leaves the default profile's skill of the same name, a
+        sibling profile whose name starts with this one's, and a skill whose
+        copy under the profile's id is one meta row or lacks a chunk. The dry
+        run changes nothing; a second run finds nothing left to do. Host id,
+        profile names and skill names carry a marker of this run, so the
+        statements can match no row but the ones written here."""
+        from scripts import _common as common
+        from scripts import sync_skills as ss
+
+        self.maxDiff = None
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-relabel-{marker}"
+        host, profile = f"lv{marker}", f"p{marker}"
+        own, sibling = f"{host}-{profile}", f"{host}-{profile}2"
+        # Compared as text only: nothing is created on disk.
+        root = Path(f"/relabel-{marker}")
+        own_dir = root / "profiles" / profile / "skills"
+        sibling_dir = root / "profiles" / f"{profile}2" / "skills"
+        default_dir = root / "skills"
+        plans = [{"profile": profile, "old_host": host, "new_host": own, "roots": [own_dir]}]
+
+        def name(what):
+            return f"{what}{marker}"
+
+        def copy(host_id, what, where, chunks, total):
+            path = str(where / name(what) / "SKILL.md")
+            return [(f"skill:{host_id}:{name(what)}:c{i}", host_id, name(what), path, total) for i in chunks]
+
+        def ids(host_id, what, chunks):
+            return [f"skill:{host_id}:{name(what)}:c{i}" for i in chunks]
+
+        written = (
+            # whole: under both ids, the bare-id copy has one chunk more -> the bare-id copy goes
+            copy(own, "whole", own_dir, [0, 1], 2) + copy(host, "whole", own_dir, [0, 1, 2], 3)
+            # moved: only under the bare id -> moves
+            + copy(host, "moved", own_dir, [0, 1], 2)
+            # dflt: the default profile's own skill of a name the profile has too -> stays
+            + copy(own, "dflt", own_dir, [0], 1) + copy(host, "dflt", default_dir, [0], 1)
+            # meta: the profile's copy is one meta row, the bare-id copy a document -> stays
+            + copy(own, "meta", own_dir, [0], None) + copy(host, "meta", own_dir, [0, 1], 2)
+            # part: the profile's copy declares two chunks and holds one -> stays
+            + copy(own, "part", own_dir, [0], 2) + copy(host, "part", own_dir, [0, 1], 2)
+            # sib: a sibling profile whose name starts with this one's -> stays
+            + copy(sibling, "sib", sibling_dir, [0], 1) + copy(host, "sib", sibling_dir, [0], 1)
+        )
+        all_ids = sorted(r[0] for r in written)
+        dropped = ids(host, "whole", [0, 1, 2])
+        after = sorted((set(all_ids) - set(dropped) - set(ids(host, "moved", [0, 1]))) | set(ids(own, "moved", [0, 1])))
+        not_dropped = [
+            {"profile": profile, "skill": name("meta"), "reason": "target_meta_only", "rows": 2},
+            {"profile": profile, "skill": name("part"), "reason": "target_incomplete", "rows": 2},
+        ]
+
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                table = provider._table
+
+                def stored(conn):
+                    """memory_id -> (conv_ref, metadata.host) of this test's rows."""
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT memory_id, conv_ref, json_value(metadata, '$.host') FROM {table} "  # nosec B608
+                            "WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )
+                        return {str(mid): (ref, tag) for mid, ref, tag in cur.fetchall()}
+
+                with provider._pool.acquire() as conn:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            f"INSERT INTO {table} (memory_id, session_id, agent_id, role, content, created_at, "  # nosec B608
+                            "target, metadata, content_txt, conv_ref) "
+                            "VALUES (:mid, :sid, :agent, 'skill', :text, SYSTIMESTAMP, 'memory', :meta, :txt, :ref)",
+                            [
+                                {
+                                    "mid": mid, "sid": session_id, "agent": host_id,
+                                    "text": f"[skill_ingest] [skill:{skill}] {skill} {marker}",
+                                    "txt": f"[skill_ingest] [skill:{skill}] {skill} {marker}",
+                                    "meta": json.dumps({"kind": "skill_ingest", "skill_name": skill, "path": path,
+                                                        "host": host_id,
+                                                        **({} if total is None else {"total_chunks": total})}),
+                                    "ref": f"skill:{host_id}:{skill}",
+                                }
+                                for mid, host_id, skill, path, total in written
+                            ],
+                        )
+                    conn.commit()
+                    self.assertEqual(sorted(stored(conn)), all_ids)
+
+                    # Without the flag: the collisions are listed with a hint, nothing is written.
+                    plain = ss.relabel_profile_rows(conn, table, plans, dry_run=True)
+                    self.assertEqual(sorted(c["memory_id"] for c in plain["collisions"]),
+                                     sorted(ids(host, "whole", [0, 1]) + ids(host, "meta", [0]) + ids(host, "part", [0])))
+                    self.assertIn("--drop-superseded", plain["hint"])
+
+                    # Dry run with the flag: the plan, and still nothing written.
+                    dry = ss.relabel_profile_rows(conn, table, plans, dry_run=True, drop_superseded=True)
+                    self.assertEqual(sorted(dry["dropped"]), dropped)
+                    self.assertEqual(dry["moved_rows"], 2)
+                    self.assertEqual(dry["not_dropped"], not_dropped)
+                    conn.rollback()
+                    self.assertEqual(sorted(stored(conn)), all_ids)
+
+                    done = ss.relabel_profile_rows(conn, table, plans, dry_run=False, drop_superseded=True)
+                    self.assertEqual(sorted(done["dropped"]), dropped)
+                    self.assertEqual(done["dropped_rows"], 3)
+                    self.assertEqual(done["dropped_skills"], {profile: [name("whole")]})
+                    self.assertEqual(done["moved_rows"], 2)
+                    self.assertEqual(done["moved_skills"], {profile: [name("moved")]})
+                    self.assertEqual(done["not_dropped"], not_dropped)
+                    self.assertEqual(sorted(c["memory_id"] for c in done["collisions"]),
+                                     sorted(ids(host, "meta", [0]) + ids(host, "part", [0])))
+                    self.assertEqual(done["left_by_reason"], {"outside_roots": 2})  # dflt and sib
+
+                    rows = stored(conn)
+                    self.assertEqual(sorted(rows), after)
+                    for mid in ids(own, "moved", [0, 1]):
+                        self.assertEqual(rows[mid], (f"skill:{own}:{name('moved')}", own))
+                    for mid in ids(host, "dflt", [0]) + ids(host, "sib", [0]) + ids(host, "meta", [0, 1]):
+                        self.assertEqual(rows[mid][1], host)
+
+                    # Nothing is left to do: a second run writes nothing.
+                    again = ss.relabel_profile_rows(conn, table, plans, dry_run=False, drop_superseded=True)
+                    self.assertEqual((again["dropped"], again["moved_rows"]), ([], 0))
+                    self.assertEqual(again["not_dropped"], not_dropped)
+                    self.assertEqual(sorted(stored(conn)), after)
+            finally:
+                if provider._pool is not None:
+                    mine = {"sid": session_id, "pfx": f"skill:{host}%"}  # the marker has no LIKE wildcard
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            f"DELETE FROM {provider._table} WHERE session_id = :sid OR memory_id LIKE :pfx", mine)  # nosec B608
+                        conn.commit()
+                        cur.execute(
+                            f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid OR memory_id LIKE :pfx",  # nosec B608
+                            mine)
+                        left = [str(r[0]) for r in cur.fetchall()]
+                    provider.shutdown()
+                    self.assertEqual(left, [])
 
     @contextlib.contextmanager
     def _recorded_bootstrap(self, plugin):

@@ -1584,11 +1584,55 @@ def _lexically_under(path: str, root: Path) -> bool:
         return False
 
 
+class RelabelCountError(RuntimeError):
+    """A relabel statement changed another number of rows than planned; the
+    whole run was rolled back."""
+
+
+_RELABEL_COLLISION_HINT = (
+    "A collision is a bare-id row whose target id already exists: the profile stored that skill under its "
+    "own id before the relabel ran, so the bare-id copy is superseded and stays in the shared corpus. "
+    "Re-run with --relabel-profile NAME --drop-superseded to see which superseded copies it would delete "
+    "(dry run), then add --apply."
+)
+_RELABEL_DROP_DRY_RUN_HINT = (
+    "Dry run: nothing was deleted. The rows under dropped are bare-id copies of skills the profile stores "
+    "whole under its own id; add --apply to delete them."
+)
+_RELABEL_NOT_DROPPED_HINT = (
+    "The skills under not_dropped keep their bare-id copy, whole. target_incomplete: the copy under the "
+    "profile's id does not hold exactly the chunks it declares; sync as that profile with --mode full "
+    "--force, then run this again. target_meta_only: that copy is one meta row while the bare-id copy "
+    "holds the document's chunks; sync as that profile with --mode full, then run this again. "
+    "mixed_paths: some bare-id rows of the skill are not stored from that profile's skills dir; check "
+    "them by hand."
+)
+
+
+def _stored_copy_form(totals: dict[int, Any]) -> str:
+    """What the rows of one stored skill copy amount to. *totals* maps each
+    chunk index the copy holds to the total_chunks that row declares. "full":
+    every row declares the same count N and the rows are exactly c0..c(N-1),
+    which is how format_skill_payload() writes a whole document. "meta": one
+    c0 row that declares no count, which is how it writes a meta-mode copy.
+    Anything else is "incomplete"."""
+    if set(totals) == {0} and totals[0] is None:
+        return "meta"
+    try:
+        declared = {int(str(t)) for t in totals.values()}
+    except (TypeError, ValueError):
+        return "incomplete"
+    if len(declared) == 1 and set(totals) == set(range(next(iter(declared)))):
+        return "full"
+    return "incomplete"
+
+
 def relabel_profile_rows(
     conn: Any,
     table: str,
     plans: Sequence[dict[str, Any]],
     dry_run: bool = True,
+    drop_superseded: bool = False,
 ) -> dict[str, Any]:
     """Move skill rows stored under the bare host id onto a named profile's id
     (#14, option B).
@@ -1600,8 +1644,19 @@ def relabel_profile_rows(
     path lies outside every plan's roots — including the shared
     ~/.agents/skills root, which belongs to every profile — stay under the bare
     id and are reported. A target id the table already holds (the profile synced
-    after the upgrade) is a collision: the row stays and is reported. One
-    transaction; nothing is written on dry_run."""
+    after the upgrade) is a collision: the row stays and is reported, with a
+    hint. One transaction; nothing is written on dry_run.
+
+    *drop_superseded* (#68) also deletes the bare-id copy of a skill the
+    profile already stores under its own id. The skill is the unit there: when
+    the copy under the profile's id is whole (_stored_copy_form), every bare-id
+    row of that skill goes, whatever the two chunk counts are; otherwise none
+    goes and none moves, and the skill is listed under not_dropped. Only rows
+    this relabel selected for the profile are candidates (stored path lexically
+    under its skills dir), and a skill with any other bare-id row is left
+    whole. Moves and deletes share the transaction; each statement's row count
+    is checked against the plan and a mismatch rolls everything back
+    (RelabelCountError)."""
     for p in plans:
         if not _HOST_RE.match(str(p.get("old_host") or "")) or not _HOST_RE.match(str(p.get("new_host") or "")):
             raise ValueError(f"invalid host in plan: {p!r}")
@@ -1616,11 +1671,27 @@ def relabel_profile_rows(
         "left_examples": [],
     }
     moved_names: dict[str, set[str]] = {}
+    dropped_names: dict[str, set[str]] = {}
     with conn.cursor() as cur:
         # Ids the targets would move onto: a move onto a taken id is a
         # collision, reported and left alone.
         taken: set[str] = set()
+        # With drop_superseded: what each stored target copy holds, as
+        # {"skill:<new host>:<name>": {chunk index: declared total_chunks}}.
+        targets: dict[str, dict[int, Any]] = {}
         for p in plans:
+            if drop_superseded:
+                cur.execute(
+                    f"SELECT memory_id, json_value(metadata, '$.total_chunks') FROM {table} "  # nosec B608
+                    "WHERE role = 'skill' AND memory_id LIKE :pfx ESCAPE '\\'",
+                    {"pfx": like_escape(f"skill:{p['new_host']}:") + "%"},
+                )
+                for r in cur.fetchall() or []:
+                    taken.add(str(r[0]))
+                    tm = _RELABEL_HOSTED_ID_RE.match(str(r[0]))
+                    if tm:
+                        targets.setdefault(str(r[0])[: str(r[0]).rindex(":c")], {})[int(tm.group(2))] = r[1]
+                continue
             cur.execute(
                 f"SELECT memory_id FROM {table} WHERE role = 'skill' AND memory_id LIKE :pfx ESCAPE '\\'",  # nosec B608
                 {"pfx": like_escape(f"skill:{p['new_host']}:") + "%"},
@@ -1637,22 +1708,71 @@ def relabel_profile_rows(
             rows.extend((str(r[0]), r[1], r[2]) for r in (cur.fetchall() or []))
         shared_root = (Path.home() / ".agents" / "skills").resolve()
         plan_rows: list[dict[str, Any]] = []
+        drop_rows: list[dict[str, Any]] = []
+        # With drop_superseded, per (profile, bare-id skill) that has rows
+        # under the profile's id: "drop", or the reason its bare-id copy stays.
+        verdicts: dict[tuple[str, str], str] = {}
+        if drop_superseded:
+            in_skill: dict[str, int] = {}  # bare-id rows per "skill:<old host>:<name>"
+            selected: dict[tuple[str, str], list[int]] = {}  # chunk indexes this relabel selected
+            new_hosts = {str(p["profile"]): str(p["new_host"]) for p in plans}
+            for mid, _ref, path in rows:
+                m = _RELABEL_HOSTED_ID_RE.match(mid)
+                if not m:
+                    continue
+                bare_skill = mid[: mid.rindex(":c")]
+                in_skill[bare_skill] = in_skill.get(bare_skill, 0) + 1
+                claims = [p for p in plans if path and any(_lexically_under(path, r) for r in p["roots"])]
+                if len(claims) == 1:
+                    selected.setdefault((str(claims[0]["profile"]), bare_skill), []).append(int(m.group(2)))
+            for key, indexes in selected.items():
+                name = key[1].rsplit(":", 1)[1]
+                target = targets.get(f"skill:{new_hosts[key[0]]}:{name}")
+                if not target:
+                    continue  # nothing under the profile's id: the rows move
+                form = _stored_copy_form(target)
+                if len(indexes) != in_skill[key[1]]:
+                    verdicts[key] = "mixed_paths"
+                elif form == "full" or (form == "meta" and indexes == [0]):
+                    verdicts[key] = "drop"
+                else:
+                    verdicts[key] = "target_meta_only" if form == "meta" else "target_incomplete"
+            report.update({"drop_superseded": True, "dropped_rows": 0, "dropped": [], "dropped_skills": {},
+                           "not_dropped": [
+                               {"profile": k[0], "skill": k[1].rsplit(":", 1)[1], "reason": v,
+                                "rows": len(selected[k])}
+                               for k, v in sorted(verdicts.items()) if v != "drop"]})
         for mid, conv_ref, path in rows:
             m = _RELABEL_HOSTED_ID_RE.match(mid)
             claims = [p for p in plans if path and any(_lexically_under(path, r) for r in p["roots"])]
             if len(claims) == 1 and m:
                 p = claims[0]
                 new_id = f"skill:{p['new_host']}:{m.group(1)}:c{m.group(2)}"
+                verdict = verdicts.get((str(p["profile"]), mid[: mid.rindex(":c")]))
+                if verdict == "drop":
+                    # The path bound here is the one read from the row; the
+                    # DELETE compares it again, so a row another writer has
+                    # replaced since is not deleted (and the count check fails).
+                    drop_rows.append({
+                        "old_id": mid,
+                        "path": str(path),
+                        "target": f"skill:{p['new_host']}:{m.group(1)}:c0",
+                    })
+                    dropped_names.setdefault(str(p["profile"]), set()).add(m.group(1))
+                    continue
                 if new_id in taken:
                     report["collisions"].append({"memory_id": mid, "target": new_id})
                     continue
+                if verdict is not None:
+                    continue  # a skill that stays is left whole: no chunk of it moves
                 taken.add(new_id)
+                # Exactly the binds the UPDATE names: the driver refuses a
+                # value without a placeholder (DPY-4008).
                 plan_rows.append({
                     "old_id": mid,
                     "new_id": new_id,
                     "new_ref": f"skill:{p['new_host']}:{m.group(1)}",
                     "host": p["new_host"],
-                    "old_ref": conv_ref,
                 })
                 moved_names.setdefault(str(p["profile"]), set()).add(m.group(1))
                 continue
@@ -1670,8 +1790,21 @@ def relabel_profile_rows(
                 report["left_examples"].append({"memory_id": mid, "path": str(path or ""), "reason": reason})
         report["moved_rows"] = len(plan_rows)
         report["moved_skills"] = {k: sorted(v) for k, v in sorted(moved_names.items())}
-        report["left_rows"] = len(rows) - len(plan_rows)
-        if dry_run or not plan_rows:
+        report["left_rows"] = len(rows) - len(plan_rows) - len(drop_rows)
+        hints: list[str] = []
+        if drop_superseded:
+            report["dropped_rows"] = len(drop_rows)
+            report["dropped"] = [r["old_id"] for r in drop_rows]
+            report["dropped_skills"] = {k: sorted(v) for k, v in sorted(dropped_names.items())}
+            if dry_run and drop_rows:
+                hints.append(_RELABEL_DROP_DRY_RUN_HINT)
+            if report["not_dropped"]:
+                hints.append(_RELABEL_NOT_DROPPED_HINT)
+        elif report["collisions"]:
+            hints.append(_RELABEL_COLLISION_HINT)
+        if hints:
+            report["hint"] = " ".join(hints)
+        if dry_run or not (plan_rows or drop_rows):
             return report
         sql = f"""
             UPDATE {table}
@@ -1680,17 +1813,35 @@ def relabel_profile_rows(
                                           SET '$.host' = :host)
             WHERE memory_id = :old_id AND role = 'skill'
         """  # nosec B608
+        # A bare-id row goes only while it is still the row that was judged
+        # (same id, same stored path) and its skill still has its meta row
+        # under the profile's id.
+        del_sql = f"""
+            DELETE FROM {table} b
+            WHERE b.memory_id = :old_id AND b.role = 'skill'
+              AND json_value(b.metadata, '$.path') = :path
+              AND EXISTS (SELECT 1 FROM {table} t WHERE t.memory_id = :target AND t.role = 'skill')
+        """  # nosec B608
         try:
-            cur.executemany(sql, plan_rows)
-            if (cur.rowcount or 0) != len(plan_rows):
-                raise RuntimeError(
-                    f"relabel_profile_rows: updated {cur.rowcount} rows, planned {len(plan_rows)}; rolled back"
-                )
+            if plan_rows:
+                cur.executemany(sql, plan_rows)
+                if (cur.rowcount or 0) != len(plan_rows):
+                    raise RelabelCountError(
+                        f"relabel_profile_rows: updated {cur.rowcount} rows, planned {len(plan_rows)}; rolled back"
+                    )
+            if drop_rows:
+                cur.executemany(del_sql, drop_rows)
+                if (cur.rowcount or 0) != len(drop_rows):
+                    raise RelabelCountError(
+                        f"relabel_profile_rows: deleted {cur.rowcount} rows, planned {len(drop_rows)}; rolled back"
+                    )
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
     logger.info("relabel_profile_rows: moved %d rows", report["moved_rows"])
+    if drop_rows:
+        logger.info("relabel_profile_rows: deleted %d superseded bare-id rows", len(drop_rows))
     return report
 
 
@@ -1739,6 +1890,9 @@ def main() -> None:
     parser.add_argument("--relabel-profile", action="append", default=[], metavar="NAME",
                         help="Move this named profile's skill rows off the bare host id onto <host>-<profile> "
                              "(repeatable; dry run unless --apply)")
+    parser.add_argument("--drop-superseded", action="store_true",
+                        help="With --relabel-profile: also delete the bare-id copy of a skill the profile "
+                             "already stores whole under its own id (dry run unless --apply)")
     parser.add_argument("--apply", action="store_true",
                         help="Write the --migrate-host-identity / --reverse-host-identity / --relabel-profile "
                              "changes (default: dry run)")
@@ -1746,6 +1900,8 @@ def main() -> None:
                         help="Load KEY=VALUE settings (OCI_DB_*) from this file; by default only the environment is read")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     args = parser.parse_args()
+    if args.drop_superseded and not args.relabel_profile:
+        parser.error("--drop-superseded is valid only together with --relabel-profile")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -1796,7 +1952,12 @@ def main() -> None:
                 # Migrations are dry runs unless --apply is given.
                 dry = args.dry_run or not args.apply
                 if args.relabel_profile:
-                    rep = relabel_profile_rows(conn, table_name, plans or [], dry_run=dry)
+                    try:
+                        rep = relabel_profile_rows(conn, table_name, plans or [], dry_run=dry,
+                                                   drop_superseded=args.drop_superseded)
+                    except RelabelCountError as e:
+                        print(f"Error: {e}", file=sys.stderr)
+                        sys.exit(1)
                 elif args.reverse_host_identity:
                     rep = reverse_host_identity(conn, table_name, dry_run=dry)
                 else:
@@ -1804,6 +1965,9 @@ def main() -> None:
                         or [list_local_skills(dirs=args.dirs)]
                     rep = migrate_host_identity(conn, table_name, listings, dry_run=dry)
             print(json.dumps(rep, indent=2))
+            if rep.get("hint"):
+                # The report on stdout stays one JSON document.
+                print(f"Hint: {rep['hint']}", file=sys.stderr)
             return
 
         res = sync_skills_library(
