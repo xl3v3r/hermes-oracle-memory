@@ -188,6 +188,7 @@ _LOG_KEPT_RE = re.compile(r"(?:^|\s)kept=(yes|no)(?: \(([^)]*)\))?")
 # carries one of these, and the ORA-/DPY- codes of the line.
 LOG_REASONS: tuple[str, ...] = (
     "provider not initialized",
+    "the writer thread could not be started",
     "provider shutting down and no live peer to route to",
     "provider shutting down",
     "provider shut down",

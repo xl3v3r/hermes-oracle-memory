@@ -3256,11 +3256,15 @@ class OracleMemoryProvider(MemoryProvider):
         (*when* names which). Nothing is logged while every count is zero, and
         nothing for counts that were already stated, so the two hooks running
         one after the other report once. The counts are this provider's totals
-        since it was created; the line carries no row content."""
+        since it was created; the line carries no row content. A user-scoped
+        provider leaves its skill-event count out, as _write_loss_note does
+        (#96): health() keeps it."""
         with self._counter_lock:
             drops = dict(self._drop_counts)
             failures = self._write_failures
             kept = self._backlog_counts["kept"]
+            if self._user_scoped():
+                drops.pop("lifecycle", None)
             state = (tuple(sorted(drops.items())), failures)
             total = sum(drops.values()) + failures
             if not total or state == self._loss_reported:
@@ -3318,7 +3322,8 @@ class OracleMemoryProvider(MemoryProvider):
         it still failed after the background writer's retries.
         _log_loss_summary states both keys in the log when a session ends or
         the provider shuts down, and _with_write_loss adds them to a tool
-        reply while one is above zero.
+        reply while one is above zero. Neither states write_drops["lifecycle"]
+        of a user-scoped provider (#96): this is where that count is read.
         write_backlog (#63) is the local store of rows kept to be written
         again: see _backlog_health."""
         rows_count = 0
@@ -7483,7 +7488,19 @@ class OracleMemoryProvider(MemoryProvider):
         that skip is the intended outcome, with no WARNING and no count. Any
         other event that reaches a user-scoped instance goes to a live peer
         that writes skill events, or is reported; the instance is not
-        re-initialized for it, because the pool would be opened to do nothing."""
+        re-initialized for it, because the pool would be opened to do nothing.
+
+        Only an event that would have written a row is a loss (#96). A `used`
+        or `loaded` event writes one only where HERMES_ORACLE_CAPTURE includes
+        skill_usage, and the provider that takes the event reads that setting
+        (_on_skill_lifecycle_impl). With no provider to ask, this instance's
+        own setting is the one read: while it leaves skill_usage out, the
+        event is not reported and not counted. Every other event is reported
+        as before.
+
+        The count is taken on this instance and health() shows it there. A
+        user-scoped instance does not state it to its session, in a tool
+        reply or in its summary: see _write_loss_note."""
         data = args[0] if args and isinstance(args[0], dict) else {}
         sid = kwargs.get("session_id") or data.get("session_id") or ""
         sid = sid if isinstance(sid, str) else ""
@@ -7513,6 +7530,8 @@ class OracleMemoryProvider(MemoryProvider):
         if target is None and not user_scoped and self._revive_with_last_config():
             target = self
         if target is None:
+            if action in ("used", "loaded") and "skill_usage" not in self._tune("capture"):
+                return  # no provider of this process would have written a row for it (#96)
             logger.warning(
                 "on_skill_lifecycle: dropping %s event for skill '%s': %s",
                 action or "?", skill_name or "?",
@@ -7682,7 +7701,13 @@ class OracleMemoryProvider(MemoryProvider):
         When the writer cannot start because this provider shut down between
         routing and scheduling (#40), the event is routed once more through the
         live set; only when no peer takes it is the drop reported -- at WARNING
-        every time, naming the skill and operation, counted in health()."""
+        every time, naming the skill and operation, counted in health().
+
+        A start that raised (the interpreter refuses a new thread) takes the
+        same road, and the WARNING names which of the two it was (#91): the
+        provider shutting down, or the thread that could not be started, with
+        the first line of the error. A provider that is live is not reported
+        as shutting down."""
         key = self._lifecycle_key(skill_name)
         with _LIFECYCLE_LOCK:
             if key in _LIFECYCLE_IN_FLIGHT:
@@ -7694,9 +7719,11 @@ class OracleMemoryProvider(MemoryProvider):
             name=f"oracle-lifecycle-{skill_name}",
         )
         started = False
+        start_error: str | None = None
         try:
             started = self._start_sync_thread(thread)
         except Exception as e:
+            start_error = _error_line(e)
             logger.debug("on_skill_lifecycle: cannot start writer for '%s': %s", skill_name, e)
         if not started:
             # A coalesced event supersedes the one being scheduled (the writer
@@ -7711,10 +7738,19 @@ class OracleMemoryProvider(MemoryProvider):
             if peer is not None:
                 peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host, _rerouted=True)
                 return
-            logger.warning(
-                "on_skill_lifecycle: dropping %s of '%s': provider shutting down and no live peer to route to",
-                reroute_op, skill_name,
-            )
+            # _start_sync_thread refuses (False) only once shutdown has begun;
+            # a start that raised is a live provider that got no thread (#91).
+            if start_error is None:
+                logger.warning(
+                    "on_skill_lifecycle: dropping %s of '%s': provider shutting down and no live peer to route to",
+                    reroute_op, skill_name,
+                )
+            else:
+                logger.warning(
+                    "on_skill_lifecycle: dropping %s of '%s': "
+                    "the writer thread could not be started (%s) and no live peer to route to",
+                    reroute_op, skill_name, start_error,
+                )
             self._record_drop("lifecycle")
 
     def _run_skill_lifecycle(
@@ -8363,11 +8399,19 @@ class OracleMemoryProvider(MemoryProvider):
         """The note a tool reply carries while this provider lost rows (#64),
         "" while every count is zero. Counts and fixed words only: never row
         content, an id or an error text. The counts are this provider's
-        totals since it was created, and the wording says no more than that."""
+        totals since it was created, and the wording says no more than that.
+
+        A user-scoped provider leaves its skill-event count out (#96). Skill
+        rows are the operator's (#40) and such a provider writes none, so a
+        count under "lifecycle" is of events that were no session's own and
+        found no provider to write them (on_skill_lifecycle): nothing of this
+        user's session was lost. health() keeps the count."""
         with self._counter_lock:
             drops = dict(self._drop_counts)
             failures = self._write_failures
             kept = self._backlog_counts["kept"]
+        if self._user_scoped():
+            drops.pop("lifecycle", None)
         if not sum(drops.values()) + failures:
             return ""
         kinds = " ".join(f"{k}={n}" for k, n in sorted(drops.items()))
