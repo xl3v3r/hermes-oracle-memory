@@ -1028,7 +1028,9 @@ class TestApiServerCaseTable(unittest.TestCase):
 
 class TestOtherPlatformsUnchanged(unittest.TestCase):
     """#74 changes api_server only. The outcomes of every other platform,
-    with and without HERMES_ORACLE_SCOPE_API_SESSION."""
+    with and without HERMES_ORACLE_SCOPE_API_SESSION. The class reads the
+    warning with getattr so that it runs as it is on the commit before #74,
+    where it passes too."""
 
     TELEGRAM_KEY = "agent:main:telegram:dm:42"
     # (mode, kwargs) -> scope, or the words of the refusal
@@ -1070,7 +1072,7 @@ class TestOtherPlatformsUnchanged(unittest.TestCase):
             for setting in SETTINGS.values():
                 with self.subTest(mode=mode, kwargs=kwargs, setting=setting):
                     d = oracle_plugin._derive_scope(mode, dict(kwargs), api_session=setting)
-                    self.assertEqual(d.warning, "")
+                    self.assertEqual(getattr(d, "warning", ""), "")
                     if expected == "global" or expected.startswith("u:"):
                         key = oracle_plugin._scope_key(kwargs.get("gateway_session_key"))
                         self.assertEqual((d.scope, d.key, d.error, d.inherited), (expected, key, "", False))
