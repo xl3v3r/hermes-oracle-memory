@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.304] - 2026-12-09
+
+The two approved fix PRs (#122, #123), merged 2026-12-09 under owner merge approvals. No schema change: `TABLE_DDL` is byte-identical to 1.1.303's and no statement of the bootstrap alters a column.
+
+### Fixed
+- **A session served again after a scope refusal is no longer treated as refused** (#116, #122, #123): `initialize()` ends a session's scope-refusal record where it decides to serve that session — `_scope_refusal_forget`, the counterpart of `_scope_refusal_note`, as `_no_memory_forget` is of `_no_memory_note`. A session that was refused, and is then served after the missing setting or key is supplied without restarting Hermes, keeps its provider: its `oracle_*` tools answer from it instead of with the refusal, and the next turn no longer fails it closed. The refusal record is also taken off the served-session record and off any parent-provenance record of its own in the same acquisition of the lock, so a session refused for its scope is not still kept as served. A refusal that fails again keeps its record and its place in the queue; only a served session leaves it. A session that never successfully re-initializes stays refused on every path, and a child announced under a refused parent stays refused.
+
 ## [1.1.303] - 2026-12-09
 
 The twenty-seven approved fix PRs (#81, #82, #83, #84, #86, #88, #89, #92, #93, #94, #95, #98, #99, #100, #101, #102, #105, #106, #107, #109, #110, #111, #114, #115, #118, #119, #120), merged 2026-12-07–09 under owner merge approvals. No schema change: `TABLE_DDL` is byte-identical to 1.1.302's and no statement of the bootstrap alters a column.
