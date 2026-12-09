@@ -510,7 +510,10 @@ def _undo_learned_refusal(session_id: Any, parent_id: Any) -> bool:
 def _scope_refusal_note(session_id: Any, refusal: str) -> None:
     """Keep *session_id* as refused for its memory scope with *refusal*, in the
     separate registry of _SCOPE_REFUSED_SESSIONS. A no-memory-platform refusal
-    is never touched by it, and vice versa. See _NO_MEMORY_SESSIONS for the
+    is never touched by it, and vice versa. As _no_memory_note does, it takes
+    *session_id* off the record of served sessions and off any parent-provenance
+    record of its own, in the same acquisition of the lock, so a session refused
+    for its scope is not still kept as served. See _NO_MEMORY_SESSIONS for the
     bound: at most _SCOPE_REFUSED_SESSIONS_MAX ids are kept, the oldest is
     dropped past it and _SCOPE_REFUSAL_FORGOT is set for the rest of the
     process, with one line of its own naming the scope, never the no-memory
@@ -519,6 +522,8 @@ def _scope_refusal_note(session_id: Any, refusal: str) -> None:
     if not isinstance(session_id, str) or not session_id:
         return
     with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_SERVED.pop(session_id, None)
+        _NO_MEMORY_PARENTS.pop(session_id, None)
         _SCOPE_REFUSED_SESSIONS[session_id] = refusal
         if len(_SCOPE_REFUSED_SESSIONS) <= _SCOPE_REFUSED_SESSIONS_MAX:
             return
