@@ -603,9 +603,12 @@ class TestStatement(unittest.TestCase):
         with self.assertLogs(M.logger, level="ERROR"):
             p._fail_closed("HERMES_ORACLE_SCOPE_MODE=required: no session key")
         self.assertIsNone(p._pool)
-        with self.assertLogs(M.logger, level="WARNING"):
+        # Nothing to ask, so no read that fails: no WARNING and no line
+        # about instructions that could not be read (#103).
+        with self.assertNoLogs(M.logger, level="WARNING"):
             block = p.system_prompt_block()
         self.assertNotIn("<instruction", block)
+        self.assertNotIn("could not be read", block)
         self.assertEqual(pool.statements, [])
 
 

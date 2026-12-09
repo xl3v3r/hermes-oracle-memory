@@ -3371,6 +3371,15 @@ class OracleMemoryProvider(MemoryProvider):
         # (what _no_memory_list() returned; None before the first one).
         self._no_memory = ""
         self._no_memory_listing: tuple[tuple[str, ...], str, bool] | None = None
+        # True from the moment initialize() refused this session (no usable
+        # scope, or no memory by the list above) until an initialize() has
+        # decided to serve its session: _fail_closed sets it, and initialize()
+        # clears it where the scope is bound, not before. Such a provider has
+        # nothing to store and nothing to wait for, so it queues, keeps,
+        # counts and reports nothing (#85, #103); _init_error holds the
+        # reason. A provider without a pool for any other reason is an outage
+        # and reports it.
+        self._refused = False
         self._agent_context = "primary"
         # The platform initialize() was given, and whether the oracle_* tools
         # reach this session (#71): None = not resolved yet, "" = they do (or
@@ -3476,10 +3485,10 @@ class OracleMemoryProvider(MemoryProvider):
     def _record_drop(self, kind: str) -> None:
         """Count one write this provider could not deliver (#40/#42). The
         caller reports it at WARNING every time; health() surfaces the count.
-        A provider whose session has no memory counts none: it writes for
+        A provider whose session was refused counts none: it writes for
         nobody, and an event of another session that it could not pass on is
         not a loss of its own session."""
-        if self._no_memory:
+        if self._refused:
             return
         with self._counter_lock:
             self._drop_counts[kind] = self._drop_counts.get(kind, 0) + 1
@@ -3591,8 +3600,13 @@ class OracleMemoryProvider(MemoryProvider):
             "write_drops": drops,
             "write_failures": failures,
             "write_backlog": self._backlog_health(),
-            # The mode only: the scope itself names a user.
-            "scope": "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL,
+            # The mode only: the scope itself names a user. "refused": the
+            # session got no scope and no memory, which "off" would hide
+            # (#103); init_error has the reason.
+            "scope": (
+                "refused" if self._refused
+                else "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL
+            ),
         }
 
     def is_available(self) -> bool:
@@ -3721,6 +3735,10 @@ class OracleMemoryProvider(MemoryProvider):
         if derived.error:
             self._fail_closed(derived.error)
             return
+        # Decided: this session is served. An earlier refusal of this
+        # instance ends here and nowhere above, so an instance that is
+        # refused once more never reads as an outage while that is decided.
+        self._refused = False
         if derived.warning and _api_per_chat_warning_due():
             logger.warning("Oracle memory: %s", derived.warning)
 
@@ -3783,9 +3801,12 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _fail_closed(self, reason: str, *, log: bool = True) -> None:
         """No usable scope: this provider must not read or write. An earlier
-        pool of this instance is retired so no call can use it. *log* is
-        False for a caller that reports the reason itself."""
+        pool of this instance is retired so no call can use it, and none is
+        opened again before an initialize() that serves its session
+        (_refused). *log* is False for a caller that reports the reason
+        itself."""
         self._init_error = reason
+        self._refused = True
         if log:
             logger.error("Oracle memory: %s", reason)
         with self._pool_lock:
@@ -4534,6 +4555,9 @@ class OracleMemoryProvider(MemoryProvider):
             policy = (
                 "No memory store is available. Local memory is prohibited."
                 if "oracle_only" in optional
+                # Nothing to wait for in a session that was refused (#103).
+                else "This session has no Oracle memory: the oracle_ tools fail in it, and retrying does not help."
+                if self._refused
                 else "The oracle_ tools fail until it is reachable."
             )
             return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}" + (f"\n{standing}" if standing else "")
@@ -4691,8 +4715,12 @@ class OracleMemoryProvider(MemoryProvider):
         the system prompt is the same on every turn (prompt caching), and a
         busy database is asked once. A rule stored during a session is in
         that session's context already and in the section from the next
-        session on. A failed read is kept as well and not tried again."""
-        if "oracle_only" not in self._tune("optional_rules"):
+        session on. A failed read is kept as well and not tried again.
+
+        "" for a provider that was refused as well (#103): it has no scope
+        to read the rows of, so there is no read that fails, and no line
+        and no WARNING about one."""
+        if "oracle_only" not in self._tune("optional_rules") or self._refused:
             return ""
         with self._standing_lock:
             session_id = self._session_id
@@ -4991,10 +5019,11 @@ class OracleMemoryProvider(MemoryProvider):
 
         embed=False stores the row without an embedding (see _insert).
         """
-        if self._no_memory:
-            # A session without memory: its rows are not queued, not handed
-            # to another provider, not kept in the local store, and are no
-            # loss to report or count.
+        if self._refused:
+            # A session without memory, by the no-memory list or because no
+            # scope could be bound: its rows are not queued, not handed to
+            # another provider, not kept in the local store, and are no loss
+            # to report or count. The line of the refusal was the report.
             return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
@@ -5048,7 +5077,17 @@ class OracleMemoryProvider(MemoryProvider):
                 _CAPTURED_KEY: time.time(),
             }
         )
-        self._ensure_write_worker()
+        try:
+            self._ensure_write_worker()
+        except Exception as e:
+            # The row is in the queue and the next write that starts the
+            # writer stores it: say so, count no loss that has not happened
+            # (#85), and raise nothing into the hook that queued it.
+            logger.warning(
+                "oracle background insert: writer not started (%s); the row stays queued; "
+                "kind=%s memory_id=%s session=%s",
+                _error_line(e), (metadata or {}).get("kind") or role or "?", memory_id, session_id or "-",
+            )
 
     def _ensure_write_worker(self) -> None:
         with self._write_lock:
@@ -5428,7 +5467,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         A session without memory has no mirror: nothing is queued, handed
         over, reported or counted for it."""
-        if self._no_memory:
+        if self._refused:
             return
         if self._pool is None or self._write_stop.is_set():
             live = self._live_provider_for(unit["session_id"]) if self._initialized else None
@@ -7504,7 +7543,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         Under oracle_only the write is mirrored all the same and reported
         with one WARNING (#72, _report_builtin_write_under_oracle_only)."""
-        if action not in ("add", "replace", "remove") or self._no_memory:
+        if action not in ("add", "replace", "remove") or self._refused:
             return  # a session without memory has no mirror, and nothing is reported for it
         tgt = target if target in ("memory", "user") else "memory"
         self._report_builtin_write_under_oracle_only(action, tgt)
@@ -7912,11 +7951,19 @@ class OracleMemoryProvider(MemoryProvider):
         if target is None:
             if action in ("used", "loaded") and "skill_usage" not in self._tune("capture"):
                 return  # no provider of this process would have written a row for it (#96)
+            if (self._refused and not self._no_memory and sid and sid == self._session_id
+                    and action in ("used", "loaded")):
+                # The skill-use row of this provider's own session, which was
+                # refused for its scope and has no memory to keep it in:
+                # skipped, as a user-scoped session's is (#66). No loss, so no
+                # WARNING. (A session refused by the no-memory list is known
+                # by its id, above.)
+                return
             why = (
                 "this provider is user-scoped and no provider that writes skill events is live in this process"
                 if user_scoped else "no usable Oracle provider in this process"
             )
-            if self._no_memory:  # the event of another session, which this provider cannot pass on
+            if self._refused:  # an event this provider cannot pass on, and does not count
                 why = ("the provider this event reached serves a session without memory and no other provider "
                        "is live in this process")
             counted = self
@@ -7941,15 +7988,16 @@ class OracleMemoryProvider(MemoryProvider):
         re-read from secrets, never stored. The pool comes from the process-wide
         registry (#28): a live pool of the same configuration is joined, never
         duplicated. Returns True when the pool is usable afterwards; False when
-        there is no last configuration to revive or the database refuses the
-        connection.
+        there is no last configuration to revive, the database refuses the
+        connection, or the last initialize() refused the session (#97): a
+        refused instance is not a retired one.
 
         Only on_skill_lifecycle calls this, and never for a user-scoped
         provider (#66). A provider revived here is registered as live again
         and keeps its pool reference until the process ends: the agent that
         owned it is gone, so nothing calls its shutdown()."""
-        if self._no_memory:
-            return False  # refused for its platform: it opens no pool, whatever it was started with before
+        if self._refused:
+            return False  # refused: it opens no pool until an initialize() serves its session, whatever it had before
         if self._pool is not None and not self._write_stop.is_set():
             return True
         if not self._dsn or not self._user:

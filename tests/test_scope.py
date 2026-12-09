@@ -741,9 +741,10 @@ class TestApiServerPerUserScope(unittest.TestCase):
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", d.error)
         self.assertIn("HERMES_ORACLE_SCOPE_API_SESSION", d.error)
 
-    def test_api_server_non_route_key_falls_through(self):
+    def test_api_server_non_route_key_is_the_scope_of_its_caller(self):
         # A key that is not a route (e.g. a Hermes version passing the header
-        # value) keeps the existing per-key scope even with the setting set.
+        # value) is the caller's own key: _api_server_scope binds its scope,
+        # even with the setting set.
         non_route = ":".join(("owui", "alice"))
         d = self.derive("required", "ignored", "owui", gsk=non_route)
         self.assertEqual(d.scope, "u:" + non_route)
@@ -1158,9 +1159,10 @@ class TestApiServerRefusedSession(unittest.TestCase):
             with self.subTest(mode=mode, setting=setting, kwargs=kwargs):
                 with self.assertLogs(oracle_plugin.logger, level="ERROR"):
                     p, pool = _initialize(mode, setting, **kwargs)
+                # Nothing is reported either: the refusal was the report (#103).
                 with patch.object(oracle_plugin, "_acquire_shared_pool") as create_pool, \
                         patch.object(p, "_search") as search, patch.object(p, "_insert") as insert, \
-                        self.assertLogs(oracle_plugin.logger, level="WARNING"):
+                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
                     p.on_turn_start(1, "what did we decide about the launch date")
                     p.queue_prefetch("what did we decide about the launch date")
                     self.assertEqual(p.prefetch("what did we decide about the launch date"), "")

@@ -344,15 +344,14 @@ class TestNotKept(_Home):
             p.initialize("sess-1", hermes_home=str(self.home), platform="telegram")
         self.assertIn("no memory scope can be bound", p._init_error)
         p._tuning = _tuning("turn")
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        # It has no row to keep: the turn is not queued, not reported and
+        # not counted (#85, #103), so the store is never asked.
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             p.sync_turn("please remember that the deploy window is Tuesday", "noted")
-        self.assertEqual(len(_messages(cm)), 1)
-        self.assertIn("oracle background insert dropped: provider not initialized; kind=turn", _messages(cm)[0])
-        self.assertTrue(_messages(cm)[0].endswith(" kept=no (no memory scope)"))
         self.assertFalse(self.store_file().parent.exists())
         health = p.health()
-        self.assertEqual(health["write_drops"]["background"], 1)  # counted as before (#85)
-        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 1))
+        self.assertEqual(health["write_drops"]["background"], 0)
+        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 0))
 
     def test_a_provider_that_was_never_initialized_keeps_nothing(self):
         p = oracle_plugin.OracleMemoryProvider()
@@ -1006,7 +1005,7 @@ class TestScopeBound(_Home):
         self.assertEqual(db.errors, [])
         return _messages(cm)
 
-    def test_a_provider_refused_for_its_scope_and_opened_again_keeps_and_replays_nothing(self):
+    def test_a_provider_refused_for_its_scope_is_not_opened_again_and_keeps_and_replays_nothing(self):
         waiting = self._waiting_without_a_scope()
         first, second = _DriverPool(), _DriverPool()
         session_pool = self.driver(first, second)
@@ -1022,43 +1021,31 @@ class TestScopeBound(_Home):
             p.initialize("sess-2", hermes_home=str(self.home), platform="api_server")
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
         self.assertEqual((p._pool, p._scope_id, p._scope_bound, p._initialized), (None, None, False, False))
-        # A skill event no live provider serves opens its pool again (#97).
+        # A skill event no live provider serves does not open its pool again
+        # (#97): the second pool is never asked for, and the event is said.
         p._tuning = _tuning("turn")
-        p.on_skill_lifecycle(action="used", skill_name="pdf", session_id="sess-gone")
-        self.assertEqual(
-            (session_pool.call_count, p._pool is not None and p._pool._p is second, p._initialized),
-            (2, True, True),
-            "the state of #97 was not reached: if a refused provider can no longer be opened again, "
-            "this test has nothing left to show",
-        )
-        self.assertEqual((p._scope_id, p._scope_bound), (None, False))
-
-        # A replay pass: the row kept with scoping off is not this provider's.
         claims = self._claims(p)
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_skill_lifecycle(action="edited", skill_name="pdf", session_id="sess-gone")
+        self.assertEqual(len(_messages(cm)), 1)
+        self.assertIn("serves a session without memory", _messages(cm)[0])
+        self.assertEqual((session_pool.call_count, p._pool, p._initialized), (1, None, False))
+        self.assertEqual((p._scope_id, p._scope_bound), (None, False))
+        self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
+
+        # So it has no pool to replay with or to write to: a row that reaches
+        # it is not queued, not kept and not counted, and the row kept with
+        # scoping off stays where it is.
         p._backlog_pending = True
         p._replay_backlog()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            p._queue_background_insert(**_item(memory_id="turn_b"))
         self.assertEqual(claims, [])
         self.assertEqual((first.inserts, second.inserts), ([], []))
         self.assertEqual(_rows(self.home), waiting)
-
-        # A row it cannot write is lost and reported, as before the store existed.
-        self.assertEqual(
-            self._row_that_cannot_be_written(p, second, "turn_b"),
-            ["oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_b session=sess-9 "
-             "attempt=3/3 kept=no (no memory scope)"],
-        )
-        self.assertEqual(_rows(self.home), waiting)
         counts = p._backlog_health()
-        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (0, 1, 0))
-        self.assertEqual(p.health()["write_failures"], 1)
-
-        # Nor does the pass that follows a write that worked.
-        self.assertTrue(p._backlog_pending)
-        p._queue_background_insert(**_item(memory_id="turn_c"))
-        _settle(p)
-        self.assertEqual(claims, [])
-        self.assertEqual(second.inserts, ["turn_c"])
-        self.assertEqual(_rows(self.home), waiting)
+        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (0, 0, 0))
+        self.assertEqual((p.health()["write_failures"], p.health()["write_drops"]["background"]), (0, 0))
 
     def test_an_open_pool_without_a_bound_scope_keeps_and_replays_nothing(self):
         waiting = self._waiting_without_a_scope()
