@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -1574,6 +1575,49 @@ class TestOtherPlatformsUnchanged(_Case):
                 self.assertIsNone(p.pre_llm_call(platform=platform, is_first_turn=False, session_id="cli-1"))
                 self.assertIsNone(p.pre_llm_call(platform="subagent", is_first_turn=False, session_id="its-sub-agent",
                                                  parent_session_id="cli-1"))
+
+
+class TestTheRefusalOrderingGap(_Case):
+    """#111 review: recognising a session as having no memory assigns the
+    refusal sentence to the provider already serving it, and only then marks
+    that provider refused. A write landing between those two moments must
+    still find the session shut: nothing is queued for it, and nothing is
+    handed to another provider."""
+
+    def test_a_write_between_the_sentence_and_the_flag_is_not_queued(self):
+        live = self.healthy(session_id="gap-live")
+        # A queued row stays in the queue: no writer thread runs here.
+        live._ensure_write_worker = lambda: None
+        entered = threading.Event()
+        release = threading.Event()
+        real_refuse = live._refuse_no_memory
+
+        def refuse_after_the_sentence(*args, **kwargs):
+            entered.set()  # the sentence is assigned; the flag is not raised yet
+            release.wait(10)
+            return real_refuse(*args, **kwargs)
+
+        live._refuse_no_memory = refuse_after_the_sentence
+        learner = threading.Thread(
+            target=oracle_plugin._no_memory_learn,
+            args=("gap-live", None, refused("webhook")),
+        )
+        learner.start()
+        try:
+            self.assertTrue(entered.wait(10), "the learner never reached the gap")
+            # Both writes land while the provider is being refused: the
+            # sentence is set, the flag is not, the pool is still open.
+            live._queue_background_insert(
+                memory_id="fact-gap", session_id="gap-live", role="user",
+                content=PAYLOAD, target="memory", metadata={})
+            live._queue_memory_mirror({
+                "action": "add", "target": "memory", "session_id": "gap-live"})
+            queued = live._write_queue.qsize()
+        finally:
+            release.set()
+            learner.join(10)
+        self.assertEqual(
+            queued, 0, "a row was queued for a session being refused for having no memory")
 
 
 if __name__ == "__main__":
