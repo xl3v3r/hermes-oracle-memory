@@ -45,7 +45,7 @@ OCI_DB_DSN="(DESCRIPTION=(...))"        # Oracle Net descriptor or TNS alias
 OCI_WALLET_LOCATION=~/.oci/wallet        # mTLS wallet dir (optional)
 ```
 
-Embeddings are computed inside the database, by the ONNX model that `HERMES_ORACLE_ONNX_MODEL` names (default `BGE_BASE_EN_V1_5`). No text is sent to an embedding service, and there is no fallback provider: while the model is unavailable, rows are stored without an embedding and embedded later.
+Embeddings are computed inside the database, by the ONNX model that `HERMES_ORACLE_ONNX_MODEL` names (default `BGE_BASE_EN_V1_5`). No text is sent to an embedding service, and there is no fallback provider: while the model is unavailable, rows are stored without an embedding and embedded later. The embedding model sees only the first 1,200 characters of a row's text; a write longer than that is stored in full — text search finds all of it — and the replies of `oracle_add`, `oracle_update` and `oracle_chunk` carry an `embedding_window` key saying how many characters the vector does not cover.
 
 ### Environment Variables
 

@@ -173,11 +173,8 @@ _API_PER_CHAT_WARNING = (
 )
 _API_PER_CHAT_WARNED = False
 _API_PER_CHAT_WARNED_LOCK = threading.Lock()
-_SCOPED_CHUNK_DESCRIPTION = (
-    "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
-    "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
-    "fact. Provide 'content'."
-)
+# _SCOPED_CHUNK_DESCRIPTION moved next to the embedding-window constants
+# (#113): it now carries the window sentence, which is built from them.
 _SCOPED_TOOL_REFUSALS = {
     "oracle_sync_skills": "oracle_sync_skills writes the shared skill corpus from this host's disk and is "
     "not available in a user-scoped session",
@@ -1062,6 +1059,21 @@ _EMBED_DIM = 768
 _EMBED_TEXT_CHARS = 1200
 _EMBED_CACHE_MAX = 256
 _EMBED_BATCH = 32
+# Roughly how many words fit in one embedding window, for the oracle_chunk
+# description (#113): at about eight characters per word -- an ordinary-prose
+# average of word, space and punctuation -- the window holds about 150 words.
+# Denser text (code, JSON, URLs) reaches the window in fewer words, so the
+# description says "roughly" and "can exceed". Derived from _EMBED_TEXT_CHARS
+# so the number cannot drift from the window it describes.
+_EMBED_WINDOW_WORDS = _EMBED_TEXT_CHARS // 8
+# The one sentence both oracle_chunk tool descriptions carry about the window
+# (#113), built from the constants above: one place, no drift.
+_EMBED_WINDOW_SENTENCE = (
+    f"Chunks of roughly {_EMBED_WINDOW_WORDS} words or more can exceed the "
+    f"{_EMBED_TEXT_CHARS}-character embedding window: such a chunk is stored "
+    f"whole, but only its first {_EMBED_TEXT_CHARS} characters are embedded, "
+    "and the reply says how many stored chunks were longer than the window."
+)
 _ONNX_RETRY_AFTER_SECS = 60.0
 # ORA errors where the embedding engine/service misbehaved but the row is
 # fine: degrade to NULL-embedding insert + background backfill (turn/skill
@@ -3139,7 +3151,8 @@ TOOL_SCHEMAS = [
         "description": (
             "Split long text or files with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store "
             "each chunk as its own VECTOR row. Use for documents, logs, notes, or conversation "
-            "imports too large for a single fact. Provide 'content' or 'file_path'."
+            "imports too large for a single fact. Provide 'content' or 'file_path'. "
+            f"{_EMBED_WINDOW_SENTENCE}"
         ),
         "parameters": {
             "type": "object",
@@ -3646,6 +3659,89 @@ def _load_module_from_path(name: str, path: Path):
         sys.modules.pop(name, None)
         raise
     return mod
+
+
+# ---------------------------------------------------------------------------
+# #113: the embedding-window note. The full text of a row is stored (the
+# content column, which the text-search index covers), but the vector covers
+# only the first _EMBED_TEXT_CHARS characters of it. A write whose text was
+# longer says so in its reply: one more key, fixed words and counts only, as
+# the write-loss note (#64). Replies only -- no schema change beyond the
+# oracle_chunk description sentence, no prompt, no stored column.
+# ---------------------------------------------------------------------------
+
+# The key a write reply gains when some of its text was longer than the
+# embedding window. The window named in the note is _EMBED_TEXT_CHARS, the
+# same constant _safe_embed_text cuts with, so the note and the cut cannot
+# drift apart.
+_EMBED_WINDOW_KEY = "***"
+
+
+def _embed_window_note(over: int, total: int, longest_uncovered: int, noun: str, *, count_only: bool = False) -> str:
+    """The note a write reply carries when *over* of the *total* texts it
+    stores were longer than the embedding window; *noun* is their plural
+    ("facts", "chunks") and *longest_uncovered* is how many characters the
+    longest of them leaves outside its vector. Fixed words and counts only,
+    as the write-loss note (#64): never row content, an id or an error text.
+    Empty when nothing was cut. With *count_only*, the count form is used even
+    for a single text (the chunk reply always names its count)."""
+    if not over:
+        return ""
+    w = _EMBED_TEXT_CHARS
+    if total == 1 and not count_only:
+        return (
+            f"The stored text is {longest_uncovered + w} characters, longer than the {w}-character "
+            f"embedding window: the vector covers only the first {w} characters and "
+            f"{longest_uncovered} are not covered. The full text is stored and found by text search."
+        )
+    return (
+        f"{over} of {total} stored {noun} are longer than the {w}-character embedding window; "
+        f"the longest leaves {longest_uncovered} characters outside its vector. "
+        f"The full {noun} are stored and found by text search."
+    )
+
+
+def _embed_window_note_for_lengths(lengths: list[int], noun: str, *, count_only: bool = False) -> str:
+    """_embed_window_note() for the character lengths of the texts one call
+    stores: how many of them are over the window, and how far the longest is
+    over it."""
+    uncovered = [n - _EMBED_TEXT_CHARS for n in lengths if n > _EMBED_TEXT_CHARS]
+    return _embed_window_note(len(uncovered), len(lengths), max(uncovered, default=0), noun, count_only=count_only)
+
+
+class _ChunkIds(list):
+    """The memory_ids _chunk_and_store stored, plus how many of those chunks
+    were longer than the embedding window (#113). To every existing caller it
+    is a plain list of ids -- len(), iteration, json.dumps -- carrying the two
+    counts the chunk reply's note needs. A mocked or older caller returns a
+    plain list, which carries no counts and gets no note."""
+
+    def __init__(self, ids=(), *, over_window: int = 0, longest_uncovered: int = 0):
+        super().__init__(ids)
+        self.over_window = over_window
+        self.longest_uncovered = longest_uncovered
+
+
+def _chunk_window_note(ids: list) -> str:
+    """The window note for a chunk reply (#113): how many of the stored chunks
+    were longer than the window. *ids* is what _chunk_and_store returned."""
+    return _embed_window_note(
+        getattr(ids, "over_window", 0),
+        len(ids),
+        getattr(ids, "longest_uncovered", 0),
+        "chunks",
+        count_only=True,
+    )
+
+
+# The oracle_chunk description a user-scoped session gets (no file_path). It
+# stood among the scope constants; it moved here because it now carries
+# _EMBED_WINDOW_SENTENCE, which is built from the window constants (#113).
+_SCOPED_CHUNK_DESCRIPTION = (
+    "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
+    "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
+    f"fact. Provide 'content'. {_EMBED_WINDOW_SENTENCE}"
+)
 
 
 class OracleMemoryProvider(MemoryProvider):
@@ -5127,8 +5223,9 @@ class OracleMemoryProvider(MemoryProvider):
                 self._embed_cache.popitem(last=False)
 
     @staticmethod
-    def _safe_embed_text(text: str | None, max_chars: int = 1200) -> str:
-        """Clamp text length to safely fit within ONNX model's 512-token limit.
+    def _safe_embed_text(text: str | None, max_chars: int = _EMBED_TEXT_CHARS) -> str:
+        """Clamp text length to the embedding window (_EMBED_TEXT_CHARS) so it
+        safely fits within ONNX model's 512-token limit.
 
         Dense inputs (UUIDs, JSON, code, URLs) can exceed 512 tokens if 4000 characters
         are passed to VECTOR_EMBEDDING, causing ORA-54401 ONNX broadcast errors.
@@ -9542,6 +9639,9 @@ class OracleMemoryProvider(MemoryProvider):
             )
             if similar:
                 out["similar"] = similar
+            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+            if note:
+                out[_EMBED_WINDOW_KEY] = note
             return json.dumps(out)
 
         if len(facts_to_add) == 1:
@@ -9571,6 +9671,9 @@ class OracleMemoryProvider(MemoryProvider):
                 out["tags"] = add_tags
             if similar:
                 out["similar"] = similar
+            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+            if note:
+                out[_EMBED_WINDOW_KEY] = note
             return json.dumps(out)
         else:
             # One array insert, committed once: either every fact is
@@ -9594,6 +9697,9 @@ class OracleMemoryProvider(MemoryProvider):
             }
             if add_tags:
                 out["tags"] = add_tags
+            note = _embed_window_note_for_lengths([len(f) for f in facts_to_add], "facts")
+            if note:
+                out[_EMBED_WINDOW_KEY] = note
             return json.dumps(out)
 
     def _tool_update(self, args: dict[str, Any]) -> str:
@@ -9619,6 +9725,11 @@ class OracleMemoryProvider(MemoryProvider):
         upd_out: dict[str, Any] = {"result": "updated", "memory_id": mid}
         if upd_tags is not None:
             upd_out["tags"] = upd_tags
+        # A content update is re-embedded: say when the vector will not cover
+        # all of it (#113). A tags-only update stores no text and says nothing.
+        note = _embed_window_note_for_lengths([len(content)], "facts")
+        if note:
+            upd_out[_EMBED_WINDOW_KEY] = note
         return json.dumps(upd_out)
 
     def _tool_get(self, args: dict[str, Any]) -> str:
@@ -9791,9 +9902,11 @@ class OracleMemoryProvider(MemoryProvider):
 
                 if structured_turns and not content:
                     ids = self._chunk_and_store("", max_words, overlap, turns=structured_turns)
-                    return json.dumps(
-                        {"result": "chunked", "count": len(ids), "memory_ids": ids}
-                    )
+                    out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
+                    note = _chunk_window_note(ids)
+                    if note:
+                        out[_EMBED_WINDOW_KEY] = note
+                    return json.dumps(out)
 
                 extracted_text = "\n\n".join(t["text"] for t in structured_turns)
                 file_text = extracted_text if extracted_text else raw_data
@@ -9807,9 +9920,11 @@ class OracleMemoryProvider(MemoryProvider):
         if not content:
             return tool_error("Content is empty")
         ids = self._chunk_and_store(content, max_words, overlap)
-        return json.dumps(
-            {"result": "chunked", "count": len(ids), "memory_ids": ids}
-        )
+        out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
+        note = _chunk_window_note(ids)
+        if note:
+            out[_EMBED_WINDOW_KEY] = note
+        return json.dumps(out)
 
     def _tool_sync_skills(self, args: dict[str, Any]) -> str:
         """oracle_sync_skills: Index this host's skill directories into the skill corpus."""
@@ -9996,6 +10111,10 @@ class OracleMemoryProvider(MemoryProvider):
         turn_id / conv_ref, so the source conversation can be reassembled in
         order with `ORDER BY turn_index, chunk_index`. Passing only `content`
         keeps the old single-unit behaviour (one turn, turn_index 0).
+
+        Returns the stored ids as a _ChunkIds list: to every caller a plain
+        list of ids, carrying how many chunks were longer than the embedding
+        window (#113), for the reply's note.
         """
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
@@ -10003,6 +10122,11 @@ class OracleMemoryProvider(MemoryProvider):
             turns = [{"text": content}] if content else []
         ids = []
         rows = []
+        # How many stored chunks the vector will not cover in full (#113):
+        # counted as the rows are built, from the chunk texts themselves, so
+        # the reply's note and the cut in _safe_embed_text read one window.
+        over_window = 0
+        longest_uncovered = 0
         for t_index, turn in enumerate(turns):
             text = (turn.get("text") or "").strip()
             if not text:
@@ -10012,6 +10136,9 @@ class OracleMemoryProvider(MemoryProvider):
             turn_id = (turn.get("turn_id") or f"t{t_index:05d}")[:64]
             for c_index, ch in enumerate(self._chunk_text(text, max_words, overlap)):
                 mid = f"chk_{uuid.uuid4().hex[:16]}"
+                if len(ch) > _EMBED_TEXT_CHARS:
+                    over_window += 1
+                    longest_uncovered = max(longest_uncovered, len(ch) - _EMBED_TEXT_CHARS)
                 rows.append({
                     "memory_id": mid,
                     "session_id": self._session_id,
@@ -10035,7 +10162,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         if rows:
             self._insert_many(rows)
-        return ids
+        return _ChunkIds(ids, over_window=over_window, longest_uncovered=longest_uncovered)
 
     def sync_skills(
         self,
