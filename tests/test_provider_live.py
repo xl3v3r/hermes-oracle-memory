@@ -158,6 +158,100 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, 0)
 
+    def test_approximate_vector_fetch_matches_the_exact_fetch(self):
+        """#112 on a real database: with HERMES_ORACLE_APPROX_VECTOR_SEARCH on,
+        the vector leg fetches approximately (FETCH APPROX FIRST beside
+        DYNAMIC_SAMPLING(4), NO_PARALLEL kept) and the search still returns the
+        rows the exact fetch returned, on a small seeded set, with no filter,
+        with a session filter and with a tag filter. No plan is asserted: on a
+        tiny table the optimizer may scan. The vector index this runs against is
+        the one the plugin's own start-up bootstrap creates."""
+        from scripts import _common as common
+
+        plugin = common.load_plugin()
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-approx-{marker}"
+        tag = f"approx-{marker}"
+        query = f"harbor relay certificate {marker}"
+        contents = [
+            f"The harbor relay certificate {marker} expired on the first of March.",
+            f"The harbor relay certificate {marker} was renewed on the second of April.",
+            f"The harbor relay certificate {marker} lists three ports.",
+            f"A cargo ship docked at the harbor near relay {marker}.",
+            f"The relay {marker} answers on port 8443 with TLS.",
+            f"Inspection of the harbor relay {marker} found no fault.",
+        ]
+        provider = plugin.OracleMemoryProvider()
+        seeded: list[str] = []
+        try:
+            with patch.object(plugin, "get_secret", _env_secret):
+                provider.initialize(session_id)
+            self.assertIsNotNone(provider._pool, provider._init_error)
+            for i, content in enumerate(contents):
+                args = {"content": content}
+                if i < 3:  # the first three carry the tag the tag filter asks for
+                    args["tags"] = [tag]
+                added = json.loads(provider.handle_tool_call("oracle_add", args))
+                mid = added.get("memory_id")
+                self.assertTrue(mid, added)
+                seeded.append(str(mid))
+            seeded_set = set(seeded)
+
+            def run(approx, **filters):
+                """One vector-mode search with the approximate-fetch setting
+                flipped for this call only; the setting is read per statement."""
+                provider._tuning["approx_vector_search"] = approx
+                try:
+                    raw = provider.handle_tool_call(
+                        "oracle_search", {"query": query, "mode": "vector", "top_k": 8, **filters})
+                finally:
+                    provider._tuning["approx_vector_search"] = False
+                reply = json.loads(raw)
+                self.assertNotIn("timed_out", reply, raw)
+                return [str(r.get("memory_id")) for r in reply.get("results") or []]
+
+            # A session filter returns every seeded row; a tag filter returns
+            # only the tagged ones. In each case the result must be identical
+            # with the setting on and off, and must still contain the rows the
+            # filter selects.
+            tagged_ids = seeded[:3]  # the first three seeded rows carry the tag
+            for filters, expected in (
+                ({"session_id": session_id}, set(seeded)),
+                ({"tags": [tag], "tag_match": "any"}, set(tagged_ids)),
+            ):
+                off = run(False, **filters)
+                on = run(True, **filters)
+                self.assertEqual(sorted(on), sorted(off), f"filters={filters}")
+                self.assertTrue(expected <= set(on), f"a selected row is missing: {filters}")
+
+            # With no filter the table may also hold rows of other sessions, so
+            # compare the seeded rows both runs returned and the row count.
+            off = run(False)
+            on = run(True)
+            self.assertEqual(len(on), len(off), "the approximate fetch changed the row count")
+            self.assertEqual(sorted(set(on) & seeded_set), sorted(set(off) & seeded_set),
+                             "the approximate fetch returned different seeded rows")
+
+            # The hybrid statement carries the same approximate vector leg inside
+            # its UNION ALL: it runs and is not refused by the database.
+            provider._tuning["approx_vector_search"] = True
+            try:
+                hybrid = provider.handle_tool_call(
+                    "oracle_search", {"query": query, "mode": "hybrid", "top_k": 8, "session_id": session_id})
+            finally:
+                provider._tuning["approx_vector_search"] = False
+            self.assertTrue(hybrid.startswith("{"), hybrid)
+            json.loads(hybrid)
+        finally:
+            if provider._pool is None:
+                with patch.object(plugin, "get_secret", _env_secret):
+                    provider.initialize(session_id)
+            if provider._pool is not None:
+                with provider._pool.acquire() as conn, conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                    conn.commit()
+            provider.shutdown()
+
     def test_capture_rows_are_stored_without_an_embedding(self):
         """#28: the turn, session and skill-use rows are written with a NULL
         embedding; oracle_get reads them, no search returns them, and the

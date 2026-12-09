@@ -84,6 +84,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_RECENCY_SCALE_DAYS` | `120` | Age in days at which the recency bonus has decayed to about a third |
 | `HERMES_ORACLE_TELEMETRY_WEIGHT` | `0.05` | Score multiplier of skill-usage and vectorization log rows (0–1) |
 | `HERMES_ORACLE_DISABLE_RERANK` | - | `1`, `true` or `yes`: skip the `DBMS_VECTOR.RERANK` step of hybrid search |
+| `HERMES_ORACLE_APPROX_VECTOR_SEARCH` | - | `1`, `true`, `yes` or `on`: fetch the vector leg's nearest rows approximately (`FETCH APPROX FIRST`, ordered by distance alone, with `DYNAMIC_SAMPLING(4)` beside `NO_PARALLEL`) so the optimizer can use the HNSW vector index; equal distances are then ordered newest first after the fetch, in Python, for the vector rows only. The text leg, the duplicate lookup on `oracle_add` and the standalone scripts are unchanged. **Off by default.** An approximate fetch can return fewer or other rows than the exact scan, most likely under narrow filters (one session, one tag), and its recall has not been measured, so it stays off unless the operator turns it on; making it the default is a later decision |
 
 ### Rows written without a tool call
 

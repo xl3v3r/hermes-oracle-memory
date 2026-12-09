@@ -2193,6 +2193,25 @@ def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[st
     return out
 
 
+def _vector_tie_break(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """#112: equal distances newest first AFTER the fetch, for the vector rows.
+
+    The approximate vector fetch orders by distance alone, so equal-distance
+    rows arrive in whatever order the index returns them. A stable sort on
+    (distance ascending, created_at descending) restores the order the exact
+    scan's ORDER BY produced, so the rest of the ranking sees what it saw
+    before whenever the fetched rows are the same. Vector rows only: a text row
+    has no distance, and the hybrid separation ranks text rows by score in
+    _fuse_legs, which already applies the same tie-break to its vector rows."""
+
+    def _ts(r: dict[str, Any]):
+        ca = r.get("created_at")
+        return ca.replace(tzinfo=None) if isinstance(ca, datetime) else datetime.min
+
+    newest_first = sorted(rows, key=_ts, reverse=True)
+    return sorted(newest_first, key=lambda r: r["dist"] if r.get("dist") is not None else float("inf"))
+
+
 _RANKING = _parse_ranking(_setting("HERMES_ORACLE_RANKING"))
 # Embedding backfill (rows written with a NULL embedding during an ONNX cooldown
 # or a transient error). Failed batches back off exponentially; a row is dropped
@@ -2725,6 +2744,10 @@ _WEIGHT_TELEMETRY = _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, 
 # oracle_sync_skills scans this host's directories and writes the shared
 # corpus: an operator action. A profile that wants it as a tool asks for it.
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
+# #112: an opt-in approximate vector fetch (FETCH APPROX FIRST) that lets the
+# optimizer use the HNSW vector index. Off unless the profile sets it on; with
+# it off every search statement is what it was before. See README.
+_APPROX_VECTOR_SEARCH = _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH"))
 # The rows the provider writes on its own, without a tool call: one per turn,
 # one per ended session, one per skill use. No search returns them (_JUNK);
 # oracle_get reads them by id, session or tag. They are stored without an
@@ -2797,6 +2820,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             "min_candidate_pool": _MIN_CANDIDATE_POOL,
             "telemetry_weight": _WEIGHT_TELEMETRY,
             "sync_skills_tool": _SYNC_SKILLS_TOOL,
+            "approx_vector_search": _APPROX_VECTOR_SEARCH,
             "add_similar_min": _ADD_SIMILAR_MIN,
             "capture": _CAPTURE,
             "optional_rules": _OPTIONAL_RULES_ON,
@@ -2811,6 +2835,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
         "min_candidate_pool": int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1)),
         "telemetry_weight": _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True),
         "sync_skills_tool": _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")),
+        "approx_vector_search": _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH")),
         "add_similar_min": _env_number("HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True),
         "capture": _parse_capture(_setting("HERMES_ORACLE_CAPTURE")),
         "optional_rules": _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULES")),
@@ -7173,8 +7198,30 @@ class OracleMemoryProvider(MemoryProvider):
             FETCH FIRST :k ROWS ONLY
         """  # nosec B608 - table and model names are sanitized at init; values are bound
 
-    def _vector_leg_sql(self, filters: str) -> str:
-        """Nearest rows to the query, embedded in the database. Binds :qv, :k."""
+    def _vector_leg_sql(self, filters: str, *, approx: bool = False) -> str:
+        """Nearest rows to the query, embedded in the database. Binds :qv, :k.
+
+        *approx* (#112, HERMES_ORACLE_APPROX_VECTOR_SEARCH, off by default):
+        order by distance alone and fetch approximately, so the optimizer can
+        use the HNSW vector index. NO_PARALLEL stays (without its hints the
+        hybrid statement gets a parallel plan, and parallel servers count
+        against the instance's session limit) and DYNAMIC_SAMPLING(4) is added
+        beside it. Equal distances are then ordered newest first after the
+        fetch in Python (_vector_tie_break), for the vector rows only. Off:
+        the exact scan with the created_at tie-break in the ORDER BY, exactly
+        as before."""
+        if approx:
+            return f"""
+            SELECT /*+ NO_PARALLEL DYNAMIC_SAMPLING(4) */ {self._SEARCH_COLUMNS},
+                   0 AS txt_score,
+                   VECTOR_DISTANCE(embedding, VECTOR_EMBEDDING({self._onnx_model} USING :qv AS DATA), COSINE) AS distance,
+                   created_at, {self._TAGS_COLUMN}
+            FROM {self._table}
+            WHERE embedding IS NOT NULL
+            {filters}
+            ORDER BY distance ASC
+            FETCH APPROX FIRST :k ROWS ONLY
+        """  # nosec B608
         return f"""
             SELECT /*+ NO_PARALLEL */ {self._SEARCH_COLUMNS},
                    0 AS txt_score,
@@ -7195,7 +7242,7 @@ class OracleMemoryProvider(MemoryProvider):
     def _build_vector_search_sql(self, query: str, fetch_k: int, tgt: str = "any", **filters: Any) -> tuple[str, dict]:
         where, binds = self._row_filters(tgt, **filters)
         binds.update({"qv": self._safe_embed_text(query), "k": fetch_k})
-        return self._vector_leg_sql(where), binds
+        return self._vector_leg_sql(where, approx=self._tune("approx_vector_search")), binds
 
     def _build_hybrid_search_sql(
         self, query: str, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any
@@ -7206,7 +7253,7 @@ class OracleMemoryProvider(MemoryProvider):
         columns = f"{self._SEARCH_COLUMNS}, txt_score, distance, created_at, tags"
         sql = f"""
             SELECT /*+ NO_PARALLEL */ {columns}
-            FROM ({self._vector_leg_sql(where)})
+            FROM ({self._vector_leg_sql(where, approx=self._tune("approx_vector_search"))})
             UNION ALL
             SELECT /*+ NO_PARALLEL */ {columns}
             FROM ({self._text_leg_sql(where)})
@@ -7675,6 +7722,12 @@ class OracleMemoryProvider(MemoryProvider):
                                     time.sleep(_51815_BACKOFF_SECS * (attempt + 1))
                                     continue
                                 raise
+                        # #112: the approximate fetch orders by distance alone;
+                        # restore (distance, created_at descending) before the
+                        # rest of the ranking sees the rows. Idempotent when the
+                        # setting is off, because the statement already ordered
+                        # them that way.
+                        rows = _vector_tie_break(rows)
                         for r in rows:
                             r.pop("dist", None)
                             if self._is_prefix_match(r.get("content"), query):
@@ -10196,6 +10249,23 @@ class OracleMemoryProvider(MemoryProvider):
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         self._write_stop.set()
+        # #108: rows queued while no writer ever started would be lost here in
+        # silence. Try once more to start the writer, within the join budget of
+        # step 1 below, so shutdown does not wait longer than it can today: a
+        # writer that starts drains the queue through the normal path, and its
+        # rows get the normal success, failure and loss handling. (_ensure_write_
+        # worker starts no second writer when one is already running.) A pool
+        # whose reference was already released (#28) is not used; its rows are
+        # reported below instead.
+        if (
+            not self._write_queue.empty()
+            and self._pool is not None
+            and not (self._pool_ref is not None and self._pool_ref.shared.retired)
+        ):
+            try:
+                self._ensure_write_worker()
+            except Exception:
+                pass  # the rows left behind are reported below
         busy: list[threading.Thread] = []
         # 1. The turn writer feeds the backfill queue, so it goes first.
         wt = self._write_worker
@@ -10203,6 +10273,10 @@ class OracleMemoryProvider(MemoryProvider):
             wt.join(timeout=30.0)
             if wt.is_alive():
                 busy.append(wt)
+        # #108: whatever is still queued with no writer to drain it is lost: one
+        # WARNING per row (kind, memory_id, session; never content) and one count
+        # each, recorded before the summary below states them.
+        self._report_rows_left_queued()
         # 2. Skill-lifecycle writers (DELETE + re-INSERT of a skill, one
         # transaction; they queue backfills after their commit).
         # _write_stop is already set, so _start_sync_thread() refuses new ones and
@@ -10249,6 +10323,40 @@ class OracleMemoryProvider(MemoryProvider):
             pool, self._pool = self._pool, None
             ref, self._pool_ref = self._pool_ref, None
         _release_pool_ref(pool, ref, "shutdown")
+
+    def _report_rows_left_queued(self) -> None:
+        """#108: report and count the rows still queued when shutdown finds no
+        writer to drain them. One WARNING per row with its kind, memory_id and
+        session -- never its content -- and one write_drops["background"] count
+        each: a row that was never written lands in the counter a row the
+        provider could not deliver lands in everywhere else (#40/#42, and a
+        mirror without a pool in #64); write_failures is for a row whose insert
+        raised after the retry ladder, which never happened here. A live writer
+        -- even one still busy past its join budget -- is left to drain the queue
+        through the normal path, so its rows are not reported here. Never raises
+        into shutdown()."""
+        if self._write_worker is not None and self._write_worker.is_alive():
+            return
+        while True:
+            try:
+                item = self._write_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._write_queue.task_done()
+            mirror = item.get("mirror")
+            if mirror is not None:
+                logger.warning(
+                    "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s memory_id=%s session=%s",
+                    "writer never started", mirror.get("action"), mirror.get("target"),
+                    (mirror.get("insert") or {}).get("memory_id") or "-", mirror.get("session_id") or "-",
+                )
+            else:
+                kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                logger.warning(
+                    "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
+                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", "no",
+                )
+            self._record_drop("background")
 
     def _finish_shutdown_when_idle(self, threads: list[threading.Thread], pool: Any) -> None:
         """Deferred end of a busy shutdown(): wait for the busy workers (bounded
