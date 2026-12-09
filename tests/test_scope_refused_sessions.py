@@ -296,6 +296,17 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
                     self.assertNotIn(marker, reply)
                 self.assertNotIn(p._session_id, reply)
 
+    def test_a_session_id_the_provider_is_switched_to_is_refused_for_its_scope_as_well(self):
+        # The refusal goes with the provider: a session refused for its scope
+        # keeps the refusal under the session id Hermes switches it to, kept
+        # in the registry of that reason and nowhere else.
+        p = self.scope_refused(REFUSED[0])
+        p.on_session_switch("api-10")
+        self.assertIn("api-10", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertNotIn("api-10", oracle_plugin._NO_MEMORY_SESSIONS)
+        self.assertRefusal(self.registry_call("oracle_search", "api-9"), SCOPE_REFUSAL)
+        self.assertRefusal(self.registry_call("oracle_search", "api-10"), SCOPE_REFUSAL)
+
 
 class TestTheAutoModeCase(_Case):
     """Point 1 of the owner's item: a route-less API-server session in auto
@@ -405,6 +416,25 @@ class TestSubAgentsOfAScopeRefusedSession(_Case):
         with patch.object(self.other_p, "handle_tool_call", return_value='{"rows": []}') as handle:
             self.assertEqual(self.registry_call("oracle_get", "tg-child"), '{"rows": []}')
         handle.assert_called_once()
+
+    def test_a_live_provider_learned_as_refused_for_its_scope_is_kept_in_the_scope_registry(self):
+        # A session that was served before Hermes said whose sub-agent it is:
+        # the turn learns it as refused for its scope, its provider stops
+        # serving here, and the id is kept in the registry of that reason.
+        self.scope_refused(REFUSED[0], session_id="api-9")
+        x, builder = start(self.home, "x-1", mode="off", platform="cli")
+        builder.assert_called_once()
+        self.assertTrue(is_live(x))
+        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
+                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
+                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
+            self.assertIsNone(self.other_p.pre_llm_call(
+                platform="subagent", session_id="x-1", parent_session_id="api-9", is_first_turn=True))
+        self.assertFalse(is_live(x))
+        self.assertTrue(x._refused)
+        self.assertIn("x-1", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertNotIn("x-1", oracle_plugin._NO_MEMORY_SESSIONS)
+        self.assertRefusal(self.registry_call("oracle_get", "x-1"), SCOPE_REFUSAL)
 
 
 # --------------------------------------------------------------------------
@@ -586,6 +616,7 @@ class TestASessionServedAfterItsRefusal(_Case):
         self.scope_refused(REFUSED[0], session_id="api-9")
         oracle_plugin._on_subagent_start(parent_session_id="api-9", child_session_id="child-a")
         self.assertIn("child-a", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertNotIn("child-a", oracle_plugin._NO_MEMORY_SESSIONS)
         # The child's own initialize: its parent has no live provider, so it
         # is refused again -- and kept as refused.
         case = ("fork of the refused session", "auto", "",
@@ -593,6 +624,7 @@ class TestASessionServedAfterItsRefusal(_Case):
                 "parent session has no live memory provider")
         self.scope_refused(case, session_id="child-a")
         self.assertIn("child-a", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertNotIn("child-a", oracle_plugin._NO_MEMORY_SESSIONS)
         self.assertRefusal(self.registry_call("oracle_search", "child-a"), SCOPE_REFUSAL)
 
     def test_a_session_that_is_never_served_keeps_its_record(self):
