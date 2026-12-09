@@ -526,3 +526,93 @@ class TestTheScopeBound(_Case):
         self.assertEqual((health["write_drops"]["background"], health["write_drops"]["lifecycle"],
                           health["write_failures"]), (0, 0, 0))
         self.other_on_skill_lifecycle_impl.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# a scope refusal ends the record of served sessions
+# --------------------------------------------------------------------------
+
+
+class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
+    """A session refused for its memory scope is no longer kept as served: the
+    scope refusal takes it off the record of served sessions in the one
+    acquisition of the lock, as a no-memory refusal already does, and leaves no
+    parent-provenance record behind. So once the bound of the scope registry is
+    reached and its oldest ids are dropped, a session refused for its scope is
+    still refused and never reads as a served one. The sessions that were never
+    refused, and the no-memory path, are unchanged."""
+
+    MAX = 3
+
+    def setUp(self):
+        super().setUp()
+        self.other_p = self.other()  # tg-1: a live provider, so its session is served
+        oracle_plugin._REGISTRY_PROVIDER = self.other_p
+        oracle_plugin._TOOLSET_REGISTERED = True
+        for name in ("handle_tool_call", "_on_skill_lifecycle_impl", "_queue_background_insert"):
+            patcher = patch.object(self.other_p, name, return_value='{"rows": []}')
+            setattr(self, "other_" + name.lstrip("_"), patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(oracle_plugin, "_SCOPE_REFUSED_SESSIONS_MAX", self.MAX)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def keep_as_served(self, session_id, parent_id="tg-1"):
+        """Hermes announces *session_id* as the sub-agent of the served
+        *parent_id*: it is kept as served, with no provider of its own."""
+        oracle_plugin._on_subagent_start(parent_session_id=parent_id, child_session_id=session_id)
+        self.assertIn(session_id, oracle_plugin._NO_MEMORY_SERVED)
+
+    def flood_past_the_scope_bound(self):
+        with self.assertLogs(oracle_plugin.logger, level="ERROR"):
+            for n in range(self.MAX + 1):
+                start(self.home, f"a-{n}", mode="required", platform="api_server", user_id="api")
+        self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
+
+    def test_a_scope_refusal_takes_the_session_off_the_record_of_served_sessions(self):
+        self.keep_as_served("kid-1")
+        self.scope_refused(REFUSED[0], session_id="kid-1")  # now refused for its scope
+        self.assertNotIn("kid-1", oracle_plugin._NO_MEMORY_SERVED)
+        self.assertIn("kid-1", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertEqual(oracle_plugin._no_memory_session("kid-1"), SCOPE_REFUSAL)
+
+    def test_past_the_bound_a_scope_refused_session_is_still_refused_and_never_served(self):
+        self.keep_as_served("kid-1")
+        self.scope_refused(REFUSED[0], session_id="kid-1")
+        self.flood_past_the_scope_bound()  # kid-1 is the oldest and is dropped
+        self.assertNotIn("kid-1", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertNotIn("kid-1", oracle_plugin._NO_MEMORY_SERVED)
+        self.assertEqual(oracle_plugin._no_memory_session("kid-1"), SCOPE_UNKNOWN)
+        self.assertRefusal(self.registry_call("oracle_get", "kid-1"), SCOPE_UNKNOWN)
+        self.other_handle_tool_call.assert_not_called()
+
+    def test_a_served_sub_agent_announced_again_under_a_scope_refused_parent_is_no_longer_served(self):
+        self.keep_as_served("kid-2")  # served under tg-1
+        self.scope_refused(REFUSED[0], session_id="par-r")
+        oracle_plugin._on_subagent_start(parent_session_id="par-r", child_session_id="kid-2")
+        self.assertNotIn("kid-2", oracle_plugin._NO_MEMORY_SERVED)
+        self.assertIn("kid-2", oracle_plugin._SCOPE_REFUSED_SESSIONS)
+        self.assertEqual(oracle_plugin._no_memory_session("kid-2"), SCOPE_REFUSAL)
+
+    def test_a_scope_refusal_leaves_no_parent_provenance_record_behind(self):
+        oracle_plugin._no_memory_note("kid-p", WEBHOOK_REFUSAL, through_parent="tg-1")
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertIn("kid-p", oracle_plugin._NO_MEMORY_PARENTS)
+        oracle_plugin._scope_refusal_note("kid-p", SCOPE_REFUSAL)
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("kid-p", oracle_plugin._NO_MEMORY_PARENTS)
+            self.assertNotIn("kid-p", oracle_plugin._NO_MEMORY_SERVED)
+
+    def test_a_session_that_was_never_refused_stays_kept_as_served(self):
+        self.keep_as_served("kid-3")
+        self.assertEqual(oracle_plugin._no_memory_session("kid-3"), "")
+        self.flood_past_the_scope_bound()
+        self.assertIn("kid-3", oracle_plugin._NO_MEMORY_SERVED)  # never refused: it stays
+        self.assertEqual(oracle_plugin._no_memory_session("kid-3"), "")
+
+    def test_a_no_memory_refusal_still_takes_the_session_off_the_served_record(self):
+        self.keep_as_served("kid-4")
+        start(self.home, "kid-4", mode="off", platform="webhook")  # refused for its platform
+        self.assertNotIn("kid-4", oracle_plugin._NO_MEMORY_SERVED)
+        self.assertIn("kid-4", oracle_plugin._NO_MEMORY_SESSIONS)
+        self.assertEqual(oracle_plugin._no_memory_session("kid-4"), WEBHOOK_REFUSAL)
