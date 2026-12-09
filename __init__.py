@@ -5083,11 +5083,14 @@ class OracleMemoryProvider(MemoryProvider):
 
         embed=False stores the row without an embedding (see _insert).
         """
-        if self._refused:
+        if self._refused or self._no_memory:
             # A session without memory, by the no-memory list or because no
             # scope could be bound: its rows are not queued, not handed to
             # another provider, not kept in the local store, and are no loss
             # to report or count. The line of the refusal was the report.
+            # Both flags are tested: the sentence reaches a provider that is
+            # already serving before the flag is raised, so a write landing
+            # between the two still finds the session shut.
             return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
@@ -5531,7 +5534,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         A session without memory has no mirror: nothing is queued, handed
         over, reported or counted for it."""
-        if self._refused:
+        if self._refused or self._no_memory:
             return
         if self._pool is None or self._write_stop.is_set():
             live = self._live_provider_for(unit["session_id"]) if self._initialized else None
