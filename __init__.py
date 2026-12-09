@@ -2231,6 +2231,13 @@ _BACKLOG_ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
 # Key of a queued background row that carries the time it was captured. The
 # writer takes it out before the insert; a kept row is stored with it.
 _CAPTURED_KEY = "captured_at"
+# Key of a queued background row or mirror unit that carries the memory scope
+# it was queued under (#97 family): the writer inserts the row under this scope
+# and the keep files it under this scope, and a mirror unit runs each of its
+# statements under it. The key's presence says the item carries a scope (None
+# is scoping off, a real value); an item without the key carries none, and its
+# reader then uses the provider's own scope, as it always has.
+_QUEUED_SCOPE_KEY = "queued_scope"
 _BACKLOG_DDL = """CREATE TABLE backlog (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     memory_id TEXT NOT NULL UNIQUE,
@@ -4026,16 +4033,17 @@ class OracleMemoryProvider(MemoryProvider):
             _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
             api_session=_setting(_API_SESSION_SETTING),
         )
-        self._scope_state = (not derived.error, derived.scope)  # one value, one assignment (#97)
-        self._scope_key, self._scope_inherited = derived.key, derived.inherited
-        self._scope_ns = ""
         if derived.error:
             self._fail_closed(derived.error)
+            self._scope_key, self._scope_inherited, self._scope_ns = derived.key, derived.inherited, ""
             # Refused for its memory scope (#74): kept by its session id in the
             # separate registry, so no other provider of the process answers,
             # recalls or stores for it. The reason itself stays in _init_error.
             _scope_refusal_note(self._session_id, _SCOPE_REFUSAL)
             return
+        self._scope_state = (True, derived.scope)  # one value, one assignment (#97)
+        self._scope_key, self._scope_inherited = derived.key, derived.inherited
+        self._scope_ns = ""
         # Decided: this session is served. An earlier refusal of this
         # instance ends here and nowhere above, so an instance that is
         # refused once more never reads as an outage while that is decided.
@@ -5418,6 +5426,10 @@ class OracleMemoryProvider(MemoryProvider):
                 # When the row was captured (#63): kept with the row if it
                 # cannot be written, and never passed to the insert.
                 _CAPTURED_KEY: time.time(),
+                # The scope this row is queued under, read once (#97 family):
+                # the writer inserts it under this scope and the keep files it
+                # under this scope. None is scoping off, a real value.
+                _QUEUED_SCOPE_KEY: self._scope_state[1],
             }
         )
         try:
@@ -5482,11 +5494,15 @@ class OracleMemoryProvider(MemoryProvider):
         Returns True when the write was stored."""
         mirror = item.get("mirror")
         kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
-        row = {k: v for k, v in item.items() if k != _CAPTURED_KEY}
+        row = {k: v for k, v in item.items() if k not in (_CAPTURED_KEY, _QUEUED_SCOPE_KEY)}
         for attempt in range(1, _BG_INSERT_ATTEMPTS + 1):
             try:
                 if mirror is not None:
                     self._apply_memory_mirror(mirror)
+                elif _QUEUED_SCOPE_KEY in item:
+                    # The row carries the scope it was queued under (#97 family):
+                    # every attempt of the ladder inserts it under that scope.
+                    self._insert(**row, scope=item[_QUEUED_SCOPE_KEY])
                 else:
                     self._insert(**row)
                 return True
@@ -5568,7 +5584,10 @@ class OracleMemoryProvider(MemoryProvider):
                 "target": item.get("target"),
                 "metadata": json.dumps(metadata),
                 "content": item.get("content"),
-                "scope_id": state[1],
+                # Filed under the scope the row was queued under when it carries
+                # one; the read above (state[1]) is for the gate and for an item
+                # that carries none (#97 family).
+                "scope_id": state[1] if _QUEUED_SCOPE_KEY not in item else item[_QUEUED_SCOPE_KEY],
                 "embed": bool(item.get("embed", True)),
                 "captured_at": float(captured) if type(captured) in (int, float) else now,
                 "kept_at": now,
@@ -5833,6 +5852,9 @@ class OracleMemoryProvider(MemoryProvider):
             )
             self._record_drop("background")
             return
+        # The scope this unit is queued under, read once on the caller's thread
+        # (#97 family): every statement the writer runs for it uses it.
+        unit[_QUEUED_SCOPE_KEY] = self._scope_state[1]
         self._write_queue.put({"mirror": unit})
         try:
             self._ensure_write_worker()
@@ -5868,6 +5890,10 @@ class OracleMemoryProvider(MemoryProvider):
         there, the commit went through and nothing is sent again. A commit
         that raises is reported under the step of the last statement."""
         row = unit.get("insert")
+        # The scope this unit was queued under, when it carries one (#97 family):
+        # every statement below runs under it. A unit built by hand carries none
+        # and its statements use the provider's own scope, as before.
+        scope_kw = {} if _QUEUED_SCOPE_KEY not in unit else {"scope": unit[_QUEUED_SCOPE_KEY]}
         if row is not None and unit.get("delete") is not None:
             unit["step"] = "insert"
             if unit.get("insert_tried") and self._memory_id_stored(row["memory_id"]):
@@ -5875,9 +5901,9 @@ class OracleMemoryProvider(MemoryProvider):
             unit["insert_tried"] = True
             with self._acquire_checked() as conn:
                 try:
-                    pending = self._insert(**row, tx_conn=conn)
+                    pending = self._insert(**row, tx_conn=conn, **scope_kw)
                     unit["step"] = "delete"
-                    self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], tx_conn=conn)
+                    self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], tx_conn=conn, **scope_kw)
                     conn.commit()
                 except BaseException:
                     try:
@@ -5892,11 +5918,11 @@ class OracleMemoryProvider(MemoryProvider):
             unit["step"] = "insert"
             if not (unit.get("insert_tried") and self._memory_id_stored(row["memory_id"])):
                 unit["insert_tried"] = True
-                self._insert(**row)
+                self._insert(**row, **scope_kw)
             unit["inserted"] = True
         if unit.get("delete") is not None:
             unit["step"] = "delete"
-            self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"])
+            self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], **scope_kw)
 
     def _memory_id_stored(self, memory_id: str) -> bool:
         """True when a row with this exact memory_id is in the table (the
@@ -7961,7 +7987,8 @@ class OracleMemoryProvider(MemoryProvider):
             logger.debug("oracle memory mirror: no report of a write under oracle_only: %s", e)
 
     def _delete_memory_mirror(
-        self, target: str, content: str, host: str | None = None, tx_conn: Any = None
+        self, target: str, content: str, host: str | None = None, tx_conn: Any = None,
+        scope: Any = _UNSET,
     ) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
         mirrored before 1.1.1.4 carry no host and match by agent id alone. The
@@ -7972,7 +7999,9 @@ class OracleMemoryProvider(MemoryProvider):
         id as on_memory_write read it, for a write that runs later on the
         writer thread. With *tx_conn* the statement runs on the caller's
         connection, inside the caller's transaction, and is not committed
-        here (#87)."""
+        here (#87). *scope* is the scope a mirror unit was queued under, for a
+        write the background writer runs later; without it the provider's own
+        scope is used."""
         sql = f"""
             DELETE /*+ NO_PARALLEL */ FROM {self._table}
             WHERE memory_id LIKE 'md\\_%' ESCAPE '\\'
@@ -7984,9 +8013,10 @@ class OracleMemoryProvider(MemoryProvider):
             "aid": self._agent_id, "tgt": target,
             "host": _bare_host_id() if host is None else host, "c": content,
         }
-        if self._scope_id is not None:
+        eff_scope = self._scope_id if scope is _UNSET else scope
+        if eff_scope is not None:
             sql += f" AND {_SCOPE_WRITE}"
-            binds["scope"] = self._scope_id
+            binds["scope"] = eff_scope
         if tx_conn is not None:
             with tx_conn.cursor() as cur:
                 cur.execute(sql, binds)
