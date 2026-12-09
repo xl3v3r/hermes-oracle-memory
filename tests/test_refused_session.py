@@ -503,6 +503,33 @@ class TestTheSecondStartOfARefusedInstance(_Case):
         self.start_again(p, REFUSED[4], "_no_memory_list", during)
         self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
 
+    def test_a_refused_instance_whose_next_start_serves_is_silent_before_the_scope_binds(self):
+        # The served side of #111: the instance was refused for its scope and
+        # its next start will serve it. Held where the scope is derived -- before
+        # it is bound -- a write finds the instance the refused one it still is:
+        # nothing is said, counted or kept, and the start then serves as usual.
+        p = self.refused(REFUSED[0])
+        served = MagicMock()
+        held = []
+        real_derive = oracle_plugin._derive_scope
+        writes = self.writes_of_a_session(p, REFUSED[0])
+
+        def wait_here(*args, **kwargs):
+            if not held:
+                held.append(True)
+                writes()
+            return real_derive(*args, **kwargs)
+
+        with patch.object(oracle_plugin, "_derive_scope", side_effect=wait_here):
+            _, builder = _start("off", home=self.home, provider=p, pool=served,
+                                session_id=SESSION, platform="cli")
+        self.assertEqual(held, [True], "the start did not reach the place it was to be held at")
+        builder.assert_called_once()  # the start served: the pool was built
+        self.assertIs(p._pool, served)
+        self.assertFalse(p._refused)
+        self.assertNotEqual(p.health()["scope"], "refused")
+        self.assert_nothing_lost(p)
+
 
 class TestMemoryMirrorOfARefusedSession(_Case):
     """Not named in #85 or #103, and held to the same rule here: the entry is
