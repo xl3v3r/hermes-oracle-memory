@@ -2181,6 +2181,25 @@ def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[st
     return out
 
 
+def _vector_tie_break(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """#112: equal distances newest first AFTER the fetch, for the vector rows.
+
+    The approximate vector fetch orders by distance alone, so equal-distance
+    rows arrive in whatever order the index returns them. A stable sort on
+    (distance ascending, created_at descending) restores the order the exact
+    scan's ORDER BY produced, so the rest of the ranking sees what it saw
+    before whenever the fetched rows are the same. Vector rows only: a text row
+    has no distance, and the hybrid separation ranks text rows by score in
+    _fuse_legs, which already applies the same tie-break to its vector rows."""
+
+    def _ts(r: dict[str, Any]):
+        ca = r.get("created_at")
+        return ca.replace(tzinfo=None) if isinstance(ca, datetime) else datetime.min
+
+    newest_first = sorted(rows, key=_ts, reverse=True)
+    return sorted(newest_first, key=lambda r: r["dist"] if r.get("dist") is not None else float("inf"))
+
+
 _RANKING = _parse_ranking(_setting("HERMES_ORACLE_RANKING"))
 # Embedding backfill (rows written with a NULL embedding during an ONNX cooldown
 # or a transient error). Failed batches back off exponentially; a row is dropped
@@ -2713,6 +2732,10 @@ _WEIGHT_TELEMETRY = _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, 
 # oracle_sync_skills scans this host's directories and writes the shared
 # corpus: an operator action. A profile that wants it as a tool asks for it.
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
+# #112: an opt-in approximate vector fetch (FETCH APPROX FIRST) that lets the
+# optimizer use the HNSW vector index. Off unless the profile sets it on; with
+# it off every search statement is what it was before. See README.
+_APPROX_VECTOR_SEARCH = _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH"))
 # The rows the provider writes on its own, without a tool call: one per turn,
 # one per ended session, one per skill use. No search returns them (_JUNK);
 # oracle_get reads them by id, session or tag. They are stored without an
@@ -2785,6 +2808,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             "min_candidate_pool": _MIN_CANDIDATE_POOL,
             "telemetry_weight": _WEIGHT_TELEMETRY,
             "sync_skills_tool": _SYNC_SKILLS_TOOL,
+            "approx_vector_search": _APPROX_VECTOR_SEARCH,
             "add_similar_min": _ADD_SIMILAR_MIN,
             "capture": _CAPTURE,
             "optional_rules": _OPTIONAL_RULES_ON,
@@ -2799,6 +2823,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
         "min_candidate_pool": int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1)),
         "telemetry_weight": _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True),
         "sync_skills_tool": _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")),
+        "approx_vector_search": _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH")),
         "add_similar_min": _env_number("HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True),
         "capture": _parse_capture(_setting("HERMES_ORACLE_CAPTURE")),
         "optional_rules": _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULES")),
@@ -7076,8 +7101,30 @@ class OracleMemoryProvider(MemoryProvider):
             FETCH FIRST :k ROWS ONLY
         """  # nosec B608 - table and model names are sanitized at init; values are bound
 
-    def _vector_leg_sql(self, filters: str) -> str:
-        """Nearest rows to the query, embedded in the database. Binds :qv, :k."""
+    def _vector_leg_sql(self, filters: str, *, approx: bool = False) -> str:
+        """Nearest rows to the query, embedded in the database. Binds :qv, :k.
+
+        *approx* (#112, HERMES_ORACLE_APPROX_VECTOR_SEARCH, off by default):
+        order by distance alone and fetch approximately, so the optimizer can
+        use the HNSW vector index. NO_PARALLEL stays (without its hints the
+        hybrid statement gets a parallel plan, and parallel servers count
+        against the instance's session limit) and DYNAMIC_SAMPLING(4) is added
+        beside it. Equal distances are then ordered newest first after the
+        fetch in Python (_vector_tie_break), for the vector rows only. Off:
+        the exact scan with the created_at tie-break in the ORDER BY, exactly
+        as before."""
+        if approx:
+            return f"""
+            SELECT /*+ NO_PARALLEL DYNAMIC_SAMPLING(4) */ {self._SEARCH_COLUMNS},
+                   0 AS txt_score,
+                   VECTOR_DISTANCE(embedding, VECTOR_EMBEDDING({self._onnx_model} USING :qv AS DATA), COSINE) AS distance,
+                   created_at, {self._TAGS_COLUMN}
+            FROM {self._table}
+            WHERE embedding IS NOT NULL
+            {filters}
+            ORDER BY distance ASC
+            FETCH APPROX FIRST :k ROWS ONLY
+        """  # nosec B608
         return f"""
             SELECT /*+ NO_PARALLEL */ {self._SEARCH_COLUMNS},
                    0 AS txt_score,
@@ -7098,7 +7145,7 @@ class OracleMemoryProvider(MemoryProvider):
     def _build_vector_search_sql(self, query: str, fetch_k: int, tgt: str = "any", **filters: Any) -> tuple[str, dict]:
         where, binds = self._row_filters(tgt, **filters)
         binds.update({"qv": self._safe_embed_text(query), "k": fetch_k})
-        return self._vector_leg_sql(where), binds
+        return self._vector_leg_sql(where, approx=self._tune("approx_vector_search")), binds
 
     def _build_hybrid_search_sql(
         self, query: str, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any
@@ -7109,7 +7156,7 @@ class OracleMemoryProvider(MemoryProvider):
         columns = f"{self._SEARCH_COLUMNS}, txt_score, distance, created_at, tags"
         sql = f"""
             SELECT /*+ NO_PARALLEL */ {columns}
-            FROM ({self._vector_leg_sql(where)})
+            FROM ({self._vector_leg_sql(where, approx=self._tune("approx_vector_search"))})
             UNION ALL
             SELECT /*+ NO_PARALLEL */ {columns}
             FROM ({self._text_leg_sql(where)})
@@ -7578,6 +7625,12 @@ class OracleMemoryProvider(MemoryProvider):
                                     time.sleep(_51815_BACKOFF_SECS * (attempt + 1))
                                     continue
                                 raise
+                        # #112: the approximate fetch orders by distance alone;
+                        # restore (distance, created_at descending) before the
+                        # rest of the ranking sees the rows. Idempotent when the
+                        # setting is off, because the statement already ordered
+                        # them that way.
+                        rows = _vector_tie_break(rows)
                         for r in rows:
                             r.pop("dist", None)
                             if self._is_prefix_match(r.get("content"), query):
