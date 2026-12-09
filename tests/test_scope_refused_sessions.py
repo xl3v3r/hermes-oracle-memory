@@ -503,6 +503,7 @@ class TestTheScopeBound(_Case):
         said = messages(logs)
         self.assertFalse(any(SETTING in m for m in said), said)  # the line naming the no-memory list
         self.assertTrue(any("memory scope" in m for m in said), said)  # a line of its own, naming the scope
+        self.assertTrue(any("kept track of" in m for m in said), said)  # the eviction line itself
 
     def test_past_the_scope_bound_no_refused_session_is_served(self):
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
