@@ -3836,16 +3836,17 @@ class OracleMemoryProvider(MemoryProvider):
             _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
             api_session=_setting(_API_SESSION_SETTING),
         )
-        self._scope_state = (not derived.error, derived.scope)  # one value, one assignment (#97)
-        self._scope_key, self._scope_inherited = derived.key, derived.inherited
-        self._scope_ns = ""
         if derived.error:
             self._fail_closed(derived.error)
+            self._scope_key, self._scope_inherited, self._scope_ns = derived.key, derived.inherited, ""
             # Refused for its memory scope (#74): kept by its session id in the
             # separate registry, so no other provider of the process answers,
             # recalls or stores for it. The reason itself stays in _init_error.
             _scope_refusal_note(self._session_id, _SCOPE_REFUSAL)
             return
+        self._scope_state = (True, derived.scope)  # one value, one assignment (#97)
+        self._scope_key, self._scope_inherited = derived.key, derived.inherited
+        self._scope_ns = ""
         # Decided: this session is served. An earlier refusal of this
         # instance ends here and nowhere above, so an instance that is
         # refused once more never reads as an outage while that is decided.

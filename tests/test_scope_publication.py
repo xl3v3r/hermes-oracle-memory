@@ -158,7 +158,7 @@ class TestScopePublishedAsOneValue(_Home):
     def test_replay_held_during_a_refusal_window_writes_nothing(self):
         """#111 removed the skill-event reopen, but a pass in flight could still
         write a scoping-off row through the NOT-yet-retired pool while a refusal
-        is mid-_fail_closed (scope cleared, pool still open). It must not: the
+        is mid-_fail_closed (marked refused, pool still open). It must not: the
         pass reads the scope once and claims only under that scope."""
         waiting = self._waiting_without_a_scope()
         first, second = _DriverPool(), _DriverPool()
@@ -177,8 +177,9 @@ class TestScopePublishedAsOneValue(_Home):
             name="probe-refuse")
         refuser.start()
         self.assertTrue(refuse_past.wait(10), "refusal did not reach the hold point")
-        # State now: scope cleared, _refused set, but the OLD pool is still open.
-        self.assertIsNone(p._scope_id)
+        # State now: marked refused, the OLD pool still open, and the scope still
+        # the earlier start's -- _fail_closed clears it only after it retires the pool.
+        self.assertEqual(p._scope_id, "u:webui:alice")
         self.assertIsNotNone(p._pool, "precondition: pool must still be open in this window")
         go_pass.set()                                 # let the pass claim+write
         holder.join(10)
