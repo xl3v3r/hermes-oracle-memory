@@ -482,6 +482,14 @@ def _scope_refusal_known(session_id: Any) -> str:
         return _SCOPE_REFUSED_SESSIONS.get(session_id, "")
 
 
+def _scope_refusal_forget(session_id: Any) -> None:
+    """Hermes gave *session_id* to a provider that binds its memory scope:
+    the refusal of this session for its scope ends here. Counterpart of
+    _scope_refusal_note, as _no_memory_forget is of _no_memory_note."""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _SCOPE_REFUSED_SESSIONS.pop(session_id, None)
+
+
 def _no_memory_known(session_id: Any) -> str:
     """The sentence *session_id* was refused with, "" when it is not kept."""
     if not isinstance(session_id, str):
@@ -3838,6 +3846,11 @@ class OracleMemoryProvider(MemoryProvider):
         # instance ends here and nowhere above, so an instance that is
         # refused once more never reads as an outage while that is decided.
         self._refused = False
+        # The record of an earlier scope refusal of this session ends here
+        # too: it is served now, and a record must not outrank the provider
+        # that serves it. A refusal that fails again keeps its record and
+        # its place in the queue; only a served session leaves it.
+        _scope_refusal_forget(self._session_id)
         if derived.warning and _api_per_chat_warning_due():
             logger.warning("Oracle memory: %s", derived.warning)
 
