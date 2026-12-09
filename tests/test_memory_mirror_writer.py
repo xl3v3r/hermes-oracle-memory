@@ -148,6 +148,7 @@ class TestSameStatementsOnTheWriterThread(unittest.TestCase):
         self.assertEqual(_steps(p), ["insert"])
         kw = p.log[0][1]
         self.assertTrue(MD_ID.fullmatch(kw.pop("memory_id")))
+        self.assertIsNone(kw.pop("scope"))  # the unit carries the scope it was queued under; None here
         self.assertEqual(kw, {
             "session_id": "sess-1", "role": "fact", "content": "likes tea", "target": "user",
             "metadata": {"tool_name": "memory", "kind": "builtin", "host": "host-a"},

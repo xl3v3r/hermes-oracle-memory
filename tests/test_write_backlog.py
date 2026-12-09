@@ -294,8 +294,11 @@ class TestRowIsKept(_Home):
         # The writer does not pass it to an ordinary insert.
         p._write_item_with_retry(item)
         self.assertNotIn(oracle_plugin._CAPTURED_KEY, p._insert.call_args.kwargs)
+        # The row also carries the scope it was queued under (None here: scoping
+        # off), and the writer passes it to the insert as scope=.
         self.assertEqual(set(p._insert.call_args.kwargs),
-                         {"memory_id", "session_id", "role", "content", "target", "metadata", "embed"})
+                         {"memory_id", "session_id", "role", "content", "target", "metadata", "embed", "scope"})
+        self.assertIsNone(p._insert.call_args.kwargs["scope"])
 
     def test_the_same_row_kept_twice_is_one_row(self):
         p = self.provider()
