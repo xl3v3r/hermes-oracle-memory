@@ -113,6 +113,11 @@ _SCOPE_WRITE = "scope_id = :scope"
 # Platforms where the caller is the operator of this machine.
 _SCOPE_LOCAL_PLATFORMS = frozenset({"cli", "tui", "cron", "local", "curator"})
 _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
+# Sentinel for "no scope argument given": distinct from None, which is the
+# scoping-off scope. _insert/_insert_rows/_insert_sql/_insert_binds resolve it
+# to the provider's live _scope_id; a replayed row passes its own captured
+# scope so it is written back under the scope it was kept under (#97).
+_UNSET = object()
 # Per-user scope for API-server sessions (#43). On Hermes 0.23.3+ an API-server
 # session reaches initialize() with the session ROUTE as its gateway session
 # key ("agent:<agent>:api_server:dm:<session id>"), not the value of the
@@ -3420,11 +3425,11 @@ class OracleMemoryProvider(MemoryProvider):
         self._backlog_idle = threading.Event()
         self._backlog_idle.set()
         self._backlog_reported: set[str] = set()  # store troubles already stated
-        # Memory scope, bound in initialize(). None = HERMES_ORACLE_SCOPE_MODE=off.
-        self._scope_id: str | None = None
-        # True once initialize() derived a scope without an error. A provider
-        # that failed closed has no scope to keep a row under (#63).
-        self._scope_bound = False
+        # Memory scope, bound in initialize(): ONE immutable value published in
+        # ONE assignment so a reader sees the bound flag and the scope together
+        # (#97). (bound, scope_id); scope_id None with bound True is
+        # HERMES_ORACLE_SCOPE_MODE=off. _scope_id/_scope_bound are views over it.
+        self._scope_state: tuple[bool, str | None] = (False, None)
         self._scope_key = ""  # the caller's session key the scope came from
         self._scope_inherited = False  # taken from the parent of a forked agent
         self._scope_ns: Any = ""
@@ -3729,9 +3734,9 @@ class OracleMemoryProvider(MemoryProvider):
             _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
             api_session=_setting(_API_SESSION_SETTING),
         )
-        self._scope_id, self._scope_key, self._scope_inherited = derived.scope, derived.key, derived.inherited
+        self._scope_state = (not derived.error, derived.scope)  # one value, one assignment (#97)
+        self._scope_key, self._scope_inherited = derived.key, derived.inherited
         self._scope_ns = ""
-        self._scope_bound = not derived.error
         if derived.error:
             self._fail_closed(derived.error)
             return
@@ -3814,7 +3819,7 @@ class OracleMemoryProvider(MemoryProvider):
             old_ref, self._pool_ref = self._pool_ref, None
             self._initialized = False
             self._pool_fingerprint = ""
-        self._scope_bound = False
+        self._scope_state = (False, None)  # one value, one assignment (#97)
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
@@ -3833,8 +3838,8 @@ class OracleMemoryProvider(MemoryProvider):
         is an ERROR for every session, as an invalid scope mode is. A session
         refused through its parent (*own* is False) logs nothing: the line of
         the parent's platform is the report."""
-        self._scope_id, self._scope_key, self._scope_inherited, self._scope_ns = None, "", False, ""
-        self._fail_closed(refusal, log=False)
+        self._scope_key, self._scope_inherited, self._scope_ns = "", False, ""
+        self._fail_closed(refusal, log=False)  # publishes (False, None) as one value (#97)
         _no_memory_note(self._session_id, refusal)
         if invalid:
             logger.error("Oracle memory: %s", refusal)
@@ -3842,6 +3847,27 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning("Oracle memory: %s This is logged once per process for this platform.", refusal)
 
     # -- scope ---------------------------------------------------------------
+    # The bound flag and the scope are ONE published value (#97): initialize()
+    # and _fail_closed assign _scope_state in a single step, and a reader that
+    # needs both reads it once into a local. _scope_id and _scope_bound stay
+    # readable and writable as views over it, so the many single-site readers
+    # and the tests that set them directly are unchanged.
+    @property
+    def _scope_id(self) -> str | None:
+        return self._scope_state[1]
+
+    @_scope_id.setter
+    def _scope_id(self, value: str | None) -> None:
+        self._scope_state = (self._scope_state[0], value)
+
+    @property
+    def _scope_bound(self) -> bool:
+        return self._scope_state[0]
+
+    @_scope_bound.setter
+    def _scope_bound(self, value: bool) -> None:
+        self._scope_state = (value, self._scope_state[1])
+
     def _user_scoped(self) -> bool:
         """True for a session bound to one user (not off, not the operator)."""
         return self._scope_id is not None and self._scope_id != _SCOPE_GLOBAL
@@ -5206,7 +5232,8 @@ class OracleMemoryProvider(MemoryProvider):
         reason = ""
         evicted: list[dict[str, Any]] = []
         try:
-            if not self._backlog_scope_known():
+            state = self._scope_state  # read once: bound flag and scope together (#97)
+            if not state[0]:
                 raise _BacklogUnavailable("no memory scope")
             store = self._backlog_store()
             if store is None:
@@ -5224,7 +5251,7 @@ class OracleMemoryProvider(MemoryProvider):
                 "target": item.get("target"),
                 "metadata": json.dumps(metadata),
                 "content": item.get("content"),
-                "scope_id": self._scope_id,
+                "scope_id": state[1],
                 "embed": bool(item.get("embed", True)),
                 "captured_at": float(captured) if type(captured) in (int, float) else now,
                 "kept_at": now,
@@ -5339,14 +5366,15 @@ class OracleMemoryProvider(MemoryProvider):
         after _BACKLOG_PASS_FAILURES rows in a row that the database refused.
         A row is removed from the store only after its insert committed, or
         after the table was found to hold its id."""
-        if self._pool is None or self._write_stop.is_set() or not self._backlog_scope_known():
+        state = self._scope_state  # read once: bound flag and scope together (#97)
+        if self._pool is None or self._write_stop.is_set() or not state[0]:
             return False
         store = self._backlog_store()
         if store is None or not store.exists():
             self._backlog_pending = False
             return False
         owner = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
-        rows = store.claim(self._scope_id, owner, _BACKLOG_PASS_ROWS)
+        rows = store.claim(state[1], owner, _BACKLOG_PASS_ROWS)
         if not rows:
             self._backlog_settle(store)
             return False
@@ -5434,6 +5462,7 @@ class OracleMemoryProvider(MemoryProvider):
                 content=row["content"], target=row["target"], metadata=json.loads(row["metadata"] or "{}"),
                 embed=bool(row["embed"]), agent_id=row["agent_id"],
                 age_secs=max(0.0, time.time() - float(row["captured_at"])),
+                scope=row.get("scope_id"),  # written back under the scope it was kept under (#97)
             )
             return "written_again", ""
         except Exception as e:
@@ -5893,7 +5922,7 @@ class OracleMemoryProvider(MemoryProvider):
     )
     _INSERT_ROW_COLUMNS = ", turn_index, chunk_index, turn_id, conv_ref"
 
-    def _insert_sql(self, *, embed: bool, row_columns: bool, aged: bool = False) -> str:
+    def _insert_sql(self, *, embed: bool, row_columns: bool, aged: bool = False, scope: Any = _UNSET) -> str:
         """The INSERT for one row shape.
 
         embed: the database computes the embedding from a bound text;
@@ -5917,7 +5946,8 @@ class OracleMemoryProvider(MemoryProvider):
         if row_columns:
             columns += self._INSERT_ROW_COLUMNS
             values += [bind() for _ in range(4)]
-        if self._scope_id is not None:
+        eff_scope = self._scope_id if scope is _UNSET else scope
+        if eff_scope is not None:
             # Last column, last bind (see _insert_binds).
             columns += ", scope_id"
             values.append(bind())
@@ -5926,7 +5956,7 @@ class OracleMemoryProvider(MemoryProvider):
             f"VALUES ({', '.join(values)})"
         )
 
-    def _insert_binds(self, row: dict[str, Any], *, embed_chars: int | None, row_columns: bool) -> tuple[Any, ...]:
+    def _insert_binds(self, row: dict[str, Any], *, embed_chars: int | None, row_columns: bool, scope: Any = _UNSET) -> tuple[Any, ...]:
         """The bind tuple for _insert_sql. *embed_chars* is how much of the
         content goes to the embedding model; None is the NULL-embedding shape.
         A kept row written again (#63) names its own agent ("agent_id") and
@@ -5948,13 +5978,14 @@ class OracleMemoryProvider(MemoryProvider):
             binds.append(self._onnx_model)
         if row_columns:
             binds += [row.get("turn_index"), row.get("chunk_index"), row.get("turn_id"), row.get("conv_ref")]
-        if self._scope_id is not None:
-            binds.append(self._scope_id)
+        eff_scope = self._scope_id if scope is _UNSET else scope
+        if eff_scope is not None:
+            binds.append(eff_scope)
         return tuple(binds)
 
     def _insert_rows(
         self, rows: list[dict[str, Any]], run: Any, *, what: str, row_columns: bool, raise_duplicate: bool,
-        aged: bool = False,
+        aged: bool = False, scope: Any = _UNSET,
     ) -> list[tuple[str, str]]:
         """Write *rows* through *run(sql, binds_list)*, embedding in the database.
 
@@ -5967,10 +5998,10 @@ class OracleMemoryProvider(MemoryProvider):
         not lost. Anything else is raised. _TxAborted always propagates."""
 
         def binds(embed_chars: int | None) -> list[tuple[Any, ...]]:
-            return [self._insert_binds(r, embed_chars=embed_chars, row_columns=row_columns) for r in rows]
+            return [self._insert_binds(r, embed_chars=embed_chars, row_columns=row_columns, scope=scope) for r in rows]
 
         def insert_null() -> list[tuple[str, str]]:
-            run(self._insert_sql(embed=False, row_columns=row_columns, aged=aged), binds(None))
+            run(self._insert_sql(embed=False, row_columns=row_columns, aged=aged, scope=scope), binds(None))
             return [(str(r["memory_id"]), str(r["content"])) for r in rows if r.get("memory_id") and r.get("content")]
 
         if not self._onnx_model:
@@ -5983,7 +6014,7 @@ class OracleMemoryProvider(MemoryProvider):
             logger.info("ONNX in cooldown; writing %d row(s) with NULL embeddings and queueing backfill", len(rows))
             return insert_null()
 
-        sql = self._insert_sql(embed=True, row_columns=row_columns, aged=aged)
+        sql = self._insert_sql(embed=True, row_columns=row_columns, aged=aged, scope=scope)
         try:
             run(sql, binds(_EMBED_TEXT_CHARS))
             return []
@@ -6064,6 +6095,7 @@ class OracleMemoryProvider(MemoryProvider):
         agent_id: str | None = None,
         age_secs: float | None = None,
         tx_conn: Any = None,
+        scope: Any = _UNSET,
     ) -> list[tuple[str, str]] | None:
         """Insert one row and commit. A duplicate memory_id raises the
         database error (ORA-00001) unchanged; a memory_id longer than the
@@ -6114,12 +6146,12 @@ class OracleMemoryProvider(MemoryProvider):
             row["age_secs"] = age_secs
         if not embed:
             run(
-                self._insert_sql(embed=False, row_columns=False, aged=aged),
-                [self._insert_binds(row, embed_chars=None, row_columns=False)],
+                self._insert_sql(embed=False, row_columns=False, aged=aged, scope=scope),
+                [self._insert_binds(row, embed_chars=None, row_columns=False, scope=scope)],
             )
             return
         pending = self._insert_rows(
-            [row], run, what="insert", row_columns=False, raise_duplicate=True, aged=aged,
+            [row], run, what="insert", row_columns=False, raise_duplicate=True, aged=aged, scope=scope,
         )
         if tx_conn is not None:
             return pending
