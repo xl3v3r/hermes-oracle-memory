@@ -10069,6 +10069,23 @@ class OracleMemoryProvider(MemoryProvider):
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         self._write_stop.set()
+        # #108: rows queued while no writer ever started would be lost here in
+        # silence. Try once more to start the writer, within the join budget of
+        # step 1 below, so shutdown does not wait longer than it can today: a
+        # writer that starts drains the queue through the normal path, and its
+        # rows get the normal success, failure and loss handling. (_ensure_write_
+        # worker starts no second writer when one is already running.) A pool
+        # whose reference was already released (#28) is not used; its rows are
+        # reported below instead.
+        if (
+            not self._write_queue.empty()
+            and self._pool is not None
+            and not (self._pool_ref is not None and self._pool_ref.shared.retired)
+        ):
+            try:
+                self._ensure_write_worker()
+            except Exception:
+                pass  # the rows left behind are reported below
         busy: list[threading.Thread] = []
         # 1. The turn writer feeds the backfill queue, so it goes first.
         wt = self._write_worker
@@ -10076,6 +10093,10 @@ class OracleMemoryProvider(MemoryProvider):
             wt.join(timeout=30.0)
             if wt.is_alive():
                 busy.append(wt)
+        # #108: whatever is still queued with no writer to drain it is lost: one
+        # WARNING per row (kind, memory_id, session; never content) and one count
+        # each, recorded before the summary below states them.
+        self._report_rows_left_queued()
         # 2. Skill-lifecycle writers (DELETE + re-INSERT of a skill, one
         # transaction; they queue backfills after their commit).
         # _write_stop is already set, so _start_sync_thread() refuses new ones and
@@ -10122,6 +10143,40 @@ class OracleMemoryProvider(MemoryProvider):
             pool, self._pool = self._pool, None
             ref, self._pool_ref = self._pool_ref, None
         _release_pool_ref(pool, ref, "shutdown")
+
+    def _report_rows_left_queued(self) -> None:
+        """#108: report and count the rows still queued when shutdown finds no
+        writer to drain them. One WARNING per row with its kind, memory_id and
+        session -- never its content -- and one write_drops["background"] count
+        each: a row that was never written lands in the counter a row the
+        provider could not deliver lands in everywhere else (#40/#42, and a
+        mirror without a pool in #64); write_failures is for a row whose insert
+        raised after the retry ladder, which never happened here. A live writer
+        -- even one still busy past its join budget -- is left to drain the queue
+        through the normal path, so its rows are not reported here. Never raises
+        into shutdown()."""
+        if self._write_worker is not None and self._write_worker.is_alive():
+            return
+        while True:
+            try:
+                item = self._write_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._write_queue.task_done()
+            mirror = item.get("mirror")
+            if mirror is not None:
+                logger.warning(
+                    "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s memory_id=%s session=%s",
+                    "writer never started", mirror.get("action"), mirror.get("target"),
+                    (mirror.get("insert") or {}).get("memory_id") or "-", mirror.get("session_id") or "-",
+                )
+            else:
+                kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                logger.warning(
+                    "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
+                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", "no",
+                )
+            self._record_drop("background")
 
     def _finish_shutdown_when_idle(self, threads: list[threading.Thread], pool: Any) -> None:
         """Deferred end of a busy shutdown(): wait for the busy workers (bounded
