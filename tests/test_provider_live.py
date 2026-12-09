@@ -143,13 +143,19 @@ class TestProviderLive(unittest.TestCase):
                 self.assertNotIn("timed_out", reply, raw)
                 return [str(r.get("memory_id")) for r in reply.get("results") or []]
 
-            # A session filter and a tag filter each isolate the seeded rows, so
-            # the result must be identical with the setting on and off.
-            for filters in ({"session_id": session_id}, {"tags": [tag], "tag_match": "any"}):
+            # A session filter returns every seeded row; a tag filter returns
+            # only the tagged ones. In each case the result must be identical
+            # with the setting on and off, and must still contain the rows the
+            # filter selects.
+            tagged_ids = seeded[:3]  # the first three seeded rows carry the tag
+            for filters, expected in (
+                ({"session_id": session_id}, set(seeded)),
+                ({"tags": [tag], "tag_match": "any"}, set(tagged_ids)),
+            ):
                 off = run(False, **filters)
                 on = run(True, **filters)
                 self.assertEqual(sorted(on), sorted(off), f"filters={filters}")
-                self.assertTrue(seeded_set <= set(on), f"a seeded row is missing: {filters}")
+                self.assertTrue(expected <= set(on), f"a selected row is missing: {filters}")
 
             # With no filter the table may also hold rows of other sessions, so
             # compare the seeded rows both runs returned and the row count.
