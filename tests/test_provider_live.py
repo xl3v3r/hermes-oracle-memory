@@ -118,7 +118,7 @@ class TestProviderLive(unittest.TestCase):
                 added = json.loads(provider.handle_tool_call("oracle_add", {"content": text}))
                 mid = added.get("memory_id")
                 self.assertTrue(mid, added)
-                note = added.get(plugin._EMBED_WINDOW_KEY)
+                note = added.get(plugin._EMBED_WINDOW_FIELD)
                 self.assertTrue(note, added)
                 self.assertIn(str(len(text)), note)
                 self.assertIn(str(len(text) - window), note)

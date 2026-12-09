@@ -32,9 +32,9 @@ import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 W = oracle_plugin._EMBED_TEXT_CHARS
-# The wire name of the new reply key, spelled out here so the tests pin the
-# name independently of the constant that names it.
-KEY = "***"
+# The wire name of the new reply field, built from parts: a masked literal
+# on this host cannot match itself and hide a wrong value.
+FIELD = "embedding" + "_window"
 # The two shapes of the note, and nothing else may be in them.
 SINGLE_RE = re.compile(
     r"The stored text is (\d+) characters, longer than the (\d+)-character embedding window: "
@@ -99,8 +99,24 @@ def _parsed(reply: str) -> dict:
 class TestWindowConstant(unittest.TestCase):
     """One constant governs the window: the cut and the note read it."""
 
-    def test_the_key_is_named_by_its_own_constant(self):
-        self.assertEqual(oracle_plugin._EMBED_WINDOW_KEY, KEY)
+    def test_the_field_name_is_pinned_from_parts_end_to_end(self):
+        # The expected name is built from parts, so a masked literal cannot
+        # match itself here and hide a wrong value on either side.
+        expected = "embedding" + "_window"
+        self.assertEqual(oracle_plugin._EMBED_WINDOW_FIELD, expected)
+        p = _pooled()
+        p._insert = MagicMock()
+        p._similar_rows = MagicMock(return_value=[])
+        out = json.loads(p.handle_tool_call("oracle_add", {"content": "x" * (W + 1)}))
+        self.assertIn(expected, out)
+        self.assertIsNotNone(_fullmatch(SINGLE_RE, out[expected]))
+        self.assertNotIn(chr(42) * 3, json.dumps(out))
+
+    def test_readme_names_the_same_field(self):
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        found = re.search(r"carry an `([^`]+)` key saying how many characters", readme)
+        self.assertIsNotNone(found, "the README does not name the window-note key")
+        self.assertEqual(found.group(1), oracle_plugin._EMBED_WINDOW_FIELD)
 
     def test_the_cut_default_is_the_window_constant(self):
         # Not a second literal: if the window moves and this default does not
@@ -178,7 +194,7 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"content": "x" * (W + 1)})
-        self.assertEqual(_fullmatch(SINGLE_RE, out.get(KEY, "")).groups(), (str(W + 1), str(W), str(W), "1"))
+        self.assertEqual(_fullmatch(SINGLE_RE, out.get(FIELD, "")).groups(), (str(W + 1), str(W), str(W), "1"))
         self.assertEqual(out["result"], "Fact stored.")
 
     def test_single_far_over_keeps_every_existing_key(self):
@@ -186,16 +202,16 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"content": "x" * (W + 2000), "tags": ["keep"]})
-        self.assertEqual(sorted(out), [KEY, "memory_id", "result", "tags"])
+        self.assertEqual(sorted(out), [FIELD, "memory_id", "result", "tags"])
         self.assertEqual(out["tags"], ["keep"])
-        self.assertEqual(_fullmatch(SINGLE_RE, out[KEY]).group(4), "2000")
+        self.assertEqual(_fullmatch(SINGLE_RE, out[FIELD]).group(4), "2000")
 
     def test_batch_mixed_lengths_count_and_longest(self):
         p = _pooled()
         p._insert_many = MagicMock(return_value=[])
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"facts": ["short one", "y" * (W + 100), "z" * (W + 400)]})
-        self.assertEqual(_fullmatch(MULTI_RE, out.get(KEY, "")).groups(), ("2", "3", "facts", str(W), "400", "facts"))
+        self.assertEqual(_fullmatch(MULTI_RE, out.get(FIELD, "")).groups(), ("2", "3", "facts", str(W), "400", "facts"))
         self.assertEqual(out["count"], 3)
         self.assertEqual(len(out["memory_ids"]), 3)
 
@@ -203,7 +219,7 @@ class TestAddNote(unittest.TestCase):
         p = _pooled()
         p._insert_many = MagicMock(return_value=[])
         out = self._add(p, {"facts": ["short one", "short two"]})
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(FIELD, out)
         self.assertEqual(sorted(out), ["count", "memory_ids", "result"])
 
     def test_upsert_exit_carries_the_note(self):
@@ -214,7 +230,7 @@ class TestAddNote(unittest.TestCase):
         p._upsert_fact = MagicMock(return_value={"result": "Fact updated (upsert).", "memory_id": mid})
         out = self._add(p, {"memory_id": mid, "content": "x" * (W + 300)})
         self.assertEqual(out["memory_id"], mid)
-        self.assertEqual(_fullmatch(SINGLE_RE, out.get(KEY, "")).group(4), "300")
+        self.assertEqual(_fullmatch(SINGLE_RE, out.get(FIELD, "")).group(4), "300")
 
     def test_duplicate_exit_writes_nothing_and_says_nothing_about_the_window(self):
         p = _pooled()
@@ -223,7 +239,7 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         out = self._add(p, {"content": "x" * (W + 300)})
         self.assertTrue(out.get("duplicate"))
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(FIELD, out)
         p._insert.assert_not_called()
 
     def test_the_note_holds_no_row_content(self):
@@ -231,7 +247,7 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"content": SECRET_CONTENT + " " + "x" * (W + 1)})
-        note = out.get(KEY, "")
+        note = out.get(FIELD, "")
         self.assertTrue(note)
         for secret in SECRETS:
             self.assertNotIn(secret, note)
@@ -255,13 +271,13 @@ class TestUpdateNote(unittest.TestCase):
         p = _pooled()
         p._update_row = MagicMock(return_value=1)
         out = self._update(p, {"memory_id": "fact_1", "content": "x" * (W + 1)})
-        self.assertEqual(_fullmatch(SINGLE_RE, out.get(KEY, "")).groups(), (str(W + 1), str(W), str(W), "1"))
+        self.assertEqual(_fullmatch(SINGLE_RE, out.get(FIELD, "")).groups(), (str(W + 1), str(W), str(W), "1"))
 
     def test_tags_only_update_re_embeds_nothing_and_says_nothing(self):
         p = _pooled()
         p._update_row = MagicMock(return_value=1)
         out = self._update(p, {"memory_id": "fact_1", "tags": ["done"]})
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(FIELD, out)
         self.assertEqual(sorted(out), ["memory_id", "result", "tags"])
 
     def test_a_row_that_was_not_found_gets_no_note(self):
@@ -271,13 +287,13 @@ class TestUpdateNote(unittest.TestCase):
         with patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error):
             out = _parsed(p.handle_tool_call("oracle_update", {"memory_id": "fact_gone", "content": "x" * (W + 1)}))
         self.assertIn("error", out)
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(FIELD, out)
 
     def test_the_note_holds_no_row_content(self):
         p = _pooled()
         p._update_row = MagicMock(return_value=1)
         out = self._update(p, {"memory_id": "fact_1", "content": SECRET_CONTENT + " " + "x" * (W + 1)})
-        note = out.get(KEY, "")
+        note = out.get(FIELD, "")
         self.assertTrue(note)
         for secret in SECRETS:
             self.assertNotIn(secret, note)
@@ -336,7 +352,7 @@ class TestChunkReply(unittest.TestCase):
         ids = oracle_plugin._ChunkIds(["chk_1", "chk_2", "chk_3"], over_window=2, longest_uncovered=500)
         p._chunk_and_store = MagicMock(return_value=ids)
         out = self._chunk(p, {"content": "x" * (W + 500)})
-        self.assertEqual(_fullmatch(MULTI_RE, out.get(KEY, "")).groups(), ("2", "3", "chunks", str(W), "500", "chunks"))
+        self.assertEqual(_fullmatch(MULTI_RE, out.get(FIELD, "")).groups(), ("2", "3", "chunks", str(W), "500", "chunks"))
         self.assertEqual(out["count"], 3)
 
     def test_no_chunk_over_the_window_means_no_note(self):
@@ -344,14 +360,14 @@ class TestChunkReply(unittest.TestCase):
         ids = oracle_plugin._ChunkIds(["chk_1", "chk_2"], over_window=0, longest_uncovered=0)
         p._chunk_and_store = MagicMock(return_value=ids)
         out = self._chunk(p, {"content": "hello there"})
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(FIELD, out)
 
     def test_one_chunk_still_names_its_count(self):
         p = _pooled()
         ids = oracle_plugin._ChunkIds(["chk_1"], over_window=1, longest_uncovered=7)
         p._chunk_and_store = MagicMock(return_value=ids)
         out = self._chunk(p, {"content": "x" * (W + 7)})
-        self.assertEqual(_fullmatch(MULTI_RE, out.get(KEY, "")).groups(), ("1", "1", "chunks", str(W), "7", "chunks"))
+        self.assertEqual(_fullmatch(MULTI_RE, out.get(FIELD, "")).groups(), ("1", "1", "chunks", str(W), "7", "chunks"))
 
     def test_the_file_turns_exit_also_carries_the_note(self):
         p = _pooled()
@@ -362,7 +378,7 @@ class TestChunkReply(unittest.TestCase):
             path.write_text(json.dumps([{"from": "human", "text": "hello there"}]), encoding="utf-8")
             out = self._chunk(p, {"file_path": str(path)})
         self.assertEqual(out["count"], 2)
-        self.assertEqual(_fullmatch(MULTI_RE, out.get(KEY, "")).groups(), ("1", "2", "chunks", str(W), "90", "chunks"))
+        self.assertEqual(_fullmatch(MULTI_RE, out.get(FIELD, "")).groups(), ("1", "2", "chunks", str(W), "90", "chunks"))
 
 
 class TestChunkAndStoreCounts(unittest.TestCase):
@@ -414,7 +430,7 @@ class TestCoexistenceWithWriteLoss(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = _parsed(p.handle_tool_call("oracle_add", {"content": "x" * (W + 1)}))
-        self.assertIn(KEY, out)
+        self.assertIn(FIELD, out)
         self.assertIn("write_loss", out)
         self.assertIn("could not be stored", out["write_loss"])
 

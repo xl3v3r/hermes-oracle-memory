@@ -3674,7 +3674,7 @@ def _load_module_from_path(name: str, path: Path):
 # embedding window. The window named in the note is _EMBED_TEXT_CHARS, the
 # same constant _safe_embed_text cuts with, so the note and the cut cannot
 # drift apart.
-_EMBED_WINDOW_KEY = "***"
+_EMBED_WINDOW_FIELD = "embedding_window"
 
 
 def _embed_window_note(over: int, total: int, longest_uncovered: int, noun: str, *, count_only: bool = False) -> str:
@@ -9641,7 +9641,7 @@ class OracleMemoryProvider(MemoryProvider):
                 out["similar"] = similar
             note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
             if note:
-                out[_EMBED_WINDOW_KEY] = note
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
 
         if len(facts_to_add) == 1:
@@ -9673,7 +9673,7 @@ class OracleMemoryProvider(MemoryProvider):
                 out["similar"] = similar
             note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
             if note:
-                out[_EMBED_WINDOW_KEY] = note
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
         else:
             # One array insert, committed once: either every fact is
@@ -9699,7 +9699,7 @@ class OracleMemoryProvider(MemoryProvider):
                 out["tags"] = add_tags
             note = _embed_window_note_for_lengths([len(f) for f in facts_to_add], "facts")
             if note:
-                out[_EMBED_WINDOW_KEY] = note
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
 
     def _tool_update(self, args: dict[str, Any]) -> str:
@@ -9729,7 +9729,7 @@ class OracleMemoryProvider(MemoryProvider):
         # all of it (#113). A tags-only update stores no text and says nothing.
         note = _embed_window_note_for_lengths([len(content)], "facts")
         if note:
-            upd_out[_EMBED_WINDOW_KEY] = note
+            upd_out[_EMBED_WINDOW_FIELD] = note
         return json.dumps(upd_out)
 
     def _tool_get(self, args: dict[str, Any]) -> str:
@@ -9905,7 +9905,7 @@ class OracleMemoryProvider(MemoryProvider):
                     out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
                     note = _chunk_window_note(ids)
                     if note:
-                        out[_EMBED_WINDOW_KEY] = note
+                        out[_EMBED_WINDOW_FIELD] = note
                     return json.dumps(out)
 
                 extracted_text = "\n\n".join(t["text"] for t in structured_turns)
@@ -9923,7 +9923,7 @@ class OracleMemoryProvider(MemoryProvider):
         out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
         note = _chunk_window_note(ids)
         if note:
-            out[_EMBED_WINDOW_KEY] = note
+            out[_EMBED_WINDOW_FIELD] = note
         return json.dumps(out)
 
     def _tool_sync_skills(self, args: dict[str, Any]) -> str:
