@@ -129,7 +129,7 @@ class TestLifecycleScheduling(unittest.TestCase):
         entered = threading.Event()
         calls = []
 
-        def slow_ingest(name, roots, host_id):
+        def slow_ingest(name, roots, host_id, sessions=()):
             calls.append(name)
             entered.set()
             if len(calls) == 1:
@@ -157,7 +157,7 @@ class TestLifecycleScheduling(unittest.TestCase):
         entered = threading.Event()
         ops = []
 
-        def ingest(name, roots, host_id):
+        def ingest(name, roots, host_id, sessions=()):
             ops.append("ingest")
             entered.set()
             if len(ops) == 1:
@@ -167,7 +167,7 @@ class TestLifecycleScheduling(unittest.TestCase):
                 patch("pathlib.Path.home", return_value=Path(td)), \
                 patch.dict(sys.modules, {"hermes_constants": None}), \
                 patch.object(p, "_skill_ingest_once", side_effect=ingest), \
-                patch.object(p, "_skill_archive_once", side_effect=lambda n, r, h: ops.append("archive")):
+                patch.object(p, "_skill_archive_once", side_effect=lambda n, r, h, s=(): ops.append("archive")):
             p.on_skill_lifecycle("patched", "sk")
             self.assertTrue(entered.wait(5))
             p.on_skill_lifecycle("patched", "sk")
@@ -183,7 +183,7 @@ class TestLifecycleScheduling(unittest.TestCase):
         entered = threading.Event()
         calls = []
 
-        def ingest(name, roots, host_id):
+        def ingest(name, roots, host_id, sessions=()):
             calls.append(name)
             entered.set()
             gate.wait(5)

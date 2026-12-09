@@ -147,7 +147,7 @@ class TestLifecycleWriteRetry(unittest.TestCase):
         p, _, _ = _provider()
         calls = []
 
-        def flaky(name, roots, host):
+        def flaky(name, roots, host, sessions=()):
             calls.append((name, host))
             if len(calls) <= 2:
                 raise RuntimeError(DEADLOCK)
@@ -255,7 +255,7 @@ class TestLifecycleWriteRetry(unittest.TestCase):
         p._write_stop = oracle_plugin.threading.Event()
         calls = []
 
-        def flaky(name, roots, host):
+        def flaky(name, roots, host, sessions=()):
             calls.append(host)
             if len(calls) == 1:
                 raise RuntimeError(DEADLOCK)

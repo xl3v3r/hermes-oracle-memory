@@ -180,6 +180,11 @@ class _Home(unittest.TestCase):
         self.home.mkdir()
         self._providers = []
         self.addCleanup(self._stop_all)
+        # The refused-session registries are process state: one test's refusal
+        # must not decide another test's write. Reset before and after, as the
+        # other test files do.
+        oracle_plugin._reset_no_memory_state()
+        self.addCleanup(oracle_plugin._reset_no_memory_state)
 
     def _stop_all(self):
         for p in self._providers:
