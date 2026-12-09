@@ -252,7 +252,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
                     patch.dict(sys.modules, {"hermes_constants": None}), \
                     patch.dict(os.environ, _clean_env(HOSTNAME="testhost", HERMES_HOME=str(prof)), clear=True), \
                     patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]), \
-                    patch.object(p, "_skill_ingest_once", side_effect=lambda n, r, h: seen.append(h)):
+                    patch.object(p, "_skill_ingest_once", side_effect=lambda n, r, h, s=(): seen.append(h)):
                 p.on_skill_lifecycle("edited", "sk")
         self.assertEqual(seen, ["testhost-work"])
 
@@ -264,7 +264,7 @@ class TestIsolatedLifecycle(unittest.TestCase):
         gate, entered = threading.Event(), threading.Event()
         calls = []
 
-        def slow(name, roots, host_id):
+        def slow(name, roots, host_id, sessions=()):
             calls.append(host_id)
             entered.set()
             if len(calls) == 1:

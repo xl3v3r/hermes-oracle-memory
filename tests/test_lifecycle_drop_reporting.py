@@ -199,7 +199,7 @@ class TestCoalescedEventOfAStoppedProvider(_LiveSetCase):
         b, _, _ = _live_provider("sess-B")
         writing, release = threading.Event(), threading.Event()
 
-        def busy(name, roots, host_id):
+        def busy(name, roots, host_id, sessions=()):
             writing.set()
             release.wait(10)
 

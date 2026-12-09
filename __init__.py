@@ -345,6 +345,13 @@ _NO_MEMORY_SESSIONS: "OrderedDict[str, str]" = OrderedDict()
 _NO_MEMORY_SERVED: "OrderedDict[str, None]" = OrderedDict()
 _NO_MEMORY_SESSIONS_LOCK = threading.Lock()
 _NO_MEMORY_FORGOT = False
+# The parents learned refusals came through: session id -> the parent id it was
+# announced under. A refusal recorded through a refused parent is the one an
+# announcement can undo (_no_memory_learn, _no_memory_undo); a refusal recorded
+# at a session's own start, for its own platform or for its scope leaves no
+# record here, and nothing undoes it. Bounded like _NO_MEMORY_SESSIONS: an id
+# dropped from it is simply never undone.
+_NO_MEMORY_PARENTS: "OrderedDict[str, str]" = OrderedDict()
 # Lines that are logged once per process, by their key.
 _NO_MEMORY_LOGGED: set[Any] = set()
 # The ids of the sessions refused for their memory scope (#74/#100), each with
@@ -370,6 +377,7 @@ def _reset_no_memory_state() -> None:
         _NO_MEMORY_SERVED.clear()
         _NO_MEMORY_LOGGED.clear()
         _NO_MEMORY_FORGOT = False
+        _NO_MEMORY_PARENTS.clear()
         _SCOPE_REFUSED_SESSIONS.clear()
         _SCOPE_REFUSAL_FORGOT = False
 
@@ -445,6 +453,64 @@ def _no_memory_forget(session_id: Any) -> None:
         _NO_MEMORY_SESSIONS.pop(session_id, None)
 
 
+def _no_memory_remember_parent(session_id: Any, parent_id: Any) -> None:
+    """Record that *session_id*'s learned refusal came through *parent_id*: the
+    one thing a later announcement can undo (_no_memory_learn)."""
+    if not isinstance(session_id, str) or not session_id:
+        return
+    if not isinstance(parent_id, str) or not parent_id:
+        return
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_PARENTS[session_id] = parent_id
+        while len(_NO_MEMORY_PARENTS) > _NO_MEMORY_SESSIONS_MAX:
+            _NO_MEMORY_PARENTS.popitem(last=False)
+
+
+def _no_memory_forget_parent(session_id: Any) -> None:
+    """Drop the record that *session_id*'s refusal came through a parent: the
+    refusal being kept now did not come through a refused parent, and nothing
+    is undone from a record that is not there."""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_PARENTS.pop(session_id, None)
+
+
+def _no_memory_undo(session_id: Any) -> None:
+    """Take *session_id* off the refused list, and with it the record that its
+    learned refusal came through a parent. This is the only undo: a session
+    refused at its own start, for its own platform or for its scope is never
+    undone by it; an announcement about another session undoes nothing; an
+    announcement without a parent, or with a parent that is merely unknown,
+    undoes nothing; past the bound of the registry nothing is undone. A
+    provider that was stopped stays stopped until Hermes starts it again: the
+    undo only takes the id off the list."""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _NO_MEMORY_SESSIONS.pop(session_id, None)
+        _NO_MEMORY_PARENTS.pop(session_id, None)
+
+
+def _undo_learned_refusal(session_id: Any, parent_id: Any, by_platform: str, sc: str) -> bool:
+    """True when this announcement undoes a learned refusal of *session_id*:
+    the refusal is the session's own kept record -- not a parent's in this
+    announcement, not the platform's (*by_platform*), not the scope's (*sc*) --
+    a parent-provenance record exists for it, the announced parent is served
+    and refused by nothing, and the bound of the no-memory registry has not
+    been reached. Past the bound nothing is undone."""
+    if by_platform or sc:
+        return False
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    if _no_memory_known(parent_id) or _scope_refusal_known(parent_id):
+        return False  # the announced parent is refused: the refusal stands
+    with _NO_MEMORY_SESSIONS_LOCK:
+        if _NO_MEMORY_FORGOT:
+            return False  # past the bound: nothing is undone
+        if not _NO_MEMORY_SESSIONS.get(session_id, ""):
+            return False  # nothing kept as refused to undo
+        if session_id not in _NO_MEMORY_PARENTS:
+            return False  # the refusal did not come through a parent
+    return _no_memory_served(parent_id)
+
+
 def _scope_refusal_note(session_id: Any, refusal: str) -> None:
     """Keep *session_id* as refused for its memory scope with *refusal*, in the
     separate registry of _SCOPE_REFUSED_SESSIONS. A no-memory-platform refusal
@@ -508,20 +574,30 @@ def _no_memory_session(session_id: Any) -> str:
     sentence. Once either registry had to drop ids (_NO_MEMORY_FORGOT or
     _SCOPE_REFUSAL_FORGOT), a session that is not known to be served is refused
     as well, with the sentence of the registry that forgot it. A call that
-    names no session is not one of a session."""
-    known = _no_memory_known(session_id)
-    if known:
-        return known
-    scope_known = _scope_refusal_known(session_id)
-    if scope_known:
-        return scope_known
+    names no session is not one of a session.
+
+    Every lookup and both forgotten flags are read in ONE acquisition of the
+    lock: the flags qualify these lookups, and a read apart from them lets a
+    refusal landing between the two decide the answer. The lock is never held
+    while _LIVE_PROVIDERS_LOCK is taken: the served check reaches it only after
+    the lock is back."""
     if not isinstance(session_id, str) or not session_id:
         return ""
-    if _no_memory_served(session_id):
+    with _NO_MEMORY_SESSIONS_LOCK:
+        known = _NO_MEMORY_SESSIONS.get(session_id, "")
+        scope_known = _SCOPE_REFUSED_SESSIONS.get(session_id, "")
+        served_kept = session_id in _NO_MEMORY_SERVED
+        scope_forgotten = _SCOPE_REFUSAL_FORGOT
+        no_memory_forgotten = _NO_MEMORY_FORGOT
+    if known:
+        return known
+    if scope_known:
+        return scope_known
+    if served_kept or _live_provider_of_session(session_id) is not None:
         return ""
-    if _SCOPE_REFUSAL_FORGOT:
+    if scope_forgotten:
         return _SCOPE_UNKNOWN
-    if _NO_MEMORY_FORGOT:
+    if no_memory_forgotten:
         return _NO_MEMORY_UNKNOWN
     return ""
 
@@ -538,22 +614,51 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
     of its own to refuse it (a sub-agent has none by default), so its tool
     calls and skill events are refused by this id. The sub-agent of a served
     session is kept as served, for the time after the bound of
-    _NO_MEMORY_SESSIONS was reached."""
+    _NO_MEMORY_SESSIONS was reached.
+
+    One announcement undoes a learned refusal: the same session announced
+    later with a parent that is not refused and is known to be served, while
+    its own platform is not on the list (_undo_learned_refusal). Nothing else
+    undoes a refusal. A live provider stopped here says so with one line at
+    WARNING naming its session and the reason; it is not a loss and is counted
+    nowhere, and the provider stays stopped until Hermes starts it again."""
     nm = _no_memory_known(session_id) or _no_memory_known(parent_id)
     sc = _scope_refusal_known(session_id) or _scope_refusal_known(parent_id)
     refusal = nm or sc or by_platform
+    scope_flavoured = bool(sc) and not nm
+    if refusal and not scope_flavoured and _undo_learned_refusal(session_id, parent_id, by_platform, sc):
+        # This announcement takes the session off the refused list: its kept
+        # refusal came through a parent, and this one names a parent that is
+        # served and refused by nothing. The record of the parent goes with it.
+        _no_memory_undo(session_id)
+        refusal = ""
     if refusal:
         # Kept in the registry of its own reason: a scope refusal never enters
         # the no-memory registry, and a no-memory refusal never enters this one.
-        scope_flavoured = bool(sc) and not nm
         if scope_flavoured:
             _scope_refusal_note(session_id, refusal)
         else:
             _no_memory_note(session_id, refusal)
+            # Record for the undo rule that this learned refusal came through a
+            # parent, and which one. A refusal that did not come through a
+            # refused parent leaves no record to undo from.
+            if _no_memory_known(parent_id):
+                _no_memory_remember_parent(session_id, parent_id)
+            else:
+                _no_memory_forget_parent(session_id)
         live = _live_provider_of_session(session_id)
         if live is not None:
             # A provider that was started before Hermes said whose sub-agent
             # its session is, or before the list changed: it stops serving here.
+            logger.warning(
+                "Oracle memory: the live provider of session %s was stopped from a hook call: %s; "
+                "it stays stopped until Hermes starts it again.",
+                session_id,
+                ("it was refused for its scope" if scope_flavoured
+                 else "its parent is refused" if nm and _no_memory_known(parent_id)
+                 else "its platform is on the list" if by_platform
+                 else "it is kept as refused"),
+            )
             if scope_flavoured:
                 live._refuse_no_memory(refusal, own=False, invalid=False, scope=True)
             else:
@@ -575,6 +680,105 @@ def _on_subagent_start(*args: Any, **kwargs: Any) -> None:
         kwargs.get("child_session_id") or data.get("child_session_id"),
         kwargs.get("parent_session_id") or data.get("parent_session_id"),
     )
+
+
+# The three outcomes of the no-memory rule for one skill event. The gate at the
+# top of on_skill_lifecycle reads the rule from _skill_event_no_memory, and so
+# does every step that carries the event out or hands it on, so the two cannot
+# drift apart:
+#   CARRIED  -- the session has memory, or names none: carry the event on;
+#   SILENT   -- the session is known as refused: drop the event without a line
+#               and without a count (a scope-refused session's corpus events
+#               are CARRIED, its used/loaded rows SILENT);
+#   REPORTED -- the session is only not known past the bound of a registry: do
+#               not write for it, report it at WARNING and count it.
+_SKILL_EVENT_CARRIED = "carried"
+_SKILL_EVENT_SILENT = "silent"
+_SKILL_EVENT_REPORTED = "reported"
+
+
+def _skill_event_no_memory(session_id: Any, action: Any) -> tuple[str, str]:
+    """The outcome of the no-memory rule for one skill event naming *session_id*,
+    as (outcome, refusal): the rule the gate of on_skill_lifecycle applies, read
+    from here by the gate and by every second check, so neither can drift from
+    the other. An event that names no session is not one of a session: carried."""
+    refusal = _no_memory_session(session_id)
+    if not refusal:
+        return _SKILL_EVENT_CARRIED, ""
+    if refusal == _NO_MEMORY_UNKNOWN or refusal == _SCOPE_UNKNOWN:
+        return _SKILL_EVENT_REPORTED, refusal
+    # Known as refused: a session refused for its scope keeps #111's rule -- its
+    # skill-use rows are skipped in silence while a corpus event, the operator's
+    # data, goes on as before. Every other known refusal loses the event in
+    # silence, without a line and without a count.
+    scope_refusal = bool(_scope_refusal_known(session_id)) and not _no_memory_known(session_id)
+    if scope_refusal and action not in ("used", "loaded"):
+        return _SKILL_EVENT_CARRIED, refusal
+    return _SKILL_EVENT_SILENT, refusal
+
+
+def _skill_events_no_memory(sessions: Any, action: Any) -> tuple[str, str]:
+    """The fold rule for the events folded into one write, as (outcome,
+    refusal): the write is carried out when at least one of the events folded
+    into it belongs to a session that still has memory or names no session, and
+    is dropped only when every one of them belongs to a refused session. An
+    event of a refused session never swallows the event of a session that has
+    memory. No sessions at all: carried, as before."""
+    sessions = tuple(sessions or ())
+    if not sessions:
+        return _SKILL_EVENT_CARRIED, ""
+    outcomes = [_skill_event_no_memory(sid, action) for sid in sessions]
+    if any(outcome == _SKILL_EVENT_CARRIED for outcome, _ in outcomes):
+        return _SKILL_EVENT_CARRIED, ""
+    for outcome, refusal in outcomes:
+        if outcome == _SKILL_EVENT_REPORTED:
+            return _SKILL_EVENT_REPORTED, refusal
+    return _SKILL_EVENT_SILENT, ""
+
+
+def _fold_skill_sessions(*groups: Any) -> tuple[str, ...]:
+    """The sessions folded into one write, in order, each once. An event that
+    names no session folds in as "", which carries the fold with it."""
+    sessions: list[str] = []
+    for group in groups:
+        for sid in group or ():
+            if sid not in sessions:
+                sessions.append(sid)
+    return tuple(sessions)
+
+
+def _not_known_why(refusal: str) -> str:
+    """Why a skill event whose session is not known to be a served one is not
+    written for, past the bound of the registry that forgot it. Fixed words,
+    the same the gate of on_skill_lifecycle states and every second check
+    repeats where it meets the event."""
+    if refusal == _SCOPE_UNKNOWN:
+        return ("this process no longer keeps track of every session it refused for its memory "
+                "scope and the session of this event is not known to be a served one; "
+                "restarting Hermes ends this")
+    return ("this process no longer keeps track of every session it refused under the plugin's "
+            f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
+            "served one; restarting Hermes ends this")
+
+
+def _report_not_known_event(p: "OracleMemoryProvider", op: Any, skill_name: Any, refusal: str) -> None:
+    """Report and count one skill event that is not written for because its
+    session is not known to be a served one past the bound: the gate's own line
+    and count, at the place that met the event. The provider holding the event
+    is the one that would have written the row, so its counts are read; a
+    refused provider counts nothing, as everywhere."""
+    logger.warning("on_skill_lifecycle: dropping %s event for skill '%s': %s",
+                   op, skill_name, _not_known_why(refusal))
+    p._record_drop("lifecycle")
+
+
+def _no_memory_mirror(session_id: Any) -> bool:
+    """True when *session_id* is kept as refused -- for its platform or for its
+    scope: a session without memory has no mirror, and nothing is queued, handed
+    over, reported or counted for it. A session that is only not known past the
+    bound is not decided here: its mirror keeps the treatment it had before the
+    registries grew a second check, for it may be a served session's."""
+    return bool(_no_memory_known(session_id) or _scope_refusal_known(session_id))
 
 
 def _scope_key(value: Any) -> str:
@@ -1555,7 +1759,7 @@ _LIFECYCLE_LOCK = threading.Lock()
 _LOCAL_SKILLS_LOCK = threading.Lock()
 _LOCAL_SKILLS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
 _LIFECYCLE_IN_FLIGHT: set[tuple[str, str, str]] = set()
-_LIFECYCLE_PENDING: dict[tuple[str, str, str], tuple[Any, str, list[Path], str]] = {}
+_LIFECYCLE_PENDING: dict[tuple[str, str, str], tuple[Any, str, list[Path], str, tuple[str, ...]]] = {}
 
 
 def _skill_md_matches(root: Path, skill_name: str) -> list[Path]:
@@ -3806,7 +4010,11 @@ class OracleMemoryProvider(MemoryProvider):
         own = _no_memory_refusal(self._platform, listing)
         parent_id = kwargs.get("parent_session_id")
         refusal = own or _no_memory_known(parent_id)
-        if not refusal and _NO_MEMORY_FORGOT and _is_fork(kwargs) and not _no_memory_served(parent_id):
+        # The flag is read in the lock that guards the registries it qualifies
+        # (the one read of initialize(); nothing around it is touched).
+        with _NO_MEMORY_SESSIONS_LOCK:
+            no_memory_forgotten = _NO_MEMORY_FORGOT
+        if not refusal and no_memory_forgotten and _is_fork(kwargs) and not _no_memory_served(parent_id):
             # Not every refused session is kept any more (_NO_MEMORY_SESSIONS):
             # a fork is served only where its parent is known to be served.
             refusal = _NO_MEMORY_UNKNOWN
@@ -5131,6 +5339,19 @@ class OracleMemoryProvider(MemoryProvider):
             # already serving before the flag is raised, so a write landing
             # between the two still finds the session shut.
             return
+        if (metadata or {}).get("kind") == "skill_usage":
+            # The session of a usage row is checked again where the row is
+            # queued and where it is handed on, with the gate's own rule. A
+            # session known as refused loses the row in silence;
+            # one only not known past the bound is reported and counted, as
+            # the gate reports and counts it. Other kinds of row are untouched.
+            outcome, refusal = _skill_event_no_memory(session_id, (metadata or {}).get("action"))
+            if outcome == _SKILL_EVENT_SILENT:
+                return
+            if outcome == _SKILL_EVENT_REPORTED:
+                _report_not_known_event(self, (metadata or {}).get("action") or "?",
+                                        (metadata or {}).get("skill") or "?", refusal)
+                return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
             # this row with "pool not initialized". Hand it to a live provider
@@ -5574,6 +5795,12 @@ class OracleMemoryProvider(MemoryProvider):
         A session without memory has no mirror: nothing is queued, handed
         over, reported or counted for it."""
         if self._refused or self._no_memory:
+            return
+        if _no_memory_mirror(unit["session_id"]):
+            # The registries keep the sessions refused in this process: the
+            # unit of one of them is dropped here too, in silence, as the
+            # flags above drop it. Checked again where the unit is queued and
+            # where it is handed on.
             return
         if self._pool is None or self._write_stop.is_set():
             live = self._live_provider_for(unit["session_id"]) if self._initialized else None
@@ -8045,22 +8272,32 @@ class OracleMemoryProvider(MemoryProvider):
         # them is eligible, whatever its scope (#40). User-scoped providers
         # are not, this one included: their own hook skips skill writes by
         # design, so only the event of its own session ends at one (#66).
-        refusal = _no_memory_session(sid)
+        outcome, refusal = _skill_event_no_memory(sid, action)
         # Refused because the session is not known to be a served one, not
         # because it is known as refused: the one refusal that can be a loss.
-        not_known = refusal == _NO_MEMORY_UNKNOWN or refusal == _SCOPE_UNKNOWN
-        if refusal and not not_known:
+        not_known = outcome == _SKILL_EVENT_REPORTED
+        if outcome == _SKILL_EVENT_SILENT:
             # The event of a session without memory. Every skill event of a
             # session of a no-memory platform is dropped in silence. A session
             # refused for its scope keeps #111's rule: its skill-use rows are
             # skipped in silence, so no provider of the process stores them,
             # while a corpus event -- the operator's data -- is routed and
             # reported as before. Neither is a loss of this provider's session.
-            scope_refusal = bool(_scope_refusal_known(sid)) and not _no_memory_known(sid)
-            if not (scope_refusal and action not in ("used", "loaded")):
-                return
+            return
         target = None if not_known else (
             _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True))
+        # The session of the event is checked again where the event is carried
+        # out, with the gate's own rule and report, and no pool is opened for
+        # an event that is not stored.
+        outcome, refusal_now = _skill_event_no_memory(sid, action)
+        if outcome == _SKILL_EVENT_SILENT:
+            return
+        if outcome == _SKILL_EVENT_REPORTED:
+            not_known, refusal, target = True, refusal_now, None
+        elif outcome == _SKILL_EVENT_CARRIED and not_known:
+            # The session is a served one: carry the event on.
+            not_known, refusal = False, ""
+            target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
         user_scoped = self._user_scoped()
         if target is None and not not_known and not user_scoped and self._revive_with_last_config():
             target = self
@@ -8084,14 +8321,7 @@ class OracleMemoryProvider(MemoryProvider):
                        "is live in this process")
             counted = self
             if not_known:
-                if refusal == _SCOPE_UNKNOWN:
-                    why = ("this process no longer keeps track of every session it refused for its memory "
-                           "scope and the session of this event is not known to be a served one; "
-                           "restarting Hermes ends this")
-                else:
-                    why = ("this process no longer keeps track of every session it refused under the plugin's "
-                           f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
-                           "served one; restarting Hermes ends this")
+                why = _not_known_why(refusal)
                 # The provider that would have written the row serves a
                 # session, so its counts are read: in health(), in its tool
                 # replies and when its session ends. This one may be retired
@@ -8244,22 +8474,30 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 self._record_drop("lifecycle")
                 return
+            # The session the event names travels with it to the writer, which
+            # checks it again where the event is carried out. An event that
+            # names no session is handled as before.
+            sid = kwargs.get("session_id") or data.get("session_id") or ""
+            sid = sid if isinstance(sid, str) else ""
             self._schedule_skill_lifecycle(
-                skill_name, "archive" if action == "archived" else "ingest", roots, host_id
+                skill_name, "archive" if action == "archived" else "ingest", roots, host_id, (sid,)
             )
             return
 
     def _lifecycle_key(self, skill_name: str) -> tuple[str, str, str]:
         return (self._pool_fingerprint, self._table, skill_name)
 
-    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str, _rerouted: bool = False) -> None:
+    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str,
+                                  sessions: tuple[str, ...] = (), _rerouted: bool = False) -> None:
         """Run *op* for *skill_name* on a writer thread, one writer per skill
         and database table in this process (whichever provider instance the
         event reached). An event for a skill whose writer is still busy is
         coalesced, not dropped: the writer runs once more with the latest event.
 
         *roots* and *host_id* are the scheduling session's: both carry the
-        profile context a new thread may not inherit.
+        profile context a new thread may not inherit. *sessions* are the ids
+        the events folded into this write name; they travel with it to the
+        writer, which checks them again where the event is carried out.
 
         When the writer cannot start because this provider shut down between
         routing and scheduling (#40), the event is routed once more through the
@@ -8272,13 +8510,23 @@ class OracleMemoryProvider(MemoryProvider):
         the first line of the error. A provider that is live is not reported
         as shutting down."""
         key = self._lifecycle_key(skill_name)
+        # The session of the event is checked again where the event is put on
+        # the writer's road, with the gate's own rule.
+        outcome, refusal = _skill_events_no_memory(sessions, op)
+        if outcome == _SKILL_EVENT_SILENT:
+            return
+        if outcome == _SKILL_EVENT_REPORTED:
+            _report_not_known_event(self, op, skill_name, refusal)
+            return
         with _LIFECYCLE_LOCK:
             if key in _LIFECYCLE_IN_FLIGHT:
-                _LIFECYCLE_PENDING[key] = (self, op, roots, host_id)
+                pending = _LIFECYCLE_PENDING.get(key)
+                folded = _fold_skill_sessions(pending[4] if pending is not None else (), sessions)
+                _LIFECYCLE_PENDING[key] = (self, op, roots, host_id, folded)
                 return
             _LIFECYCLE_IN_FLIGHT.add(key)
         thread = _spawn_thread(
-            self._run_skill_lifecycle, args=(key, skill_name, op, roots, host_id),
+            self._run_skill_lifecycle, args=(key, skill_name, op, roots, host_id, sessions),
             name=f"oracle-lifecycle-{skill_name}",
         )
         started = False
@@ -8295,11 +8543,22 @@ class OracleMemoryProvider(MemoryProvider):
                 pending = _LIFECYCLE_PENDING.pop(key, None)
                 _LIFECYCLE_IN_FLIGHT.discard(key)
             reroute_op, reroute_roots, reroute_host = op, roots, host_id
+            reroute_sessions = sessions
             if pending is not None:
                 reroute_op, reroute_roots, reroute_host = pending[1], pending[2], pending[3]
+                reroute_sessions = _fold_skill_sessions(reroute_sessions, pending[4])
             peer = None if _rerouted else _other_live_provider(self, skill_events=True)
             if peer is not None:
-                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host, _rerouted=True)
+                # The event is checked again where it is handed on, with the
+                # gate's own rule.
+                outcome, refusal = _skill_events_no_memory(reroute_sessions, reroute_op)
+                if outcome == _SKILL_EVENT_SILENT:
+                    return
+                if outcome == _SKILL_EVENT_REPORTED:
+                    _report_not_known_event(self, reroute_op, skill_name, refusal)
+                    return
+                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host,
+                                               reroute_sessions, _rerouted=True)
                 return
             # _start_sync_thread refuses (False) only once shutdown has begun;
             # a start that raised is a live provider that got no thread (#91).
@@ -8317,7 +8576,8 @@ class OracleMemoryProvider(MemoryProvider):
             self._record_drop("lifecycle")
 
     def _run_skill_lifecycle(
-        self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path], host_id: str
+        self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path], host_id: str,
+        sessions: tuple[str, ...] = ()
     ) -> None:
         """Writer loop for one skill. *key* is the one computed when the work
         was scheduled (the pool fingerprint can change before this thread
@@ -8325,24 +8585,48 @@ class OracleMemoryProvider(MemoryProvider):
         reached another provider is handed to that provider's own scheduler,
         so its shutdown tracks (joins) the thread that runs it."""
         while True:
-            self._skill_lifecycle_write(skill_name, op, roots, host_id)
+            # The session of the event is checked again where the event is
+            # carried out, with the gate's own rule.
+            outcome, refusal = _skill_events_no_memory(sessions, op)
+            if outcome == _SKILL_EVENT_SILENT:
+                pass  # dropped in silence, as the gate drops it
+            elif outcome == _SKILL_EVENT_REPORTED:
+                _report_not_known_event(self, op, skill_name, refusal)
+            else:
+                self._skill_lifecycle_write(skill_name, op, roots, host_id, sessions)
             with _LIFECYCLE_LOCK:
                 nxt = _LIFECYCLE_PENDING.pop(key, None)
                 again = nxt is not None and nxt[0] is self and not self._write_stop.is_set()
                 if not again:
                     _LIFECYCLE_IN_FLIGHT.discard(key)
             if again and nxt is not None:
-                _prov, op, roots, host_id = nxt
+                _prov, op, roots, host_id, sessions = nxt
                 continue
             if nxt is not None and nxt[0] is not self:
-                nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3])
+                # Handed on to the provider that scheduled it: the event is
+                # checked again where it is handed on, with the gate's rule.
+                outcome, refusal = _skill_events_no_memory(nxt[4], nxt[1])
+                if outcome == _SKILL_EVENT_SILENT:
+                    return
+                if outcome == _SKILL_EVENT_REPORTED:
+                    _report_not_known_event(self, nxt[1], skill_name, refusal)
+                    return
+                nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], nxt[4])
             elif nxt is not None:
                 # This provider stopped while the coalesced event waited: route
                 # it once more through the live set before giving up (#40). The
                 # peer's own scheduler reports the drop if it cannot run it.
                 peer = _other_live_provider(self, skill_events=True)
                 if peer is not None:
-                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], _rerouted=True)
+                    # Checked again where the event is handed on, with the
+                    # gate's own rule.
+                    outcome, refusal = _skill_events_no_memory(nxt[4], nxt[1])
+                    if outcome == _SKILL_EVENT_SILENT:
+                        return
+                    if outcome == _SKILL_EVENT_REPORTED:
+                        _report_not_known_event(self, nxt[1], skill_name, refusal)
+                        return
+                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], nxt[4], _rerouted=True)
                 else:
                     logger.warning(
                         "on_skill_lifecycle: provider shutting down; dropping coalesced %s of '%s'",
@@ -8351,7 +8635,8 @@ class OracleMemoryProvider(MemoryProvider):
                     self._record_drop("lifecycle")
             return
 
-    def _skill_lifecycle_write(self, skill_name: str, op: str, roots: list[Path], host_id: str) -> None:
+    def _skill_lifecycle_write(self, skill_name: str, op: str, roots: list[Path], host_id: str,
+                               sessions: tuple[str, ...] = ()) -> None:
         """Run one lifecycle write, retrying a transient lock or pool conflict
         through the bounded, jittered ladder (#41: a deadlock-victim ingest
         was logged and lost; the stored copy stayed stale until the next
@@ -8369,9 +8654,9 @@ class OracleMemoryProvider(MemoryProvider):
             attempt += 1
             try:
                 if op == "archive":
-                    self._skill_archive_once(skill_name, roots, host_id)
+                    self._skill_archive_once(skill_name, roots, host_id, sessions)
                 else:
-                    self._skill_ingest_once(skill_name, roots, host_id)
+                    self._skill_ingest_once(skill_name, roots, host_id, sessions)
             except Exception as e:
                 what = f"lifecycle {op} of '{skill_name}' (host {host_id})"
                 if self._transient_write_retry(e, attempt, what):
@@ -8417,7 +8702,8 @@ class OracleMemoryProvider(MemoryProvider):
                         return sub
         return None
 
-    def _skill_ingest_once(self, skill_name: str, roots: list[Path], host_id: str) -> None:
+    def _skill_ingest_once(self, skill_name: str, roots: list[Path], host_id: str,
+                           sessions: tuple[str, ...] = ()) -> None:
         """Replace this host's copy of one skill (full mode) in one transaction;
         skip the write when the stored hash already matches the file.
 
@@ -8425,6 +8711,14 @@ class OracleMemoryProvider(MemoryProvider):
         directory name), exactly as the bulk sync stores it; the event name only
         locates the file. *host_id* was resolved on the scheduling thread, where
         the profile context is live (#14)."""
+        # The last responsible moment: the session of the event is checked here
+        # too, with the gate's own rule, before anything is read or written.
+        outcome, refusal = _skill_events_no_memory(sessions, "ingest")
+        if outcome == _SKILL_EVENT_SILENT:
+            return
+        if outcome == _SKILL_EVENT_REPORTED:
+            _report_not_known_event(self, "ingest", skill_name, refusal)
+            return
         skill_file = self._find_skill_file(roots, skill_name)
         if skill_file is None:
             logger.debug("on_skill_lifecycle: local SKILL.md not found for '%s'; skipping live ingest", skill_name)
@@ -8491,7 +8785,8 @@ class OracleMemoryProvider(MemoryProvider):
             self._queue_embed_backfill(mid, cnt)
         logger.info("on_skill_lifecycle: ingested skill '%s' (%d chunks)", name, len(payload_rows))
 
-    def _skill_archive_once(self, skill_name: str, roots: list[Path], host_id: str) -> None:
+    def _skill_archive_once(self, skill_name: str, roots: list[Path], host_id: str,
+                            sessions: tuple[str, ...] = ()) -> None:
         """Delete this host's copy of an archived skill, unless a SKILL.md for
         it is still live under the roots. The copy is found by its id
         (skill:<host>:<name>:c0) or by its stored path (.../<name>/SKILL.md,
@@ -8503,6 +8798,14 @@ class OracleMemoryProvider(MemoryProvider):
         .archive/. Other hosts' copies — including another profile's own-id
         copies (#14) — and the host-less shared corpus are never touched.
         *host_id* was resolved on the scheduling thread (#14)."""
+        # The last responsible moment: the session of the event is checked here
+        # too, with the gate's own rule, before anything is read or written.
+        outcome, refusal = _skill_events_no_memory(sessions, "archive")
+        if outcome == _SKILL_EVENT_SILENT:
+            return
+        if outcome == _SKILL_EVENT_REPORTED:
+            _report_not_known_event(self, "archive", skill_name, refusal)
+            return
         if not _SKILL_NAME_RE.match(skill_name or ""):
             return
         if self._find_skill_file(roots, skill_name) is not None:

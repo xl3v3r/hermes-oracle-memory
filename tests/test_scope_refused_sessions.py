@@ -508,3 +508,21 @@ class TestTheScopeBound(_Case):
         self.assertIn("w-1", oracle_plugin._NO_MEMORY_SESSIONS)
         self.assertRefusal(self.registry_call("oracle_get", "w-1"), WEBHOOK_REFUSAL)
         self.other_handle_tool_call.assert_not_called()
+
+    def test_past_the_scope_bound_a_use_event_of_an_unknown_session_is_silent_when_skill_usage_is_not_captured(self):
+        """The twin of the no-memory bound's silence test: no row would have
+        been written whatever the bound, so the event is neither reported nor
+        counted -- #96's principle, pinned here."""
+        with self.assertLogs(oracle_plugin.logger, level="ERROR"):
+            self.refuse_scope(self.MAX + 1)
+        self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
+        quiet, _ = start(self.home, "tg-quiet", platform="cli")
+        quiet._tuning = dict(quiet._tuning or {}, capture=frozenset({"turn", "session"}))
+        self.assertNotIn("skill_usage", quiet._tune("capture"))
+        for action in ("used", "loaded"):
+            with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
+                quiet.on_skill_lifecycle(action=action, skill_name="pdf", session_id="never-seen")
+        health = quiet.health()
+        self.assertEqual((health["write_drops"]["background"], health["write_drops"]["lifecycle"],
+                          health["write_failures"]), (0, 0, 0))
+        self.other_on_skill_lifecycle_impl.assert_not_called()
