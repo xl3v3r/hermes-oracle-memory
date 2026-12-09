@@ -1231,6 +1231,244 @@ class TestTheUndoRule(_Case):
         pool_build.assert_called_once()
         self.assertEqual(q._no_memory, "")
 
+    # -- the record lasts only while the refused parent is the only reason ----
+
+    def test_a_session_refused_at_its_own_start_after_an_announcement_under_a_refused_parent_is_never_undone(self):
+        # Announced under a refused parent, then the id starts a provider of
+        # its own on a listed platform: refused at its own start, a reason no
+        # announcement carries. An announcement with a served parent leaves it.
+        self.learn("child-x", SID)
+        p_x, pool_x = start(self.home, "child-x", **session_kwargs(self.home))  # refused at its own start
+        pool_x.assert_not_called()
+        self.assertEqual(oracle_plugin._no_memory_known("child-x"), refused("webhook"))
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-x")
+        self.assertEqual(self.learn("child-x", "tg-served-x"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-x"), refused("webhook"))
+        # a tool call naming it gets the sentence of the refusal; no peer is asked
+        oracle_plugin._REGISTRY_PROVIDER = self.other
+        oracle_plugin._TOOLSET_REGISTERED = True
+        with patch.object(self.other, "handle_tool_call", return_value='{"mine": 1}') as peer, settings():
+            handler = oracle_plugin._make_registry_tool_handler("oracle_get")
+            self.assertRefusal(handler(dict(TOOL_ARGS["oracle_get"]), session_id="child-x"), refused("webhook"))
+        peer.assert_not_called()
+
+    def test_an_id_that_was_served_and_is_refused_again_at_its_own_start_is_never_undone_by_an_announcement(self):
+        # Announced under a refused parent, then a start that serves: the
+        # refusal ends and the record goes with it. The same id then starts on
+        # a listed platform -- refused at its own start -- and an announcement
+        # with a served parent leaves that alone.
+        self.learn("child-y", SID)
+        q, pool_build = start(self.home, "child-y", platform="cli")
+        pool_build.assert_called_once()
+        self.assertEqual(oracle_plugin._no_memory_known("child-y"), "")
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-y", oracle_plugin._NO_MEMORY_PARENTS)
+        q.shutdown()
+        p_y, pool_y = start(self.home, "child-y", **session_kwargs(self.home))  # refused at its own start
+        pool_y.assert_not_called()
+        self.assertEqual(oracle_plugin._no_memory_known("child-y"), refused("webhook"))
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-y")
+        self.assertEqual(self.learn("child-y", "tg-served-y"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-y"), refused("webhook"))
+
+    def test_a_refusal_noted_while_the_undo_runs_stands(self):
+        # The undo decides and removes in one acquisition: a refusal noted
+        # while the served check runs is seen by the decision, and stands.
+        self.learn("child-z", SID)
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-z")
+        real_served = oracle_plugin._no_memory_served
+        noted = []
+
+        def served_then_note(session_id):
+            result = real_served(session_id)
+            if not noted and session_id == "tg-served-z":
+                noted.append(True)
+                oracle_plugin._no_memory_note("child-z", refused("webhook"))
+            return result
+
+        with patch.object(oracle_plugin, "_no_memory_served", served_then_note):
+            self.assertEqual(self.learn("child-z", "tg-served-z"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-z"), refused("webhook"))
+
+    def test_a_session_whose_platform_was_judged_is_never_undone_by_a_later_announcement(self):
+        # Announced under a refused parent, then an announcement judges its
+        # platform: kept for the platform's reason, carrying no record. A
+        # further announcement under the refused parent, then one with a
+        # served parent: neither takes it off the list.
+        self.learn("child-v", SID)
+        self.assertEqual(self.learn("child-v", None, refused("webhook")), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-v", oracle_plugin._NO_MEMORY_PARENTS)
+        self.assertEqual(self.learn("child-v", SID), refused("webhook"))
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-v")
+        self.assertEqual(self.learn("child-v", "tg-served-v"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-v"), refused("webhook"))
+
+    def test_the_id_a_refused_provider_takes_over_is_never_undone(self):
+        # Announced under a refused parent, then a refused provider takes the
+        # id over: the refusal goes with the provider under the new id, and
+        # carries no record. An announcement with a served parent leaves it.
+        self.learn("child-w", SID)
+        self.parent.on_session_switch("child-w")
+        self.assertEqual(oracle_plugin._no_memory_known("child-w"), refused("webhook"))
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-w")
+        self.assertEqual(self.learn("child-w", "tg-served-w"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-w"), refused("webhook"))
+
+    # -- one test per row of the table ---------------------------------------
+
+    def test_an_announcement_that_judges_the_platform_keeps_the_refusal_and_removes_the_record(self):
+        # The platform judgement is the reason now: the refusal is kept for
+        # it, and no record stands beside it -- whatever the parent is.
+        self.learn("child-r1", SID)
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertIn("child-r1", oracle_plugin._NO_MEMORY_PARENTS)
+        self.assertEqual(self.learn("child-r1", SID, refused("webhook")), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r1"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r1", oracle_plugin._NO_MEMORY_PARENTS)
+        # a served parent beside the judgement does the same
+        self.learn("child-r1b", SID)
+        self.assertEqual(self.learn("child-r1b", "tg-1", refused("webhook")), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r1b"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r1b", oracle_plugin._NO_MEMORY_PARENTS)
+
+    def test_an_announcement_under_a_refused_parent_writes_the_refusal_and_the_record(self):
+        self.assertEqual(self.learn("child-r2", SID), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r2"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertEqual(oracle_plugin._NO_MEMORY_PARENTS.get("child-r2"), SID)
+
+    def test_an_announcement_under_another_refused_parent_moves_the_record_to_it(self):
+        self.learn("child-r3", SID)
+        start(self.home, "w-two", **session_kwargs(self.home))  # a second refused parent
+        self.assertEqual(self.learn("child-r3", "w-two"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r3"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertEqual(oracle_plugin._NO_MEMORY_PARENTS.get("child-r3"), "w-two")
+
+    def test_an_announcement_under_a_refused_parent_writes_no_record_when_none_was_there(self):
+        # Refused at its own start: kept for that reason, and an announcement
+        # under a refused parent writes no record beside it.
+        p_r4, pool_r4 = start(self.home, "child-r4", **session_kwargs(self.home))
+        pool_r4.assert_not_called()
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r4", oracle_plugin._NO_MEMORY_PARENTS)
+        self.assertEqual(self.learn("child-r4", SID), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r4"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r4", oracle_plugin._NO_MEMORY_PARENTS)
+
+    def test_an_announcement_with_a_served_parent_removes_the_refusal_and_the_record(self):
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-r5")
+        self.learn("child-r5", SID)
+        self.assertEqual(oracle_plugin._no_memory_known("child-r5"), refused("webhook"))
+        self.assertEqual(self.learn("child-r5", "tg-served-r5"), "")
+        self.assertEqual(oracle_plugin._no_memory_known("child-r5"), "")
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r5", oracle_plugin._NO_MEMORY_PARENTS)
+
+    def test_an_announcement_that_leaves_the_refusal_also_removes_the_record(self):
+        # No parent, a parent that is merely unknown, past the bound: the
+        # refusal stays and the record goes.
+        self.learn("child-r6", SID)
+        self.assertEqual(self.learn("child-r6", None), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r6"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r6", oracle_plugin._NO_MEMORY_PARENTS)
+        self.learn("child-r6", SID)
+        self.assertEqual(self.learn("child-r6", "never-seen"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r6", oracle_plugin._NO_MEMORY_PARENTS)
+        self.learn("child-r6", SID)
+        with patch.object(oracle_plugin, "_NO_MEMORY_FORGOT", True):
+            self.assertEqual(self.learn("child-r6", "tg-1"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-r6"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-r6", oracle_plugin._NO_MEMORY_PARENTS)
+
+    def test_past_the_bound_of_the_scope_registry_nothing_is_undone(self):
+        # The undo asks the scope registry two things -- that this session is
+        # not refused for its scope, and that the announced parent is refused
+        # by nothing. Past the bound of that registry it cannot answer either,
+        # and nothing is undone.
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-b")
+        self.learn("child-b", SID)
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertIn("child-b", oracle_plugin._NO_MEMORY_PARENTS)
+        scope_sentence = oracle_plugin._SCOPE_REFUSAL
+        with patch.object(oracle_plugin, "_SCOPE_REFUSED_SESSIONS_MAX", 2), \
+                self.assertLogs(oracle_plugin.logger, level="ERROR"):
+            for n in range(3):  # the scope registry reaches its bound through other sessions
+                oracle_plugin._scope_refusal_note(f"other-{n}", scope_sentence)
+        self.assertEqual(self.learn("child-b", "tg-served-b"), refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-b"), refused("webhook"))
+        # a call naming it gets the sentence of the refusal; no peer is asked
+        oracle_plugin._REGISTRY_PROVIDER = self.other
+        oracle_plugin._TOOLSET_REGISTERED = True
+        with patch.object(self.other, "handle_tool_call", return_value='{"mine": 1}') as peer, settings():
+            handler = oracle_plugin._make_registry_tool_handler("oracle_get")
+            self.assertRefusal(handler(dict(TOOL_ARGS["oracle_get"]), session_id="child-b"), refused("webhook"))
+        peer.assert_not_called()
+
+    # -- every writer of the refused list writes or removes the record -------
+
+    def test_a_start_that_serves_removes_the_refusal_and_the_record(self):
+        self.learn("child-f1", SID)
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertIn("child-f1", oracle_plugin._NO_MEMORY_PARENTS)
+        oracle_plugin._no_memory_forget("child-f1")
+        self.assertEqual(oracle_plugin._no_memory_known("child-f1"), "")
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-f1", oracle_plugin._NO_MEMORY_PARENTS)
+
+    def test_a_refusal_noted_without_a_parent_carries_no_record(self):
+        self.learn("child-n1", SID)
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertIn("child-n1", oracle_plugin._NO_MEMORY_PARENTS)
+        oracle_plugin._no_memory_note("child-n1", refused("webhook"))
+        self.assertEqual(oracle_plugin._no_memory_known("child-n1"), refused("webhook"))
+        with oracle_plugin._NO_MEMORY_SESSIONS_LOCK:
+            self.assertNotIn("child-n1", oracle_plugin._NO_MEMORY_PARENTS)
+
+    # -- the decision and the removal share one acquisition -------------------
+
+    def test_the_undo_decides_and_removes_in_one_acquisition_of_the_lock(self):
+        # The lock stands in for the real one and knows when it is held: each
+        # acquisition snapshots the registries. The record and the refusal
+        # leave inside one acquisition -- the one that decided it.
+        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-served-a")
+        self.learn("child-a", SID)
+        probe = _RegistryWindowProbe(oracle_plugin._NO_MEMORY_SESSIONS_LOCK)
+        with patch.object(oracle_plugin, "_NO_MEMORY_SESSIONS_LOCK", probe):
+            self.assertEqual(self.learn("child-a", "tg-served-a"), "")
+        leaving = [w for w in probe.windows if "child-a" in w[0] and "child-a" not in w[1]]
+        self.assertEqual(len(leaving), 1, "the record left outside a single acquisition")
+        self.assertNotIn("child-a", leaving[0][2], "the refusal did not leave with the record")
+
+
+class _RegistryWindowProbe:
+    """Stands in for the sessions lock and knows when it is held: each
+    acquisition snapshots the parent record on entering and both registries on
+    leaving, so a test can say which acquisition took a session off the list."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.windows = []
+
+    def __enter__(self):
+        self.inner.acquire()
+        self._parents = dict(oracle_plugin._NO_MEMORY_PARENTS)
+        return self
+
+    def __exit__(self, *exc):
+        self.windows.append((self._parents,
+                             dict(oracle_plugin._NO_MEMORY_PARENTS),
+                             dict(oracle_plugin._NO_MEMORY_SESSIONS)))
+        self.inner.release()
+        return False
+
 
 class _FlagOnEntryLock:
     """Stands in for a registry lock: entering it sets the forgotten flag, as

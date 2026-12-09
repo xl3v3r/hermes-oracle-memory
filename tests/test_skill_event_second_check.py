@@ -455,6 +455,83 @@ class TestTheSecondCheck(_Case):
         self.assertEqual(schedules, [], "the coalesced event was rerouted for a refused session")
         peer_ingest.assert_not_called()
 
+    # -- where an event ends because no provider can take it ------------------
+
+    def test_the_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(self):
+        other = self.other
+        entered, release = threading.Event(), threading.Event()
+
+        def refusing_start(thread):
+            entered.set()
+            release.wait(10)
+            return False  # this provider cannot start its writer
+
+        with patch.object(other, "_start_sync_thread", new=refusing_start), \
+                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            t = self.event(other, "edited", "child-x", "pdf-e1")
+            self.assertTrue(entered.wait(10), "the writer never reached the start step")
+            self.refuse("child-x")
+            release.set()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(other.health()["write_drops"]["lifecycle"], 0)
+
+    def test_the_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(self):
+        other = self.other
+        entered, release = threading.Event(), threading.Event()
+
+        def refusing_start(thread):
+            entered.set()
+            release.wait(10)
+            return False  # this provider cannot start its writer
+
+        with patch.object(other, "_start_sync_thread", new=refusing_start), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            t = self.event(other, "edited", "child-mem", "pdf-e2")
+            self.assertTrue(entered.wait(10), "the writer never reached the start step")
+            release.set()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        lines = cm.output
+        self.assertEqual(len(lines), 1)
+        self.assertIn("provider shutting down and no live peer to route to", lines[0])
+        self.assertEqual(other.health()["write_drops"]["lifecycle"], 1)
+
+    def test_the_coalesced_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(self):
+        other = self.other
+        entered, release, calls, ingest = self.blocked_writer(other, "pdf-e3", "")
+        try:
+            other.on_skill_lifecycle(action="edited", skill_name="pdf-e3", session_id="child-x")
+            self.refuse("child-x")
+            other._write_stop.set()  # this provider has stopped
+        finally:
+            release.set()
+        with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+            self.join_threads([other._sync_threads[0]])
+        other._write_stop.clear()
+        self.assertEqual(len(calls), 1, "the first event was written")
+        self.assertEqual(ingest.call_count, 1)
+        self.assertEqual(other.health()["write_drops"]["lifecycle"], 0)
+
+    def test_the_coalesced_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(self):
+        other = self.other
+        entered, release, calls, ingest = self.blocked_writer(other, "pdf-e4", "")
+        try:
+            other.on_skill_lifecycle(action="edited", skill_name="pdf-e4", session_id="child-mem")
+            other._write_stop.set()  # this provider has stopped
+        finally:
+            release.set()
+        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            self.join_threads([other._sync_threads[0]])
+        other._write_stop.clear()
+        self.assertEqual(len(calls), 1, "the first event was written")
+        self.assertEqual(ingest.call_count, 1)
+        lines = cm.output
+        self.assertEqual(len(lines), 1)
+        self.assertIn("provider shutting down; dropping coalesced", lines[0])
+        self.assertIn("pdf-e4", lines[0])
+        self.assertEqual(other.health()["write_drops"]["lifecycle"], 1)
+
     # -- the last responsible moment: the ingest and the archive themselves ----
 
     def held_write_at(self, p, entered, release):

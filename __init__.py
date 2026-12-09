@@ -346,11 +346,13 @@ _NO_MEMORY_SERVED: "OrderedDict[str, None]" = OrderedDict()
 _NO_MEMORY_SESSIONS_LOCK = threading.Lock()
 _NO_MEMORY_FORGOT = False
 # The parents learned refusals came through: session id -> the parent id it was
-# announced under. A refusal recorded through a refused parent is the one an
-# announcement can undo (_no_memory_learn, _no_memory_undo); a refusal recorded
-# at a session's own start, for its own platform or for its scope leaves no
-# record here, and nothing undoes it. Bounded like _NO_MEMORY_SESSIONS: an id
-# dropped from it is simply never undone.
+# announced under. A parent record exists only while a refused parent is the
+# only reason the session is kept as refused: every writer of the refused list
+# writes or removes the record in the same acquisition of the lock
+# (_no_memory_note, _no_memory_forget, and the undo of _no_memory_learn). A
+# refusal recorded at a session's own start, for its own platform or for its
+# scope leaves no record here, and nothing undoes it. Bounded like
+# _NO_MEMORY_SESSIONS: an id dropped from it is simply never undone.
 _NO_MEMORY_PARENTS: "OrderedDict[str, str]" = OrderedDict()
 # Lines that are logged once per process, by their key.
 _NO_MEMORY_LOGGED: set[Any] = set()
@@ -422,15 +424,30 @@ def _no_memory_once(key: Any) -> bool:
     return due
 
 
-def _no_memory_note(session_id: Any, refusal: str) -> None:
+def _no_memory_note(session_id: Any, refusal: str, through_parent: Any = None) -> None:
     """Keep *session_id* as refused with *refusal*. See _NO_MEMORY_SESSIONS
-    for the bound and what reaching it means."""
+    for the bound and what reaching it means.
+
+    The record that the refusal came through *through_parent* -- the one thing
+    a later announcement can undo (_no_memory_learn) -- is written here only
+    when the refused parent is the reason the session is kept as refused: the
+    session was not kept before, or was already kept through a parent. A
+    refusal noted without a parent -- its own start, a platform on the list,
+    a session switch -- takes any such record with it."""
     global _NO_MEMORY_FORGOT
     if not isinstance(session_id, str) or not session_id:
         return
     with _NO_MEMORY_SESSIONS_LOCK:
+        had = session_id in _NO_MEMORY_SESSIONS
+        had_record = session_id in _NO_MEMORY_PARENTS
         _NO_MEMORY_SERVED.pop(session_id, None)
         _NO_MEMORY_SESSIONS[session_id] = refusal
+        if isinstance(through_parent, str) and through_parent and (not had or had_record):
+            _NO_MEMORY_PARENTS[session_id] = through_parent
+            while len(_NO_MEMORY_PARENTS) > _NO_MEMORY_SESSIONS_MAX:
+                _NO_MEMORY_PARENTS.popitem(last=False)
+        else:
+            _NO_MEMORY_PARENTS.pop(session_id, None)
         if len(_NO_MEMORY_SESSIONS) <= _NO_MEMORY_SESSIONS_MAX:
             return
         _NO_MEMORY_SESSIONS.popitem(last=False)
@@ -448,67 +465,41 @@ def _no_memory_note(session_id: Any, refusal: str) -> None:
 
 def _no_memory_forget(session_id: Any) -> None:
     """Hermes gave *session_id* to a provider that serves its session: the
-    session is that provider's from now on."""
-    with _NO_MEMORY_SESSIONS_LOCK:
-        _NO_MEMORY_SESSIONS.pop(session_id, None)
-
-
-def _no_memory_remember_parent(session_id: Any, parent_id: Any) -> None:
-    """Record that *session_id*'s learned refusal came through *parent_id*: the
-    one thing a later announcement can undo (_no_memory_learn)."""
-    if not isinstance(session_id, str) or not session_id:
-        return
-    if not isinstance(parent_id, str) or not parent_id:
-        return
-    with _NO_MEMORY_SESSIONS_LOCK:
-        _NO_MEMORY_PARENTS[session_id] = parent_id
-        while len(_NO_MEMORY_PARENTS) > _NO_MEMORY_SESSIONS_MAX:
-            _NO_MEMORY_PARENTS.popitem(last=False)
-
-
-def _no_memory_forget_parent(session_id: Any) -> None:
-    """Drop the record that *session_id*'s refusal came through a parent: the
-    refusal being kept now did not come through a refused parent, and nothing
-    is undone from a record that is not there."""
-    with _NO_MEMORY_SESSIONS_LOCK:
-        _NO_MEMORY_PARENTS.pop(session_id, None)
-
-
-def _no_memory_undo(session_id: Any) -> None:
-    """Take *session_id* off the refused list, and with it the record that its
-    learned refusal came through a parent. This is the only undo: a session
-    refused at its own start, for its own platform or for its scope is never
-    undone by it; an announcement about another session undoes nothing; an
-    announcement without a parent, or with a parent that is merely unknown,
-    undoes nothing; past the bound of the registry nothing is undone. A
-    provider that was stopped stays stopped until Hermes starts it again: the
-    undo only takes the id off the list."""
+    session is that provider's from now on. The record that its refusal came
+    through a parent goes with it."""
     with _NO_MEMORY_SESSIONS_LOCK:
         _NO_MEMORY_SESSIONS.pop(session_id, None)
         _NO_MEMORY_PARENTS.pop(session_id, None)
 
 
-def _undo_learned_refusal(session_id: Any, parent_id: Any, by_platform: str, sc: str) -> bool:
-    """True when this announcement undoes a learned refusal of *session_id*:
-    the refusal is the session's own kept record -- not a parent's in this
-    announcement, not the platform's (*by_platform*), not the scope's (*sc*) --
-    a parent-provenance record exists for it, the announced parent is served
-    and refused by nothing, and the bound of the no-memory registry has not
-    been reached. Past the bound nothing is undone."""
-    if by_platform or sc:
-        return False
+def _undo_learned_refusal(session_id: Any, parent_id: Any) -> bool:
+    """True when this announcement undoes a learned refusal of *session_id*,
+    and it has done so: the refusal is the session's own kept record -- not a
+    parent's in this announcement, not the platform's, not the scope's (the
+    caller has those) -- a parent-provenance record exists for it, the
+    announced parent is served and refused by nothing, and neither registry
+    has reached its bound. The decision and the removal are one acquisition
+    of the lock, so nothing noted between them is taken off the list with the
+    record. Past the bound of either registry nothing is undone."""
     if not isinstance(session_id, str) or not session_id:
         return False
-    if _no_memory_known(parent_id) or _scope_refusal_known(parent_id):
-        return False  # the announced parent is refused: the refusal stands
+    if not _no_memory_served(parent_id):
+        return False
     with _NO_MEMORY_SESSIONS_LOCK:
-        if _NO_MEMORY_FORGOT:
-            return False  # past the bound: nothing is undone
+        if _NO_MEMORY_FORGOT or _SCOPE_REFUSAL_FORGOT:
+            return False  # past the bound of either registry: nothing is undone
+        if isinstance(parent_id, str) and parent_id and (
+                parent_id in _NO_MEMORY_SESSIONS or parent_id in _SCOPE_REFUSED_SESSIONS):
+            return False  # the announced parent is refused: the refusal stands
+        if session_id in _SCOPE_REFUSED_SESSIONS:
+            return False  # the session is refused for its scope: never undone
         if not _NO_MEMORY_SESSIONS.get(session_id, ""):
             return False  # nothing kept as refused to undo
         if session_id not in _NO_MEMORY_PARENTS:
             return False  # the refusal did not come through a parent
-    return _no_memory_served(parent_id)
+        _NO_MEMORY_SESSIONS.pop(session_id, None)
+        _NO_MEMORY_PARENTS.pop(session_id, None)
+        return True
 
 
 def _scope_refusal_note(session_id: Any, refusal: str) -> None:
@@ -626,11 +617,11 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
     sc = _scope_refusal_known(session_id) or _scope_refusal_known(parent_id)
     refusal = nm or sc or by_platform
     scope_flavoured = bool(sc) and not nm
-    if refusal and not scope_flavoured and _undo_learned_refusal(session_id, parent_id, by_platform, sc):
+    if refusal and not scope_flavoured and not by_platform and _undo_learned_refusal(session_id, parent_id):
         # This announcement takes the session off the refused list: its kept
         # refusal came through a parent, and this one names a parent that is
-        # served and refused by nothing. The record of the parent goes with it.
-        _no_memory_undo(session_id)
+        # served and refused by nothing. The decision and the removal are one
+        # acquisition of the lock.
         refusal = ""
     if refusal:
         # Kept in the registry of its own reason: a scope refusal never enters
@@ -638,14 +629,12 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
         if scope_flavoured:
             _scope_refusal_note(session_id, refusal)
         else:
-            _no_memory_note(session_id, refusal)
-            # Record for the undo rule that this learned refusal came through a
-            # parent, and which one. A refusal that did not come through a
-            # refused parent leaves no record to undo from.
-            if _no_memory_known(parent_id):
-                _no_memory_remember_parent(session_id, parent_id)
-            else:
-                _no_memory_forget_parent(session_id)
+            # The record that this learned refusal came through a parent, and
+            # which one, is written by the note itself, and only when the
+            # announced parent is the reason: a session kept as refused for its
+            # own start, its platform or its scope carries no record.
+            through = parent_id if not by_platform and _no_memory_known(parent_id) else None
+            _no_memory_note(session_id, refusal, through_parent=through)
         live = _live_provider_of_session(session_id)
         if live is not None:
             # A provider that was started before Hermes said whose sub-agent
@@ -663,7 +652,7 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
                 live._refuse_no_memory(refusal, own=False, invalid=False, scope=True)
             else:
                 live._no_memory = refusal
-                live._refuse_no_memory(refusal, own=False, invalid=False)
+                live._refuse_no_memory(refusal, own=False, invalid=False, through_parent=through)
     elif isinstance(session_id, str) and session_id and _no_memory_served(parent_id):
         with _NO_MEMORY_SESSIONS_LOCK:
             _NO_MEMORY_SERVED[session_id] = None
@@ -4126,7 +4115,8 @@ class OracleMemoryProvider(MemoryProvider):
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
 
-    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool, scope: bool = False) -> None:
+    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool, scope: bool = False,
+                          through_parent: Any = None) -> None:
         """This session gets no memory (its platform is on the no-memory
         list, it is the fork of such a session, the setting is not valid, or
         *scope* says it was refused for its memory scope): the provider fails
@@ -4146,7 +4136,7 @@ class OracleMemoryProvider(MemoryProvider):
         if scope:
             _scope_refusal_note(self._session_id, refusal)
         else:
-            _no_memory_note(self._session_id, refusal)
+            _no_memory_note(self._session_id, refusal, through_parent=through_parent)
         if invalid:
             logger.error("Oracle memory: %s", refusal)
         elif own and _no_memory_once(refusal):
@@ -8560,6 +8550,14 @@ class OracleMemoryProvider(MemoryProvider):
                 peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host,
                                                reroute_sessions, _rerouted=True)
                 return
+            # The session of the event is checked again where the event ends
+            # because no provider can take it, with the gate's own rule.
+            outcome, refusal = _skill_events_no_memory(reroute_sessions, reroute_op)
+            if outcome == _SKILL_EVENT_SILENT:
+                return
+            if outcome == _SKILL_EVENT_REPORTED:
+                _report_not_known_event(self, reroute_op, skill_name, refusal)
+                return
             # _start_sync_thread refuses (False) only once shutdown has begun;
             # a start that raised is a live provider that got no thread (#91).
             if start_error is None:
@@ -8628,6 +8626,14 @@ class OracleMemoryProvider(MemoryProvider):
                         return
                     peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], nxt[4], _rerouted=True)
                 else:
+                    # The session of the event is checked again where the event
+                    # ends because no provider can take it, with the gate's rule.
+                    outcome, refusal = _skill_events_no_memory(nxt[4], nxt[1])
+                    if outcome == _SKILL_EVENT_SILENT:
+                        return
+                    if outcome == _SKILL_EVENT_REPORTED:
+                        _report_not_known_event(self, nxt[1], skill_name, refusal)
+                        return
                     logger.warning(
                         "on_skill_lifecycle: provider shutting down; dropping coalesced %s of '%s'",
                         nxt[1], skill_name,
