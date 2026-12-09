@@ -113,6 +113,27 @@ _SCOPE_WRITE = "scope_id = :scope"
 # Platforms where the caller is the operator of this machine.
 _SCOPE_LOCAL_PLATFORMS = frozenset({"cli", "tui", "cron", "local", "curator"})
 _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
+# A service scope (HERMES_ORACLE_SCOPE_SERVICE): one named scope for the local
+# sessions of a process that works for a service and not for a person, such as
+# the Kanban worker of a task that came in by mail. Hermes gives every such
+# worker a session and a route of its own ("agent:<agent>:local:dm:local-<id>"),
+# so the route alone gives every run a scope of its own and nothing one run
+# stored is recalled by the next. The scope is "s:<name>": the prefix keeps it
+# apart from every user scope ("u:...") and from 'global', whatever the name.
+# It is bound only for a session whose own key is a local route, or that has
+# no key and runs on a local platform: never for an API-server session, never
+# for a session of a messaging platform, and a fork takes its parent's scope
+# as it always did. The scope KEY stays the session's own key, as for
+# HERMES_ORACLE_SCOPE_API_SESSION, so a tool call's caller key keeps matching.
+_SERVICE_SETTING = "HERMES_ORACLE_SCOPE_SERVICE"
+_SERVICE_PREFIX = "s:"
+_SERVICE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+_LOCAL_ROUTE_RE = re.compile(r"^agent:[^:]+:local:")
+# Fixed words, as for the API-server refusals: the value is not repeated.
+_SERVICE_INVALID = (
+    f"{_SERVICE_SETTING} is set and is not a scope name (lower-case letters, digits, '.', '_' and '-', "
+    "at most 63 characters, starting with a letter or a digit), so no memory scope can be bound"
+)
 # Sentinel for "no scope argument given": distinct from None, which is the
 # scoping-off scope. _insert/_insert_rows/_insert_sql/_insert_binds resolve it
 # to the provider's live _scope_id; a replayed row passes its own captured
@@ -919,7 +940,9 @@ def _api_server_scope(mode: str, key: str, api_session: str) -> _Scope:
     return _Scope(_scope_name(key), key)  # auto: the per-chat scope
 
 
-def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "") -> _Scope:
+def _derive_scope(
+    mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "", service: str = "",
+) -> _Scope:
     """The memory scope of a session, from what Hermes passes to initialize()
     (never from tool arguments or the database user).
 
@@ -927,7 +950,13 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     else 'global' in auto mode and on local platforms, an error otherwise.
     A fork takes the scope of its live *parent* provider or fails closed.
     Platform api_server has rules of its own, with HERMES_ORACLE_SCOPE_API_SESSION
-    (*api_session*) naming the end user in the session id; see _api_server_scope."""
+    (*api_session*) naming the end user in the session id; see _api_server_scope.
+
+    *service* is HERMES_ORACLE_SCOPE_SERVICE. Set, it replaces the scope of a
+    local session (its key is a local route, or it has no key and its platform
+    is a local one) with the service scope "s:<name>", in auto and in required
+    mode; a value that is no scope name fails closed for such a session. It
+    changes nothing for any other session."""
     mode = mode.strip().lower() if isinstance(mode, str) else ""
     if mode in ("", "off"):
         return _Scope()
@@ -946,6 +975,11 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     key = _scope_key(kwargs.get("gateway_session_key"))
     if platform == "api_server":
         return _api_server_scope(mode, key, api_session)
+    service = service.strip() if isinstance(service, str) else ""
+    if service and (_LOCAL_ROUTE_RE.match(key) if key else platform in _SCOPE_LOCAL_PLATFORMS):
+        if not _SERVICE_NAME_RE.fullmatch(service):
+            return _Scope(error=_SERVICE_INVALID)
+        return _Scope(_SERVICE_PREFIX + service, key)
     if key:
         return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
@@ -4044,7 +4078,7 @@ class OracleMemoryProvider(MemoryProvider):
             parent = _live_provider_of_session(kwargs.get("parent_session_id"), exclude=self)
         derived = _derive_scope(
             _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
-            api_session=_setting(_API_SESSION_SETTING),
+            api_session=_setting(_API_SESSION_SETTING), service=_setting(_SERVICE_SETTING),
         )
         if derived.error:
             self._fail_closed(derived.error)

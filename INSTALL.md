@@ -150,6 +150,7 @@ HERMES_ORACLE_ONNX_MODEL=BGE_BASE_EN_V1_5
 # =============================================================================
 # HERMES_ORACLE_SCOPE_MODE=required          # off | auto | required
 # HERMES_ORACLE_SCOPE_API_SESSION=owui       # API-server sessions: owui (Open WebUI) or re:<pattern>
+# HERMES_ORACLE_SCOPE_SERVICE=<name>         # local sessions share the scope s:<name>; set it for one service's process only (README)
 
 # =============================================================================
 # Platforms without memory (optional — see "Platforms without memory" in the README)
