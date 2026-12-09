@@ -673,5 +673,92 @@ class TestFailurePolicy(SharedPoolCase):
         self.assertEqual(len(refs[0].shared.tokens), 1)  # the waiter left nothing behind
 
 
+class TestDeadPoolEvictionFaultInjection(SharedPoolCase):
+    """#59: the dead-pool eviction path, forced end to end.
+
+    PR #55 covered the path with unit tests; during its verification the
+    driver never exercised it, because the throwaway Oracle Free container
+    replaced killed sessions automatically, so no eviction was ever needed.
+    These tests spoof a connection-error response at the driver boundary --
+    the mocked SessionPool hands out a pool whose acquire() raises -- and
+    drive the whole contract through the public initialize()/shutdown()
+    surface: the failed liveness round trip evicts the pool, the pool is
+    rebuilt exactly once, holders keep theirs until release and move over on
+    their next initialize, and the WARNING stays password-scrubbed.
+
+    No sleep synchronizes anything: every step runs on this thread and
+    completes before the next begins, and the fault is armed between two
+    initialize() calls by setting the dead pool's acquire side effect.
+    Nothing else touches the pool in between (the fixture switches the
+    startup scan off), so the ordering is forced, not waited for.
+    """
+
+    def test_connection_error_at_the_driver_boundary_evicts_rebuilds_once_and_moves_holders_over(self):
+        dead, fresh = _raw_pool("dead"), _raw_pool("fresh")
+        # The spoofed response: a connection error where the driver would
+        # answer, carrying the password the way an echoed connect string
+        # would, so the WARNING's scrubbing is exercised as well.
+        fault = RuntimeError("ORA-12541: TNS:cannot connect; credential first-secret rejected")
+        with self.driver(dead, fresh) as (session_pool, ensure_schema):
+            a = self.started("a")  # builds the pool and runs the bootstrap
+            c = self.started("c")  # joins it: a second holder
+            self.assertEqual(session_pool.call_count, 1)
+            self.assertIs(a._pool._p, dead)
+            self.assertIs(c._pool._p, dead)
+
+            # Arm the fault: from here the dead pool cannot open a session.
+            dead.acquire.side_effect = fault
+
+            with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+                b = self.started("b")  # joins the dead pool, fails its liveness round trip
+
+            # The failed round trip evicted the dead pool and rebuilt once.
+            self.assertTrue(b._initialized, b._init_error)
+            self.assertEqual(session_pool.call_count, 2)  # the rebuild happened exactly once
+            self.assertEqual(ensure_schema.call_count, 1)  # ... and repeated no bootstrap
+            self.assertIs(b._pool._p, fresh)
+            self.assertEqual(len(_registry()), 1)
+            self.assertIs(_registry()[0], b._pool_ref.shared)
+            self.assertTrue(a._pool_ref.shared.retired)  # the holder sees it evicted
+            # The rebuilt pool passed its own liveness round trip.
+            self.assertEqual(_statements(fresh), ["SELECT 1 FROM DUAL"])
+
+            # The WARNING names the failure and stays password-scrubbed.
+            warnings = [line for line in logs.output if "liveness check" in line]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("ORA-12541", warnings[0])
+            self.assertIn("******", warnings[0])
+            self.assertNotIn("first-secret", "\n".join(logs.output))
+
+            # Holders keep the dead pool until they let go of it.
+            self.assertIs(a._pool._p, dead)
+            self.assertIs(c._pool._p, dead)
+            dead.close.assert_not_called()
+
+            # The registry never hands the dead pool out again: the next
+            # provider joins the fresh one, and still exactly two builds.
+            d = self.started("d")
+            self.assertEqual(session_pool.call_count, 2)
+            self.assertIs(d._pool, b._pool)
+
+            # A holder moves over on its next initialize, giving the dead
+            # pool up then; the last holder to let go closes it.
+            a.initialize("a-next-session")
+            self.assertIs(a._pool, b._pool)
+            self.assertEqual(session_pool.call_count, 2)
+            self.assertEqual(b.health()["pool_holders"], 3)  # b, d and a
+            dead.close.assert_not_called()  # c still holds it
+            c.shutdown()
+            dead.close.assert_called_once_with()
+            fresh.close.assert_not_called()
+
+            b.shutdown()
+            d.shutdown()
+            fresh.close.assert_not_called()  # a still holds the fresh pool
+            a.shutdown()
+        fresh.close.assert_called_once_with()
+        self.assertEqual(_registry(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
