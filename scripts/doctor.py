@@ -10,11 +10,15 @@ Reports, in order:
      switches (memory.memory_enabled, memory.user_profile_enabled)
   6. the optional rules in force (HERMES_ORACLE_OPTIONAL_RULES, as the
      provider reads it)
-  7. per platform, as Hermes resolves it for a new session: the `memory`
+  7. the platforms whose sessions get no memory from the plugin (its
+     no-memory list), and where the list comes from: the default or
+     HERMES_ORACLE_NO_MEMORY_PLATFORMS
+  8. per platform, as Hermes resolves it for a new session: the `memory`
      toolset, the plugin's own `oracle` toolset, and whether the oracle_*
-     tools reach the platform (yes / only through the tool catalog / no)
+     tools reach the platform (yes / only through the tool catalog / no);
+     for a platform on the no-memory list, that its sessions get no memory
 
-Points 5 and 7 need the interpreter Hermes itself runs on. With any other one
+Points 5 and 8 need the interpreter Hermes itself runs on. With any other one
 the script says so, says how to run it there, and does not end with OK.
 
 The last line is the verdict, and the exit code goes with it:
@@ -236,15 +240,58 @@ def _report_rules(plugin: Any, found: _Findings) -> None:
     print(f"optional rules in force: {', '.join(names) if names else 'none'}{note}")
 
 
+def _report_no_memory(plugin: Any, found: _Findings) -> tuple[Any, ...] | None:
+    """The plugin's no-memory list in force and where it comes from, read by
+    the reader the provider itself uses when a session starts. Returns what
+    that reader returned, for the report per platform; None when it was not
+    read. *plugin* is the copy Hermes loads, None when there is none and this
+    script's own copy is asked. A loaded copy without the list applies none,
+    so this script's copy is not asked in its place."""
+    try:
+        if plugin is not None and not hasattr(plugin, "_no_memory_list"):
+            print("platforms without memory: NOT CHECKED: the plugin Hermes loads has no such list "
+                  "(another version of the plugin)")
+            found.not_checked.append("the platforms without memory")
+            return None
+        plugin = plugin if plugin is not None else common.load_plugin()
+        listing = plugin._no_memory_list()
+        platforms, error, from_setting = listing
+        setting, default = plugin._NO_MEMORY_SETTING, plugin._NO_MEMORY_DEFAULT
+    except Exception as exc:  # noqa: BLE001
+        print(f"platforms without memory: NOT READ ({type(exc).__name__})")
+        found.not_checked.append("the platforms without memory")
+        return None
+    if error:
+        print(f"platforms without memory: every platform: {setting} is not valid ({error})")
+        found.problems.append(
+            f"{setting} is not valid ({error}), so no session of any platform gets memory: correct it in the "
+            "profile's .env and restart Hermes"
+        )
+        return listing
+    source = f"from {setting}" if from_setting else f"the default list; {setting} is not set here"
+    print(f"platforms without memory: {', '.join(platforms) if platforms else 'none'} ({source})")
+    missing = [name for name in default if name not in platforms]
+    if missing:
+        print(f"  note: the default list has {', '.join(missing)}: sessions of {'it' if len(missing) == 1 else 'them'} "
+              "get memory because the setting says so")
+    return listing
+
+
 def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, selected: bool,
-                     found: _Findings) -> None:
+                     found: _Findings, no_memory: tuple[Any, ...] | None = None) -> None:
     """Per platform: the two toolsets as Hermes resolves them for a new
     session, and whether the oracle_* tools reach it.
 
     The facts are Hermes's, asked through the function the plugin's own check
     calls, for the platform the plugin maps a session to. Where the plugin's
     check answers otherwise, one more line says so. The fix is the plugin's
-    text for operators (_oracle_tools_fix)."""
+    text for operators (_oracle_tools_fix).
+
+    A platform the plugin gives no memory (*no_memory* is its list as
+    _report_no_memory read it; the plugin's own _no_memory_refusal is asked
+    for each platform) has that as its consequence: the tools answer with the
+    refusal there, whatever the toolsets are, so it is not counted as a
+    platform the tools do not reach."""
     if any(not hasattr(plugin, name) for name in _RESOLVERS):
         print("toolsets: NOT CHECKED: what Hermes loaded for the provider does not have the checks this script "
               "asks (another version of the plugin, or one that runs outside this process)")
@@ -258,7 +305,8 @@ def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, s
     saved = saved if isinstance(saved, dict) else {}
     # Every platform Hermes knows (a session of one without a saved list runs
     # on its defaults), and every platform that has a saved list.
-    names = sorted({name for name in (*api["platforms"], *saved)
+    # And every platform of the no-memory list: Hermes's registry need not hold it.
+    names = sorted({name for name in (*api["platforms"], *saved, *(no_memory[0] if no_memory else ()))
                     if isinstance(name, str) and _PLAIN_NAME.fullmatch(name)})
     print("toolsets, as Hermes resolves them for a new session"
           + ("" if selected else f" (they apply once memory.provider is {_PROVIDER})") + ":")
@@ -269,6 +317,7 @@ def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, s
             enabled = api["platform_tools"](config, resolve, include_default_mcp_servers=True)
             on = {"memory": "memory" in enabled, "oracle": "oracle" in enabled}
             plugin_off = {toolset: bool(plugin._toolset_off(name, toolset)) for toolset in on}
+            refused = bool(no_memory) and bool(plugin._no_memory_refusal(name, no_memory))
         except Exception as exc:  # noqa: BLE001
             print(f"platform {name}: NOT RESOLVED ({type(exc).__name__})")
             found.not_checked.append(f"the toolsets of {name}")
@@ -279,6 +328,12 @@ def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, s
         kinds = [kind for kind in _SESSION_KINDS if kind != name and plugin._toolset_platform(kind) == name]
         if kinds:
             notes.append(f"{' and '.join(kinds)} sessions run on it")
+        if refused:
+            why = (f"{plugin._NO_MEMORY_SETTING} is not valid" if no_memory[1]
+                   else f"it is on the plugin's no-memory list ({plugin._NO_MEMORY_SETTING})")
+            print(f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
+                  f"oracle {'on' if oracle_on else 'off'}; no memory for a session of this platform: {why}")
+            continue
         print(f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
               f"oracle {'on' if oracle_on else 'off'}; the oracle_* tools reach it: {reach}")
         differs = [toolset for toolset in on if not on[toolset] and not plugin_off[toolset]]
@@ -347,8 +402,9 @@ def run(args: argparse.Namespace) -> int:
         _check_switches(*hermes, found)
         plugin = _session_plugin(hermes[0], found)
     _report_rules(plugin, found)
+    no_memory = _report_no_memory(plugin, found)
     if hermes is not None and plugin is not None:
-        _report_toolsets(*hermes, plugin, selected, found)
+        _report_toolsets(*hermes, plugin, selected, found, no_memory)
 
     # The verdict is the last line also where both streams end in one file.
     sys.stdout.flush()

@@ -76,6 +76,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user. `required` mode refuses API-server sessions without it — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | `webhook,msgraph_webhook` | Platforms whose sessions get no memory from the plugin: platform names separated by commas (the value replaces the default list), or `none` — see [Platforms without memory](#platforms-without-memory) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
@@ -305,6 +306,44 @@ CREATE INDEX HERMES_AGENT_MEMORY_SCOPE_IDX ON HERMES_AGENT_MEMORY (scope_id);
 
 Limits: scoping separates the users of a frontend. It does not separate agents or profiles that share one identity, and it is not a database security boundary — every session connects as the same database user.
 
+### Platforms without memory
+
+Hermes treats what a webhook delivers as untrusted third-party content and gives the platform `webhook` no `memory` toolset. The plugin follows that in everything it does. A session of a platform on the plugin's no-memory list gets no memory from it:
+
+- Nothing is recalled into its turns, and it is sent no memory rules and no standing instructions.
+- Its turns, its session note, its skill events and its built-in memory writes are not stored: not by its own provider, not through the provider of another session in the same process, and not in the [local store](#rows-kept-to-be-written-again) of rows to be written again.
+- The `oracle_*` tools stay in its tool list, because Hermes resolves a plugin's toolset for every platform, and each of them answers with the sentence below. A call made after the session has ended is answered the same way.
+- The agents such a session starts (sub-agents, forks) get no memory either.
+
+By default the list holds `webhook` and `msgraph_webhook`, the platform of Microsoft Graph change notifications, which Hermes also turns into a prompt. The list is decided before the scope rules, so this holds in every `HERMES_ORACLE_SCOPE_MODE`.
+
+`HERMES_ORACLE_NO_MEMORY_PLATFORMS` in the profile's `.env` changes the list; restart Hermes afterwards.
+
+| Value | Platforms without memory |
+|---|---|
+| not set | `webhook`, `msgraph_webhook` |
+| `none` | none: sessions of every platform get memory, as before this rule existed |
+| `webhook,msgraph_webhook,email` | the platforms named. The value replaces the default list, so name the default platforms again to keep them |
+
+Names are compared in lower case, blanks around a name and empty entries are ignored, and a name written twice counts once. Any other value is not valid: a name with characters other than letters, digits, `_` and `-`, or `none` beside names. Nobody can say which platform a broken entry was meant to name, so every session of every platform is then refused, with one ERROR line per session start that names the setting, until the value is corrected. Where the setting is set and the list lacks a platform of the default list, one WARNING per process names that platform.
+
+What such a session is told is one fixed sentence, in the provider's block of the system prompt where Hermes shows that block, in the error of every `oracle_*` tool, and in `health()["init_error"]`:
+
+```text
+Oracle memory is off here: platform 'webhook' is on the plugin's no-memory list (HERMES_ORACLE_NO_MEMORY_PLATFORMS), so nothing is recalled, stored or searched for its sessions or the agents they start, and only the operator can change that.
+```
+
+The log has one WARNING per process and platform, at the first refusal, and nothing per session or per turn.
+
+- **Taking a platform off the list** gives its sessions memory as before: recall, the rows written without a tool call, and the tools; with `HERMES_ORACLE_SCOPE_MODE=off` in the one shared store. Sessions that work on third-party content then read and write the same memory as every other session. `HERMES_ORACLE_NO_MEMORY_PLATFORMS=webhook` gives the sessions of Microsoft Graph notifications memory and keeps it from webhook sessions.
+- **A route that sets `toolsets`** can give a webhook session the `memory` toolset in Hermes. The plugin still refuses the session until the platform is taken off the list.
+- **A route with `cron_job`** starts no webhook session: it runs as the cron job, with the memory of the `cron` platform.
+- **A skill event that Hermes sends without a session id** (a skill that a route loads before the first turn) cannot be assigned to a session and is handled as before.
+- **The bound.** To refuse a call that reaches another session's provider, the plugin keeps the ids of the sessions it refused, up to 50,000 in one process. Past that number it no longer knows every refused session, so a tool call or skill event that names a session is then served only where the session has a provider of its own or is the announced sub-agent of such a session; one ERROR line says so, and a restart of Hermes ends it. A refused session is never served because of the bound. What it costs until the restart: a tool call that names a session whose provider has shut down, or a sub-agent Hermes did not announce, is answered with a sentence that says so in place of a result, and a skill event that names such a session is not stored. That event can belong to a session that has memory, so each one is reported at WARNING as `on_skill_lifecycle: dropping <action> event for skill '<skill>': this process no longer keeps track of every session it refused under the plugin's no-memory list (HERMES_ORACLE_NO_MEMORY_PLATFORMS) and the session of this event is not known to be a served one; restarting Hermes ends this`, and counted in `write_drops["lifecycle"]` of the live provider that would have written it (see [Write failures](#write-failures)). The event of a session the plugin still knows as refused gets no line and no count.
+- [`scripts/doctor.py`](#checking-a-deployment-scriptsdoctorpy) prints the list in force and where it comes from, and says for each platform on it that its sessions get no memory.
+
+> **Upgrade note.** Before this change a session of `webhook` or `msgraph_webhook` was served like any other. An install that relies on memory in such sessions has to take the platform off the list, as above.
+
 ## Tools
 
 | Tool | Purpose |
@@ -432,6 +471,7 @@ a gateway that faces the public.
 | The plugin's own `oracle` toolset | no | every platform |
 | Whether the `oracle_*` tools reach a session | no | every platform |
 | The optional rules in force (`HERMES_ORACLE_OPTIONAL_RULES`) | no | yes |
+| The platforms without memory (`HERMES_ORACLE_NO_MEMORY_PLATFORMS`) | no | yes |
 
 The provider reports itself available when its driver and settings are there, and Hermes loads it on that answer: a session whose toolsets are both off still gets recall and the memory rules through it. So `Status: available` says nothing about the tools. Run the doctor for that, with the interpreter Hermes itself runs on, from the plugin's directory:
 
@@ -453,17 +493,20 @@ memory.memory_enabled: on
 memory.user_profile_enabled: on
 plugin as Hermes loads it: version <plugin version>
 optional rules in force: oracle_only
+platforms without memory: webhook, msgraph_webhook (the default list; HERMES_ORACLE_NO_MEMORY_PLATFORMS is not set here)
 toolsets, as Hermes resolves them for a new session:
 platform cli (saved list; tui and desktop sessions run on it): memory off, oracle off; the oracle_* tools reach it: no
 platform cron (no saved list): memory on, oracle on; the oracle_* tools reach it: yes
 platform telegram (saved list): memory off, oracle on; the oracle_* tools reach it: only through the tool catalog
+platform webhook (no saved list): memory off, oracle on; no memory for a session of this platform: it is on the plugin's no-memory list (HERMES_ORACLE_NO_MEMORY_PLATFORMS)
 to get the tools back on cli: take `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, where the list `platform_toolsets.cli` exists, add `oracle` to it, then start a new session
 doctor: ATTENTION: no oracle_* tool reaches cli; everything else that was checked is fine
 ```
 
 - **Platforms.** Every platform Hermes knows is listed, with or without a saved toolset list, and every platform that has a saved list: a session of a platform without one runs on the platform's defaults minus `agent.disabled_toolsets`. The lines say what Hermes resolves for a new session; the doctor asks Hermes, in a process that loaded the plugin as a session does.
 - **`yes`**: the `memory` toolset is on, and Hermes gives the session the provider's tools. **`only through the tool catalog`**: `memory` is off and the plugin's `oracle` toolset is on, so Hermes offers the tools through its catalog (`tool_search`, then `tool_describe`, then `tool_call`). **`no`**: both are off, or `memory` is off and the plugin's toolset did not register. The line that follows names the fix, as in the section above.
-- **`note:`** under a platform: Hermes resolves no `memory` toolset there by default (`webhook` on Hermes 0.21.6 and 0.23.6), and the plugin does not count that as switched off. A session of that platform is sent no rules digest and no notice about missing tools.
+- **`platforms without memory:`** is the plugin's [no-memory list](#platforms-without-memory) in force, and whether it is the default list or comes from `HERMES_ORACLE_NO_MEMORY_PLATFORMS`. A platform on it has `no memory for a session of this platform` in place of the answer about the tools, whatever its toolsets are, and is not counted as a platform the tools do not reach. Every platform of the list has a line, also one Hermes does not list. A setting that is not valid is a `PROBLEM:`; a list from the setting that lacks a default platform has a `note:` that names it.
+- **`note:`** under a platform: Hermes resolves no `memory` toolset there by default, and the plugin does not count that as switched off. A session of that platform is sent no rules digest and no notice about missing tools. `webhook` is such a platform on Hermes 0.21.6 and 0.23.6; the note shows for it only once it has been taken off the no-memory list.
 - **Nothing secret is printed**: names of settings, never their values; of a failed connection the error codes (`ORA-…`, `DPY-…`) and the error type, never the driver's message, which can name the host and the wallet directory.
 
 The last line is the verdict:
@@ -475,7 +518,7 @@ The last line is the verdict:
 | `doctor: FAILED: <n> problems, …` | 1 | a problem was found; each is a `PROBLEM:` line on stderr. `memory.provider` not set to `oracle` is one: no session loads the plugin then |
 | `doctor: INCOMPLETE: not checked: …` | 3 | what was checked is fine, and the checks named were not made |
 
-`python3 scripts/doctor.py` with an interpreter that cannot import Hermes still checks the driver, the settings, the connection and the optional rules. It cannot read the Hermes configuration: it says so, says how to run it so that it can, and ends with `INCOMPLETE` (or `FAILED`), never with `OK`.
+`python3 scripts/doctor.py` with an interpreter that cannot import Hermes still checks the driver, the settings, the connection, the optional rules and the no-memory list. It cannot read the Hermes configuration: it says so, says how to run it so that it can, and ends with `INCOMPLETE` (or `FAILED`), never with `OK`.
 
 ### Rows from a shell: `scripts/memory_cli.py`
 
