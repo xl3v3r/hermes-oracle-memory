@@ -16,6 +16,11 @@ could be removed and the whole suite still passed:
 7. a skill the writer refuses to store (an invalid frontmatter name, a stored
    copy whose file is live elsewhere) is named in a WARNING.
 
+#91: the WARNING of row 4 names the reason that applies. A writer is not
+started for one of two reasons -- the provider has begun to shut down, or the
+interpreter refused a new thread -- and the line said "provider shutting down"
+for both.
+
 Every event goes in through the public hook. Fully mocked; no database.
 """
 
@@ -329,6 +334,88 @@ class TestWriterThatCannotStart(_LiveSetCase):
         self.assertEqual(a.health()["write_drops"], ZERO)
         self.assertEqual(b.health()["write_drops"], ZERO)
         _released(self, b, "replaced")
+
+
+class TestDropNamesTheReasonThatApplies(_LiveSetCase):
+    """#91: a writer is not started either because shutdown has begun or
+    because the thread could not be started. The WARNING names the one that
+    happened: a provider that is live is not reported as shutting down, and
+    the error of a start that raised is not left at DEBUG."""
+
+    DROPPING = "on_skill_lifecycle: dropping ingest of '%s': %s and no live peer to route to"
+
+    def test_refused_start_names_the_shutdown(self):
+        p, _, _ = _live_provider("sess-A")
+        with _profile_home(), \
+                _stops_before_its_writer_starts(p), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_skill_lifecycle("edited", "why-stopping")
+        self.assertTrue(p._write_stop.is_set())  # shutdown has begun
+        self.assertEqual(_messages(cm), [self.DROPPING % ("why-stopping", "provider shutting down")])
+        self.assertEqual(p.health()["write_drops"], ONE_EVENT)
+
+    def test_thread_that_cannot_be_started_names_the_thread_and_its_error(self):
+        p, _, _ = _live_provider("sess-A")
+        with _profile_home("why-no-thread"), \
+                _no_new_threads(), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_skill_lifecycle("edited", "why-no-thread")
+        # The provider is live: its pool is open and no shutdown has begun.
+        self.assertFalse(p._write_stop.is_set())
+        self.assertIsNotNone(p._pool)
+        msgs = _messages(cm)
+        self.assertEqual(
+            msgs,
+            [self.DROPPING % ("why-no-thread", "the writer thread could not be started (can't start new thread)")],
+        )
+        self.assertNotIn("shutting down", msgs[0])
+        self.assertEqual(p.health()["write_drops"], ONE_EVENT)
+        _released(self, p, "why-no-thread")
+
+    def test_only_the_first_line_of_the_error_is_in_the_warning(self):
+        p, _, _ = _live_provider("sess-A")
+        error = RuntimeError("can't start new thread\nsecond line of the error")
+        with _profile_home(), \
+                patch.object(threading.Thread, "start", side_effect=error), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_skill_lifecycle("archived", "why-one-line")
+        msgs = _messages(cm)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("dropping archive of 'why-one-line': the writer thread could not be started", msgs[0])
+        self.assertIn("(can't start new thread)", msgs[0])
+        self.assertNotIn("second line", msgs[0])
+
+    def test_error_without_a_text_is_still_a_thread_that_could_not_be_started(self):
+        p, _, _ = _live_provider("sess-A")
+        with _profile_home(), \
+                patch.object(threading.Thread, "start", side_effect=RuntimeError()), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.on_skill_lifecycle("edited", "why-no-text")
+        self.assertEqual(
+            _messages(cm),
+            [self.DROPPING % ("why-no-text", "the writer thread could not be started (RuntimeError)")],
+        )
+
+    def test_rerouted_event_names_the_reason_of_the_provider_that_gave_it_up(self):
+        # A has begun to shut down and hands the event to its live peer B,
+        # which cannot start a thread. B is the one that drops it: the reason
+        # is B's, and B is not shutting down.
+        a, _, _ = _live_provider("sess-A")
+        b, _, _ = _live_provider("sess-B")
+        with _profile_home("why-rerouted"), \
+                _stops_before_its_writer_starts(a), \
+                _no_new_threads() as start, \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            a.on_skill_lifecycle("edited", "why-rerouted")
+        self.assertEqual(start.call_count, 1)  # B's writer; A refused before starting one
+        self.assertFalse(b._write_stop.is_set())
+        self.assertEqual(
+            _messages(cm),
+            [self.DROPPING % ("why-rerouted", "the writer thread could not be started (can't start new thread)")],
+        )
+        self.assertEqual(a.health()["write_drops"], ZERO)
+        self.assertEqual(b.health()["write_drops"], ONE_EVENT)
+        _released(self, b, "why-rerouted")
 
 
 class TestSkillTheWriterRefusesIsNamed(_LiveSetCase):

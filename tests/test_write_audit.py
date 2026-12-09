@@ -1077,6 +1077,45 @@ class TestLogScan(_AuditCase):
                 self.assertFalse(event["recoverable"])
                 self.assertIn(f"reason={reason!r}", self._scan_text(files))
 
+    def test_lines_of_a_writer_that_was_not_started_as_the_provider_logs_them(self):
+        # #91: the line says why the writer was not started. The scan names
+        # each of the two reasons, taken from the provider itself, and does
+        # not copy the error of a start that raised.
+        import threading
+
+        import tests.conftest  # noqa: F401
+        import __init__ as oracle_plugin
+
+        def refused(p):  # shutdown has begun
+            return patch.object(p, "_start_sync_thread", return_value=False)
+
+        def no_thread(p):
+            return patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread"))
+
+        cases = (
+            (refused, "provider shutting down and no live peer to route to"),
+            (no_thread, "the writer thread could not be started"),
+        )
+        for cannot_start, reason in cases:
+            with self.subTest(reason=reason):
+                p = oracle_plugin.OracleMemoryProvider()
+                with cannot_start(p), self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+                    p._schedule_skill_lifecycle("my-skill", "archive", [], "host-a")
+                self.assertEqual(len(logs.records), 1)
+                message = logs.records[0].getMessage()
+                self.assertTrue(message.startswith("on_skill_lifecycle: dropping archive of 'my-skill': "), message)
+                files = {"agent.log": _log_line(message)}
+                events = self._events(files)
+                self.assertEqual(len(events), 1)
+                event = events[0]
+                self.assertEqual((event["kind"], event["action"], event["skill"], event["reason"]),
+                                 ("lifecycle-event-dropped", "archive", "my-skill", reason))
+                self.assertFalse(event["recoverable"])
+                text = self._scan_text(files)
+                self.assertIn(f"reason={reason!r}", text)
+                for report in (text, self._scan_raw(files, "json")):
+                    self.assertNotIn("can't start new thread", report)
+
     def test_rotated_logs_are_read(self):
         report = self._scan({
             "agent.log": _log_line("oracle background insert dropped: provider shut down; kind=turn "
