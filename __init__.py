@@ -303,6 +303,25 @@ _NO_MEMORY_UNKNOWN = (
     f"under the plugin's no-memory list ({_NO_MEMORY_SETTING}), and this session has no memory provider of "
     "its own and is not known as the sub-agent of a session that has one. Restarting Hermes ends this."
 )
+# The sentence a session that got no memory scope is refused with (#74/#100):
+# an API-server session nobody can be named for, a required mode without an
+# identity, a fork whose parent has no live provider, a scope setting that
+# cannot be read. Fixed words, true for every reason the scope rules refuse
+# for. The reason itself -- the mode and what is missing -- stays in
+# health()["init_error"], in the prompt block and in the reply of the session's
+# own provider; this is what another provider of the process answers with.
+_SCOPE_REFUSAL = (
+    "Oracle memory is off here: no memory scope could be bound for this session, so nothing is recalled, "
+    "stored or searched for it or the agents it starts."
+)
+# The sentence a call that names a session the scope-refused registry no longer
+# keeps is answered with, once that registry reached its bound: such an id cannot
+# be told from one that was refused for its scope and dropped, so it is refused.
+_SCOPE_UNKNOWN = (
+    "Oracle memory is off for this call: this process no longer keeps track of every session it refused "
+    "for its memory scope, and this session has no memory provider of its own and is not known as the "
+    "sub-agent of a session that has one. Restarting Hermes ends this."
+)
 # The ids of the sessions refused in this process, each with its sentence:
 # what a tool call or a skill event is checked against when it reaches a
 # provider other than the session's own (the handlers of the plugin's toolset
@@ -328,17 +347,31 @@ _NO_MEMORY_SESSIONS_LOCK = threading.Lock()
 _NO_MEMORY_FORGOT = False
 # Lines that are logged once per process, by their key.
 _NO_MEMORY_LOGGED: set[Any] = set()
+# The ids of the sessions refused for their memory scope (#74/#100), each with
+# the sentence above. A separate registry from _NO_MEMORY_SESSIONS, under the
+# same lock: a flood of short-lived API-server refusals must never evict a
+# no-memory-platform refusal, trip _NO_MEMORY_FORGOT or fire the line that
+# names the no-memory list. It has its own bound and its own forgotten flag,
+# kept apart from the no-memory ones: at most _SCOPE_REFUSED_SESSIONS_MAX ids
+# are kept, the oldest is dropped past it and _SCOPE_REFUSAL_FORGOT is set for
+# the rest of the process, with one line of its own naming the scope. A session
+# that is then no longer known is refused as one that may have been, never served.
+_SCOPE_REFUSED_SESSIONS_MAX = 50000
+_SCOPE_REFUSED_SESSIONS: "OrderedDict[str, str]" = OrderedDict()
+_SCOPE_REFUSAL_FORGOT = False
 
 
 def _reset_no_memory_state() -> None:
     """Forget the refused sessions and the lines already logged (tests;
     Hermes never calls this)."""
-    global _NO_MEMORY_FORGOT
+    global _NO_MEMORY_FORGOT, _SCOPE_REFUSAL_FORGOT
     with _NO_MEMORY_SESSIONS_LOCK:
         _NO_MEMORY_SESSIONS.clear()
         _NO_MEMORY_SERVED.clear()
         _NO_MEMORY_LOGGED.clear()
         _NO_MEMORY_FORGOT = False
+        _SCOPE_REFUSED_SESSIONS.clear()
+        _SCOPE_REFUSAL_FORGOT = False
 
 
 def _no_memory_list() -> tuple[tuple[str, ...], str, bool]:
@@ -412,6 +445,43 @@ def _no_memory_forget(session_id: Any) -> None:
         _NO_MEMORY_SESSIONS.pop(session_id, None)
 
 
+def _scope_refusal_note(session_id: Any, refusal: str) -> None:
+    """Keep *session_id* as refused for its memory scope with *refusal*, in the
+    separate registry of _SCOPE_REFUSED_SESSIONS. A no-memory-platform refusal
+    is never touched by it, and vice versa. See _NO_MEMORY_SESSIONS for the
+    bound: at most _SCOPE_REFUSED_SESSIONS_MAX ids are kept, the oldest is
+    dropped past it and _SCOPE_REFUSAL_FORGOT is set for the rest of the
+    process, with one line of its own naming the scope, never the no-memory
+    list."""
+    global _SCOPE_REFUSAL_FORGOT
+    if not isinstance(session_id, str) or not session_id:
+        return
+    with _NO_MEMORY_SESSIONS_LOCK:
+        _SCOPE_REFUSED_SESSIONS[session_id] = refusal
+        if len(_SCOPE_REFUSED_SESSIONS) <= _SCOPE_REFUSED_SESSIONS_MAX:
+            return
+        _SCOPE_REFUSED_SESSIONS.popitem(last=False)
+        first, _SCOPE_REFUSAL_FORGOT = not _SCOPE_REFUSAL_FORGOT, True
+    if first:
+        logger.error(
+            "Oracle memory: more than %d sessions were refused for their memory scope since this process "
+            "started, and the oldest of them is no longer kept track of. From now on a tool call or a skill "
+            "event that names such a session is served only where the session has a live memory provider of "
+            "its own or was announced as the sub-agent of one that has; any other is refused, because it "
+            "cannot be told from a refused one. Restart Hermes to end this. This is logged once per process.",
+            _SCOPE_REFUSED_SESSIONS_MAX,
+        )
+
+
+def _scope_refusal_known(session_id: Any) -> str:
+    """The sentence *session_id* was refused for its scope with, "" when it is
+    not kept."""
+    if not isinstance(session_id, str):
+        return ""
+    with _NO_MEMORY_SESSIONS_LOCK:
+        return _SCOPE_REFUSED_SESSIONS.get(session_id, "")
+
+
 def _no_memory_known(session_id: Any) -> str:
     """The sentence *session_id* was refused with, "" when it is not kept."""
     if not isinstance(session_id, str):
@@ -434,13 +504,26 @@ def _no_memory_served(session_id: Any) -> bool:
 
 def _no_memory_session(session_id: Any) -> str:
     """Why a call that names *session_id* is refused, "" when it is served.
-    A session that was refused has its sentence. Once an id had to be
-    dropped (_NO_MEMORY_FORGOT), a session that is not known to be served is
-    refused as well. A call that names no session is not one of a session."""
+    A session that was refused -- for its platform or for its scope -- has its
+    sentence. Once either registry had to drop ids (_NO_MEMORY_FORGOT or
+    _SCOPE_REFUSAL_FORGOT), a session that is not known to be served is refused
+    as well, with the sentence of the registry that forgot it. A call that
+    names no session is not one of a session."""
     known = _no_memory_known(session_id)
-    if known or not _NO_MEMORY_FORGOT or not isinstance(session_id, str) or not session_id:
+    if known:
         return known
-    return "" if _no_memory_served(session_id) else _NO_MEMORY_UNKNOWN
+    scope_known = _scope_refusal_known(session_id)
+    if scope_known:
+        return scope_known
+    if not isinstance(session_id, str) or not session_id:
+        return ""
+    if _no_memory_served(session_id):
+        return ""
+    if _SCOPE_REFUSAL_FORGOT:
+        return _SCOPE_UNKNOWN
+    if _NO_MEMORY_FORGOT:
+        return _NO_MEMORY_UNKNOWN
+    return ""
 
 
 def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> str:
@@ -449,21 +532,33 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
     sentence that platform is refused with, "" when it is served). Returns
     the sentence the session is refused with, "" when it is not refused.
 
-    A session that is refused already, whose parent is, or whose platform is
-    on the no-memory list is kept as refused. It often has no memory provider
+    A session that is refused already -- for its platform or for its scope --,
+    whose parent is, or whose platform is on the no-memory list is kept as
+    refused, in the registry of its own reason. It often has no memory provider
     of its own to refuse it (a sub-agent has none by default), so its tool
     calls and skill events are refused by this id. The sub-agent of a served
     session is kept as served, for the time after the bound of
     _NO_MEMORY_SESSIONS was reached."""
-    refusal = _no_memory_known(session_id) or _no_memory_known(parent_id) or by_platform
+    nm = _no_memory_known(session_id) or _no_memory_known(parent_id)
+    sc = _scope_refusal_known(session_id) or _scope_refusal_known(parent_id)
+    refusal = nm or sc or by_platform
     if refusal:
-        _no_memory_note(session_id, refusal)
+        # Kept in the registry of its own reason: a scope refusal never enters
+        # the no-memory registry, and a no-memory refusal never enters this one.
+        scope_flavoured = bool(sc) and not nm
+        if scope_flavoured:
+            _scope_refusal_note(session_id, refusal)
+        else:
+            _no_memory_note(session_id, refusal)
         live = _live_provider_of_session(session_id)
         if live is not None:
             # A provider that was started before Hermes said whose sub-agent
             # its session is, or before the list changed: it stops serving here.
-            live._no_memory = refusal
-            live._refuse_no_memory(refusal, own=False, invalid=False)
+            if scope_flavoured:
+                live._refuse_no_memory(refusal, own=False, invalid=False, scope=True)
+            else:
+                live._no_memory = refusal
+                live._refuse_no_memory(refusal, own=False, invalid=False)
     elif isinstance(session_id, str) and session_id and _no_memory_served(parent_id):
         with _NO_MEMORY_SESSIONS_LOCK:
             _NO_MEMORY_SERVED[session_id] = None
@@ -3734,6 +3829,10 @@ class OracleMemoryProvider(MemoryProvider):
         self._scope_bound = not derived.error
         if derived.error:
             self._fail_closed(derived.error)
+            # Refused for its memory scope (#74): kept by its session id in the
+            # separate registry, so no other provider of the process answers,
+            # recalls or stores for it. The reason itself stays in _init_error.
+            _scope_refusal_note(self._session_id, _SCOPE_REFUSAL)
             return
         # Decided: this session is served. An earlier refusal of this
         # instance ends here and nowhere above, so an instance that is
@@ -3819,13 +3918,14 @@ class OracleMemoryProvider(MemoryProvider):
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
 
-    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool) -> None:
+    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool, scope: bool = False) -> None:
         """This session gets no memory (its platform is on the no-memory
-        list, it is the fork of such a session, or the setting is not valid):
-        the provider fails closed, without a scope, and the session id is
-        kept so that no other provider of the process answers or stores for
-        it. self._no_memory holds the sentence from here on; what it switches
-        off is at each place that reads it.
+        list, it is the fork of such a session, the setting is not valid, or
+        *scope* says it was refused for its memory scope): the provider fails
+        closed, without a scope, and the session id is kept -- in the registry
+        of its own reason -- so that no other provider of the process answers
+        or stores for it. self._no_memory holds the sentence from here on; what
+        it switches off is at each place that reads it.
 
         The report is one line. For a platform on the list it is logged once
         per process and platform, at WARNING: every delivery is a session of
@@ -3835,7 +3935,10 @@ class OracleMemoryProvider(MemoryProvider):
         the parent's platform is the report."""
         self._scope_id, self._scope_key, self._scope_inherited, self._scope_ns = None, "", False, ""
         self._fail_closed(refusal, log=False)
-        _no_memory_note(self._session_id, refusal)
+        if scope:
+            _scope_refusal_note(self._session_id, refusal)
+        else:
+            _no_memory_note(self._session_id, refusal)
         if invalid:
             logger.error("Oracle memory: %s", refusal)
         elif own and _no_memory_once(refusal):
@@ -5019,11 +5122,14 @@ class OracleMemoryProvider(MemoryProvider):
 
         embed=False stores the row without an embedding (see _insert).
         """
-        if self._refused:
+        if self._refused or self._no_memory:
             # A session without memory, by the no-memory list or because no
             # scope could be bound: its rows are not queued, not handed to
             # another provider, not kept in the local store, and are no loss
             # to report or count. The line of the refusal was the report.
+            # Both flags are tested: the sentence reaches a provider that is
+            # already serving before the flag is raised, so a write landing
+            # between the two still finds the session shut.
             return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
@@ -5467,7 +5573,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         A session without memory has no mirror: nothing is queued, handed
         over, reported or counted for it."""
-        if self._refused:
+        if self._refused or self._no_memory:
             return
         if self._pool is None or self._write_stop.is_set():
             live = self._live_provider_for(unit["session_id"]) if self._initialized else None
@@ -7699,10 +7805,14 @@ class OracleMemoryProvider(MemoryProvider):
     ) -> None:
         if isinstance(new_session_id, str) and new_session_id:
             self._session_id = new_session_id
-            # The no-memory rule goes with the provider: a refused one stays
-            # refused under its new session id, and a served one serves it.
+            # The refusal goes with the provider: a refused one stays refused
+            # under its new session id, and a served one serves it.
             if self._no_memory:
                 _no_memory_note(new_session_id, self._no_memory)
+            elif self._refused:
+                # Refused for its memory scope (#74): the new session id is
+                # refused as well, kept in the registry of that reason.
+                _scope_refusal_note(new_session_id, _SCOPE_REFUSAL)
             else:
                 _no_memory_forget(new_session_id)
         if reset:
@@ -7938,11 +8048,17 @@ class OracleMemoryProvider(MemoryProvider):
         refusal = _no_memory_session(sid)
         # Refused because the session is not known to be a served one, not
         # because it is known as refused: the one refusal that can be a loss.
-        not_known = refusal == _NO_MEMORY_UNKNOWN
+        not_known = refusal == _NO_MEMORY_UNKNOWN or refusal == _SCOPE_UNKNOWN
         if refusal and not not_known:
-            # The event of a session without memory: it is not stored through
-            # any provider, and it is no loss to report or count.
-            return
+            # The event of a session without memory. Every skill event of a
+            # session of a no-memory platform is dropped in silence. A session
+            # refused for its scope keeps #111's rule: its skill-use rows are
+            # skipped in silence, so no provider of the process stores them,
+            # while a corpus event -- the operator's data -- is routed and
+            # reported as before. Neither is a loss of this provider's session.
+            scope_refusal = bool(_scope_refusal_known(sid)) and not _no_memory_known(sid)
+            if not (scope_refusal and action not in ("used", "loaded")):
+                return
         target = None if not_known else (
             _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True))
         user_scoped = self._user_scoped()
@@ -7968,9 +8084,14 @@ class OracleMemoryProvider(MemoryProvider):
                        "is live in this process")
             counted = self
             if not_known:
-                why = ("this process no longer keeps track of every session it refused under the plugin's "
-                       f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
-                       "served one; restarting Hermes ends this")
+                if refusal == _SCOPE_UNKNOWN:
+                    why = ("this process no longer keeps track of every session it refused for its memory "
+                           "scope and the session of this event is not known to be a served one; "
+                           "restarting Hermes ends this")
+                else:
+                    why = ("this process no longer keeps track of every session it refused under the plugin's "
+                           f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
+                           "served one; restarting Hermes ends this")
                 # The provider that would have written the row serves a
                 # session, so its counts are read: in health(), in its tool
                 # replies and when its session ends. This one may be retired

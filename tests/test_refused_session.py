@@ -119,16 +119,6 @@ def _settle(p):
         p._write_worker.join(10)
 
 
-def _digest(p, **kwargs):
-    """What pre_llm_call hands to a first turn whose block Hermes withheld."""
-    with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False):
-        result = p.pre_llm_call(platform="cli", is_first_turn=True, **kwargs)
-    assert isinstance(result, dict), result
-    return result["context"]
-
-
 class _Case(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="hom-refused-"))
@@ -513,6 +503,33 @@ class TestTheSecondStartOfARefusedInstance(_Case):
         self.start_again(p, REFUSED[4], "_no_memory_list", during)
         self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
 
+    def test_a_refused_instance_whose_next_start_serves_is_silent_before_the_scope_binds(self):
+        # The served side of #111: the instance was refused for its scope and
+        # its next start will serve it. Held where the scope is derived -- before
+        # it is bound -- a write finds the instance the refused one it still is:
+        # nothing is said, counted or kept, and the start then serves as usual.
+        p = self.refused(REFUSED[0])
+        served = MagicMock()
+        held = []
+        real_derive = oracle_plugin._derive_scope
+        writes = self.writes_of_a_session(p, REFUSED[0])
+
+        def wait_here(*args, **kwargs):
+            if not held:
+                held.append(True)
+                writes()
+            return real_derive(*args, **kwargs)
+
+        with patch.object(oracle_plugin, "_derive_scope", side_effect=wait_here):
+            _, builder = _start("off", home=self.home, provider=p, pool=served,
+                                session_id=SESSION, platform="cli")
+        self.assertEqual(held, [True], "the start did not reach the place it was to be held at")
+        builder.assert_called_once()  # the start served: the pool was built
+        self.assertIs(p._pool, served)
+        self.assertFalse(p._refused)
+        self.assertNotEqual(p.health()["scope"], "refused")
+        self.assert_nothing_lost(p)
+
 
 class TestMemoryMirrorOfARefusedSession(_Case):
     """Not named in #85 or #103, and held to the same rule here: the entry is
@@ -640,14 +657,17 @@ class TestPromptOfARefusedSession(_Case):
                 self.assertEqual(block, f"# Oracle 26ai Memory\nUnavailable ({p._init_error}). {ORACLE_ONLY}")
                 self.assertNotIn("Standing instructions", block)
 
-    def test_the_first_turn_digest_has_no_failed_read_line_either(self):
+    def test_the_first_turn_digest_is_the_refused_form(self):
+        # The scope refusal is recorded, so the digest path refuses the session
+        # too: the hook stops at the refused-session gate and injects no rules,
+        # no standing instructions and no failed-read line -- the refused form,
+        # the way a session of a no-memory platform is handled.
         for case in REFUSED:
             with self.subTest(case[0]):
                 p = self.refused(case, rules="oracle_only")
                 with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                    context = _digest(p, session_id=SESSION)
-                self.assertNotIn("Standing instructions", context)
-                self.assertNotIn("could not be read", context)
+                    self.assertIsNone(
+                        p.pre_llm_call(platform="cli", is_first_turn=True, session_id=SESSION))
 
     def test_an_outage_still_says_until_it_is_reachable(self):
         p = self.outage()
