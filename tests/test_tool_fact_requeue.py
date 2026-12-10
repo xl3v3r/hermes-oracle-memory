@@ -29,8 +29,9 @@ of promising a re-queue that never comes.
 
 These tests cover: what each write path stores, that the host is get_host_id()
 and nothing else, the update path (both NULL-embedding routes, the embedding
-route and a tags-only update), the wording of every line that reports a row
-left without an embedding, the claim by the same host's next start, the
+route with and without tags, and a tags-only update), what happens when a row's
+existing metadata refuses the stamp, the wording of every line that reports a
+row left without an embedding, the claim by the same host's next start, the
 non-claim by another host and by a host-less legacy row, and that the new key
 changes nothing for the readers and filters of metadata. Fully mocked; no
 database, no real HOME, no network.
@@ -67,6 +68,18 @@ HOST = "testbox"
 WORK_HOST = "testbox-work"
 # What every line that reports a row left without an embedding now says.
 FATE = oracle_plugin._NULL_EMBEDDING_FATE
+# The bound the sentence and the two documents state. Read from the constant
+# the scan is given, never written out: a sentence that quotes a number the
+# code no longer uses is the half-truth design D is about.
+LIMIT = oracle_plugin._BACKFILL_STARTUP_LIMIT
+# The driver's refusal of the statement that carries the host stamp, as a row
+# whose metadata is not a JSON object (an array, a scalar, a JSON null)
+# refuses JSON_TRANSFORM's SET. The text is a stand-in on purpose: which ORA
+# code Oracle raises there cannot be pinned without a live database, so the
+# provider branches on no code and this test asserts no code either.
+STAMP_REFUSED = "the metadata column is not a JSON object; JSON_TRANSFORM refused the SET"
+# A refusal that is not about the metadata at all: it fails the retry too.
+ROW_REFUSED = "ORA-00060: deadlock detected while waiting for resource"
 # The promises master made, in the code and in the two documents. None may
 # survive: each stated a re-queue that does not happen for every row it covered.
 OLD_PROMISES = (
@@ -208,6 +221,32 @@ def _refuse_every_embedding(cur):
         return None
 
     cur.execute.side_effect = execute
+
+
+def _refuse(cur, marker, error):
+    """The driver refuses every statement whose text carries *marker* and
+    answers the rest as it did, so a test can fail one statement of a ladder
+    without taking the others with it."""
+    previous = cur.execute.side_effect
+
+    def execute(sql, *args, **kwargs):
+        if marker in str(sql):
+            raise RuntimeError(error)
+        return previous(sql, *args, **kwargs) if previous is not None else None
+
+    cur.execute.side_effect = execute
+
+
+def _refuse_the_stamp(cur, error=STAMP_REFUSED):
+    """Only the statement that stamps the host fails -- what a row whose
+    metadata is not a JSON object does to it."""
+    _refuse(cur, "$.host", error)
+
+
+def _refuse_every_content_update(cur, error=ROW_REFUSED):
+    """Every statement that stores the new content without an embedding fails,
+    stamped or not: a refusal the stamp is not to blame for."""
+    _refuse(cur, "embedding = NULL", error)
 
 
 def _updates(cur):
@@ -359,6 +398,24 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         self.assertNotIn("host", binds)
         self.assertEqual(list(p._embed_pending), [])
 
+    def test_an_update_that_embeds_with_tags_replaces_the_tags_and_nothing_else(self):
+        # Without tags the embedding statement assigns no metadata at all, so
+        # a stamp smuggled onto that clause would not show there. With tags it
+        # does: the one operation on that column is the caller's own.
+        p, _, cur = _provider()
+        self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT,
+                              "tags": ["ops"]})
+        sql, binds = _updates(cur)[-1]
+        self.assertIn("VECTOR_EMBEDDING", sql)
+        self.assertIn(
+            "metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{}')), SET '$.tags' = JSON(:tags))",
+            sql,
+        )
+        self.assertNotIn("$.host", sql)
+        self.assertNotIn("host", binds)
+        self.assertEqual(json.loads(binds["tags"]), ["ops"])
+        self.assertEqual(list(p._embed_pending), [])
+
     def test_a_tags_only_update_changes_nothing(self):
         p, _, cur = _provider()
         self._update(p, cur, {"memory_id": "handoff:billing:state", "tags": ["ops"]})
@@ -367,6 +424,22 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         self.assertNotIn("$.host", sql)
         self.assertNotIn("host", binds)
         self.assertNotIn("embedding", sql)
+
+    def test_a_caller_chosen_id_an_existing_row_carries_takes_the_update_rule(self):
+        # What the README now says in so many words: oracle_add under an id a
+        # row already answers to updates that row, so the stamp follows the
+        # update rule and not the insert one. Here the new text embeds, so
+        # nothing is stamped -- and nothing is inserted either.
+        p, _, cur = _provider()  # cur.rowcount = 1: the row is there
+        with _identity():
+            reply = _add_fact(p, cur, {"content": TEXT, "memory_id": "handoff:billing:state"})
+        self.assertTrue(reply["upserted"])
+        self.assertEqual(
+            [c for c in cur.execute.call_args_list if str(c[0][0]).upper().startswith("INSERT")], [])
+        sql, binds = _updates(cur)[-1]
+        self.assertIn("VECTOR_EMBEDDING", sql)
+        self.assertNotIn("$.host", sql)
+        self.assertNotIn("host", binds)
 
     def test_tags_and_the_host_stamp_share_one_assignment_of_the_column(self):
         # Two SET clauses for one column would not be a statement; the two
@@ -385,6 +458,107 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         self.assertEqual(json.loads(binds["tags"]), ["ops"])
 
 
+class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
+    """A row whose metadata is not a JSON object -- an array, a scalar or a
+    JSON null, written by something that is not this provider -- can make the
+    JSON_TRANSFORM the stamp rides on refuse the whole UPDATE, and the new
+    content would not land. The content matters more than the claim: both
+    NULL-embedding routes answer a refusal by running the statement this
+    change replaced (the caller's tags, no host), so the text is stored and
+    the row stays host-less exactly as it was before the stamp existed."""
+
+    def _update(self, p, cur, args):
+        with _identity():
+            return json.loads(p.handle_tool_call("oracle_update", args))
+
+    def _refused(self, cur):
+        """The retry, after checking that the statement before it was the
+        stamped one the driver refused."""
+        sent = _updates(cur)
+        self.assertIn("SET '$.host' = :host", sent[-2][0])
+        self.assertIn("embedding = NULL", sent[-2][0])
+        return sent[-1]
+
+    def test_a_cooldown_update_stores_the_content_when_the_stamp_is_refused(self):
+        p, _, cur = _provider()
+        p._onnx_failed_at = time.monotonic()
+        _refuse_the_stamp(cur)
+        reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+        sql, binds = self._refused(cur)
+        self.assertEqual(reply["result"], "updated")
+        self.assertIn("embedding = NULL", sql)
+        self.assertNotIn("$.host", sql)
+        self.assertNotIn("host", binds)
+        self.assertEqual(binds["c"], TEXT)
+        self.assertEqual(list(p._embed_pending), [("handoff:billing:state", TEXT)])
+
+    def test_a_transient_error_update_stores_the_content_when_the_stamp_is_refused(self):
+        # The branch that already wrapped its fallback must not turn a refused
+        # stamp into "fallback update failed" and lose the content with it.
+        p, _, cur = _provider()
+        _refuse_every_embedding(cur)
+        _refuse_the_stamp(cur)
+        reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+        sql, binds = self._refused(cur)
+        self.assertEqual(reply["result"], "updated")
+        self.assertIn("embedding = NULL", sql)
+        self.assertNotIn("$.host", sql)
+        self.assertNotIn("host", binds)
+        self.assertEqual(binds["c"], TEXT)
+        self.assertEqual(list(p._embed_pending), [("handoff:billing:state", TEXT)])
+
+    def test_the_retry_is_the_statement_the_stamp_replaced(self):
+        # Not "no metadata at all": the caller's tags are the caller's, and a
+        # refused stamp gives back exactly the statement master sent.
+        for cooldown in (True, False):
+            with self.subTest(cooldown=cooldown):
+                p, _, cur = _provider()
+                if cooldown:
+                    p._onnx_failed_at = time.monotonic()
+                else:
+                    _refuse_every_embedding(cur)
+                _refuse_the_stamp(cur)
+                self._update(p, cur, {"memory_id": "handoff:billing:state",
+                                      "content": TEXT, "tags": ["ops"]})
+                sql, binds = self._refused(cur)
+                self.assertIn(
+                    "metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{}')), "
+                    "SET '$.tags' = JSON(:tags))",
+                    sql,
+                )
+                self.assertNotIn("$.host", sql)
+                self.assertEqual(json.loads(binds["tags"]), ["ops"])
+
+    def test_a_refusal_the_stamp_is_not_to_blame_for_still_reaches_the_caller(self):
+        # One retry, not a loop: when the row cannot take the new content at
+        # all, both routes fail the call as they did before, and no row is
+        # queued for an embedding it never got.
+        for cooldown in (True, False):
+            with self.subTest(cooldown=cooldown):
+                p, _, cur = _provider()
+                if cooldown:
+                    p._onnx_failed_at = time.monotonic()
+                else:
+                    _refuse_every_embedding(cur)
+                _refuse_every_content_update(cur)
+                with self.assertLogs(oracle_plugin.logger, "ERROR"), _identity():
+                    reply = p.handle_tool_call(
+                        "oracle_update", {"memory_id": "handoff:billing:state", "content": TEXT})
+                self.assertTrue(reply.startswith("error:"), reply)
+                self.assertIn(ROW_REFUSED, reply)
+                self.assertEqual(len(_updates(cur)), 2 if cooldown else 3)
+                self.assertEqual(list(p._embed_pending), [])
+
+    def test_a_stamp_that_is_not_refused_is_sent_once(self):
+        # The retry costs a statement only when the first one failed.
+        p, _, cur = _provider()
+        p._onnx_failed_at = time.monotonic()
+        self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+        sent = _updates(cur)
+        self.assertEqual(len(sent), 1, sent)
+        self.assertIn("SET '$.host' = :host", sent[0][0])
+
+
 class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
     """Design D: the two endings the issue names, and the wording each one
     logs. The sentence must hold for every row the queue can hold."""
@@ -401,12 +575,15 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
             p._embed_worker_loop()
         return p, mid, logs
 
-    def test_the_sentence_names_the_host_condition_and_the_repair(self):
+    def test_the_sentence_names_the_host_condition_the_bound_and_the_repair(self):
         self.assertEqual(
             FATE,
-            "a row whose metadata names this host is re-queued by this host's next start; "
+            "a row whose metadata names this host is re-queued by this host's next start, "
+            f"which takes the newest {LIMIT} such rows of this host once per process; "
             "a row that names no host is left for scripts/reembed_embeddings.py --mode nulls",
         )
+        # Built from the constant the scan is given, not written out beside it.
+        self.assertIn(str(oracle_plugin._BACKFILL_STARTUP_LIMIT), FATE)
 
     def test_the_row_is_dropped_after_the_last_attempt(self):
         p, mid, logs = self._run(stopping=False)
@@ -486,7 +663,15 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
             "README.md": (
                 # the overview paragraph
                 "the next start of the host its metadata names re-queues it",
-                "the scan takes the newest 500 such rows per host",
+                f"the scan takes the newest {LIMIT} such rows per host",
+                # exactly which call stamps, and which does not: oracle_add
+                # under a caller-chosen id updates an existing row, and an
+                # update is governed by the update rule, not the insert one.
+                "`oracle_add` and `oracle_chunk` stamp the writing host's id on every row they "
+                "insert",
+                "an update stamps it only when it stores the new text without an embedding "
+                "(`oracle_update`, and an `oracle_add` whose caller-chosen id an existing row "
+                "already carries, which updates that row)",
                 "A row that names no host — written by a release before this one, or by a tool "
                 "that writes the table itself — is re-queued by no start; "
                 "`scripts/reembed_embeddings.py --mode nulls` fills it.",
@@ -498,13 +683,17 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
                 # the feature list
                 "A row the backfill cannot finish keeps its NULL embedding and is re-queued by "
                 "the next start of the host its metadata names",
+                f"one start takes the newest {LIMIT} such rows of that host",
                 "A row that names no host (written by a release before this one, or by a tool "
                 "that writes the table itself) is re-queued by no start and is filled by "
                 "`scripts/reembed_embeddings.py --mode nulls`.",
                 # the re-embedding script section
                 "a row that backfill never finished is re-queued by the next start of the host "
                 "whose id the row carries",
+                f"which takes the newest {LIMIT} such rows of that host",
                 "`--mode nulls` is therefore for the rows no start can claim",
+                # ... including the rows that bound leaves behind
+                "and the rows past that bound",
             ),
         }
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
