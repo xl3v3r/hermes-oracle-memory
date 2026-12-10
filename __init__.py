@@ -308,6 +308,24 @@ _NO_MEMORY_UNKNOWN = (
     f"under the plugin's no-memory list ({_NO_MEMORY_SETTING}), and this session has no memory provider of "
     "its own and is not known as the sub-agent of a session that has one. Restarting Hermes ends this."
 )
+# Cron runs (#117): a run keeps its memory only when the schedule started it.
+# Hermes binds its own record of the run (cron.execution_identity) when the
+# provider's initialize() runs; the measured shapes are `builtin` with the
+# scheduled slot for the scheduler's tick, `direct` with no slot for a webhook
+# delivery or `hermes cron run`, and `builtin` with no slot for the API
+# server's run endpoint, which only marks the job due and lets the tick fire
+# it. So both fields are read. A record that is not there (Hermes without the
+# API) serves as before. The setting serves unscheduled runs as they were
+# served before this rule; it is off by default, and a value that is not one
+# of its on-words leaves the rule on (a mistyped value selects less, never
+# more).
+_CRON_SETTING = "HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY"
+_CRON_ON = frozenset({"1", "true", "yes", "on"})
+_CRON_REFUSAL = (
+    "Oracle memory is off for this cron run: Hermes did not start it from the schedule, so nothing is "
+    f"recalled, stored or searched for it or the agents it starts ({_CRON_SETTING} serves such runs), and "
+    "only the operator can change that."
+)
 # The sentence a session that got no memory scope is refused with (#74/#100):
 # an API-server session nobody can be named for, a required mode without an
 # identity, a fork whose parent has no live provider, a scope setting that
@@ -427,6 +445,48 @@ def _no_memory_once(key: Any) -> bool:
         due = key not in _NO_MEMORY_LOGGED
         _NO_MEMORY_LOGGED.add(key)
     return due
+
+
+def _cron_execution() -> Any:
+    """Hermes's record of the cron run this thread is executing, or None.
+
+    Guarded for Hermes versions that do not have cron.execution_identity and
+    for a record that cannot be read: both serve as before (#117)."""
+    try:
+        from cron.execution_identity import current_cron_execution
+    except Exception:
+        return None
+    try:
+        return current_cron_execution()
+    except Exception:
+        return None
+
+
+def _cron_unscheduled_served() -> bool:
+    """True when the operator asked for unscheduled cron runs to keep memory."""
+    return _setting(_CRON_SETTING).strip().lower() in _CRON_ON
+
+
+def _cron_refusal(platform: Any) -> str:
+    """The sentence a session of *platform* is refused with because Hermes did
+    not start its cron run from the schedule, "" when it is served.
+
+    Only the `cron` platform is read. A record that is not bound (None) is
+    served: Hermes without the API, or a session outside a run. A run the
+    schedule started is `source == "builtin"` with a scheduled instant; every
+    other record -- a delivery, a provider's name, the API server's manual run
+    (builtin, no instant) -- is refused, and so is an empty source."""
+    name = platform.strip().lower() if isinstance(platform, str) else ""
+    if name != "cron" or _cron_unscheduled_served():
+        return ""
+    record = _cron_execution()
+    if record is None:
+        return ""
+    source = getattr(record, "source", "")
+    scheduled = getattr(record, "scheduled_instant", None)
+    if source == "builtin" and isinstance(scheduled, str) and scheduled.strip():
+        return ""
+    return sys.intern(_CRON_REFUSAL)
 
 
 def _no_memory_note(session_id: Any, refusal: str, through_parent: Any = None) -> None:
@@ -4024,6 +4084,11 @@ class OracleMemoryProvider(MemoryProvider):
         own = _no_memory_refusal(self._platform, listing)
         parent_id = kwargs.get("parent_session_id")
         refusal = own or _no_memory_known(parent_id)
+        # A cron run keeps its memory only when the schedule started it
+        # (#117). The list above still wins when it names cron, and a child of
+        # a refused run is refused through its parent before this is read.
+        cron_refusal = "" if refusal else _cron_refusal(self._platform)
+        refusal = refusal or cron_refusal
         # The flag is read in the lock that guards the registries it qualifies
         # (the one read of initialize(); nothing around it is touched).
         with _NO_MEMORY_SESSIONS_LOCK:
@@ -4034,7 +4099,8 @@ class OracleMemoryProvider(MemoryProvider):
             refusal = _NO_MEMORY_UNKNOWN
         self._no_memory = refusal
         if refusal:
-            self._refuse_no_memory(refusal, own=bool(own), invalid=bool(listing[1]))
+            self._refuse_no_memory(refusal, own=bool(own) or bool(cron_refusal),
+                                   invalid=bool(listing[1]))
             return
         _no_memory_forget(self._session_id)
 

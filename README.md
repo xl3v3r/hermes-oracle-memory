@@ -77,6 +77,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user. `required` mode refuses API-server sessions without it — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | `webhook,msgraph_webhook` | Platforms whose sessions get no memory from the plugin: platform names separated by commas (the value replaces the default list), or `none` — see [Platforms without memory](#platforms-without-memory) |
+| `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` | - | `1`, `true`, `yes` or `on`: serve cron runs Hermes did not start from the schedule (a webhook route with `cron_job`, `hermes cron run`, the API server's run endpoint) as before; unset, those runs get no memory — see [Cron runs](#cron-runs) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
@@ -339,7 +340,7 @@ The log has one WARNING per process and platform, at the first refusal, and noth
 
 - **Taking a platform off the list** gives its sessions memory as before: recall, the rows written without a tool call, and the tools; with `HERMES_ORACLE_SCOPE_MODE=off` in the one shared store. Sessions that work on third-party content then read and write the same memory as every other session. `HERMES_ORACLE_NO_MEMORY_PLATFORMS=webhook` gives the sessions of Microsoft Graph notifications memory and keeps it from webhook sessions.
 - **A route that sets `toolsets`** can give a webhook session the `memory` toolset in Hermes. The plugin still refuses the session until the platform is taken off the list.
-- **A route with `cron_job`** starts no webhook session: it runs as the cron job, with the memory of the `cron` platform.
+- **A route with `cron_job`** starts no webhook session: it runs as the cron job. Whether that run gets memory depends on how it was started — see [Cron runs](#cron-runs).
 - **A skill event that Hermes sends without a session id** (a skill that a route loads before the first turn) cannot be assigned to a session and is handled as before.
 - **One session id on two sessions.** The plugin tells sessions apart by the id Hermes gives them. A session that arrives under an id kept as refused, with no provider of its own, is refused like the session it shares the id with; a provider that is started for, or switched to, an id kept as refused ends that refusal, and the id belongs to the later session. A reused id is decided by the later session.
 - **One announcement undoes a learned refusal.** A session kept as refused because Hermes announced it under a refused parent is taken off the list when Hermes later announces the same session with a parent that is not refused and is known to be served, and its own platform is not on the list. Nothing else undoes a refusal: a session refused at its own start, for its own platform or for its scope stays refused, and an announcement about another session, without a parent, or with a parent that is merely unknown, undoes nothing.
@@ -348,6 +349,31 @@ The log has one WARNING per process and platform, at the first refusal, and noth
 - [`scripts/doctor.py`](#checking-a-deployment-scriptsdoctorpy) prints the list in force and where it comes from, and says for each platform on it that its sessions get no memory.
 
 > **Upgrade note.** Before this change a session of `webhook` or `msgraph_webhook` was served like any other. An install that relies on memory in such sessions has to take the platform off the list, as above.
+
+### Cron runs
+
+A cron run keeps its memory only when the schedule started it. Hermes binds its own record of the run (`cron.execution_identity.current_cron_execution()`) when the provider starts, and the plugin reads it for a session of the `cron` platform:
+
+| How the run started | What Hermes records | Memory |
+|---|---|---|
+| the scheduler's tick fires a due job | `source` `builtin`, `scheduled_instant` the scheduled slot | served, as before |
+| a signed delivery to a route with `cron_job` | `source` `direct`, `scheduled_instant` empty | refused |
+| `hermes cron run <job>` | `source` `direct`, `scheduled_instant` empty | refused |
+| `POST /api/jobs/<id>/run` with a prompt (the dashboard's run now) | `source` `builtin`, `scheduled_instant` empty | refused |
+
+The last row is why the rule reads both fields: that endpoint only marks the job due and the scheduler's own tick fires it, so its `source` alone looks scheduled. A refused run is refused like a session of a platform on the no-memory list: nothing is recalled, its turns and session note are not stored, its `oracle_*` tools answer with the sentence below, and the agents it starts get no memory either. A record that is not bound — a Hermes version without `cron.execution_identity`, or a session outside a run — is served as before.
+
+`HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` in the profile's `.env` serves unscheduled runs as they were served before this rule; restart Hermes afterwards. It is off by default, and a value that is not `1`, `true`, `yes` or `on` leaves the rule on.
+
+What such a run is told is one fixed sentence, in the provider's block of the system prompt where Hermes shows it, in the error of every `oracle_*` tool, and in `health()["init_error"]`:
+
+```text
+Oracle memory is off for this cron run: Hermes did not start it from the schedule, so nothing is recalled, stored or searched for it or the agents it starts (HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY serves such runs), and only the operator can change that.
+```
+
+The log has one WARNING per process, at the first refusal. The no-memory list still wins when it names `cron`: its own sentence and its own rules apply, and the run is refused whether or not the schedule started it.
+
+> **Upgrade note — cron runs the schedule did not start.** Before this change a cron run kept its memory however it was started, so a webhook route with `cron_job`, `hermes cron run` and the API server's run endpoint wrote and read the same memory as a scheduled run. Now those runs are refused: they run, but they have no memory. An install that relies on memory in such runs sets `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY=1` in the profile's `.env` and restarts Hermes.
 
 ## Tools
 

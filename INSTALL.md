@@ -300,6 +300,14 @@ python3 scripts/memory_cli.py --env-file <path to the env file> search "preferre
 >
 > What it gives up by doing so is what the rule is for: sessions that work on third-party content then read and write the same memory as every other session. The doctor (Step 5) prints the list in force. The README section "Platforms without memory" has the value syntax and what such a session is told.
 
+> **Upgrade note — cron runs the schedule did not start.** A cron run now keeps its memory only when the scheduler's tick started it. A run started any other way — a webhook route with `cron_job`, `hermes cron run`, the API server's run endpoint — gets no recall, no capture and no working `oracle_*` tool, and the agents it starts get no memory either. Before this change those runs were served like a scheduled run. An install that relies on memory in them sets this in the profile's `.env` and restarts Hermes:
+>
+> ```bash
+> HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY=1      # unscheduled cron runs keep memory, as before
+> ```
+>
+> What it gives up by doing so is what the rule is for: a run started by a delivery writes and reads the same memory as a scheduled one. The README section "Cron runs" has the four cases and what such a run is told.
+
 `scripts/reembed_embeddings.py` checks and repairs the embeddings in the memory table. It uses the in-database model only; no text leaves the database.
 
 ```bash
