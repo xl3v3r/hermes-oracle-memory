@@ -463,20 +463,45 @@ class TestReadme(unittest.TestCase):
         start = cls.readme.index("#### Rows kept to be written again")
         cls.section = cls.readme[start:cls.readme.index("\n### ", start)]
         cls.failures = cls.readme.split("### Write failures\n", 1)[1].split("\n#", 1)[0]
+        cls.intro = cls.section.split("\n- ", 1)[0]
+        cls.not_kept = cls.section.split("- **What is not kept**", 1)[1].split(
+            "- **When rows are written again", 1)[0]
 
     def test_the_third_cause_is_named_where_the_kept_rows_are_introduced(self):
-        intro = self.section.split("\n- ", 1)[0]
-        self.assertIn("still queued when the provider stopped", intro)
-        self.assertIn("no writer reached it", intro)
-        self.assertIn("2 seconds", intro)
+        self.assertIn("still queued when the provider stopped", self.intro)
+        self.assertIn("no writer reached it", self.intro)
+        # The number is read from the constant, not spelled out: a budget that
+        # changes without the README changing with it fails here.
+        self.assertIn(
+            f"within a budget of {oracle_plugin._SHUTDOWN_KEEP_BUDGET_SECS:g} seconds",
+            self.intro,
+        )
+
+    def test_the_intro_says_which_thread_the_keep_runs_on(self):
+        # Not "its own thread": the keep is file work done by whoever calls
+        # shutdown(), not by the thread that queued the row and not by a new one.
+        self.assertIn("on the thread that calls `shutdown()`", self.intro)
+        self.assertIn("not on the thread that queued the row", self.intro)
 
     def test_what_is_still_lost_is_the_process_end_and_the_busy_writer(self):
-        not_kept = self.section.split("- **What is not kept**", 1)[1].split("- **When rows are written again", 1)[0]
+        not_kept = self.not_kept
         self.assertIn("ended without running `shutdown()`", not_kept)
         self.assertIn("left a busy writer running", not_kept)
-        # The one kept=no the list above does not name: the budget ran out.
+        self.assertIn(
+            f"within its budget of {oracle_plugin._SHUTDOWN_KEEP_BUDGET_SECS:g} seconds",
+            not_kept,
+        )
+        # The one kept=no the list above does not name has two causes: the
+        # budget ran out before the row, or the keep itself failed.
+        self.assertIn("the budget did not reach, or whose keep failed", not_kept)
         self.assertIn("bare `kept=no`", not_kept)
         self.assertIn("no reason in brackets", not_kept)
+
+    def test_the_store_locked_reason_names_the_backlog_busy_timeout(self):
+        self.assertIn(
+            f"`(store locked)` after {oracle_plugin._BACKLOG_BUSY_TIMEOUT_SECS:g} seconds",
+            self.not_kept,
+        )
 
     def test_the_dropped_line_in_the_table_names_the_shutdown_cause(self):
         rows = [r for r in self.failures.splitlines() if r.startswith("| `oracle background insert dropped:`")]
