@@ -22,6 +22,7 @@ list still wins when it names `cron`. No database: pools are mocks.
 
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -198,7 +199,10 @@ class TestTheSetting(_Case):
         self.assertEqual(p._no_memory, SENTENCE)
 
     def test_the_setting_serves_unscheduled_runs(self):
-        for record in (Record("direct", None), Record("builtin", None), Record("", SLOT)):
+        # the last record is a run another scheduler provider fired for its
+        # slot: the setting serves that install's runs too, slot or no slot
+        for record in (Record("direct", None), Record("builtin", None), Record("", SLOT),
+                       Record("chronos", SLOT)):
             with self.subTest(record=(record.source, record.scheduled_instant)):
                 reset_process_state()
                 with cron_api(record):
@@ -279,8 +283,12 @@ class TestTheEdgeCases(_Case):
         self.assertFalse(p._refused)
 
     def test_only_builtin_is_accepted_even_with_a_scheduled_instant(self):
-        # pins the whitelist: another scheduler provider's name is refused too
-        self.refused(Record("direct", SLOT))
+        # pins the whitelist: a scheduler provider's name is refused too, the
+        # one Hermes ships and one it does not
+        for source in ("direct", "chronos", "kairos"):
+            with self.subTest(source=source):
+                reset_process_state()
+                self.refused(Record(source, SLOT), session_id=f"w-{source}")
 
     def test_a_child_of_a_refused_run_is_refused(self):
         with cron_api(Record("direct", None)):
@@ -309,3 +317,28 @@ class TestTheEdgeCases(_Case):
                                        parent_session_id=SID, agent_context="subagent")
         child_build.assert_called_once()
         self.assertEqual(child._no_memory, "")
+
+
+class TestTheDocumentedSentence(unittest.TestCase):
+    """A refused run is told one fixed sentence, and it lives in three places:
+    the plugin's constant, this file's SENTENCE and the quote in README. The
+    quote is what an operator reads, so it is compared with the value the
+    provider builds -- round 2 had to change all three by hand."""
+
+    def test_the_readme_quote_is_the_sentence_the_provider_gives(self):
+        readme = Path(__file__).resolve().parent.parent / "README.md"
+        text = readme.read_text(encoding="utf-8")
+        start = text.index("### Cron runs")
+        nxt = text.find("\n## ", start)
+        section = text[start:] if nxt == -1 else text[start:nxt]
+        blocks = re.findall(r"```text\n(.*?)```", section, flags=re.S)
+        self.assertEqual(
+            len(blocks), 1,
+            f"{readme.name}: expected one fenced block under '### Cron runs', found {len(blocks)}",
+        )
+        quoted = blocks[0].strip()
+        given = oracle_plugin._CRON_REFUSAL
+        self.assertEqual(
+            quoted, given,
+            f"{readme.name} quotes {quoted!r} but the provider gives {given!r}",
+        )

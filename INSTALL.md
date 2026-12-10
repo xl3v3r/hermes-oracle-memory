@@ -306,7 +306,7 @@ python3 scripts/memory_cli.py --env-file <path to the env file> search "preferre
 > HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY=1      # unscheduled cron runs keep memory, as before
 > ```
 >
-> What it gives up by doing so is what the rule is for: a run started by a delivery writes and reads the same memory as a scheduled one. The README section "Cron runs" has the four cases and what such a run is told. A profile whose `cron.provider` names another scheduler provider (Hermes ships `chronos`) has every cron run refused by this rule, because such a provider records its own name as the run's `source`; the setting above gives it its memory back.
+> What it gives up by doing so is what the rule is for: a run started by a delivery writes and reads the same memory as a scheduled one. The README section "Cron runs" has the four cases and what such a run is told. A profile whose cron jobs are fired through another scheduler provider (Hermes ships `chronos`) has every cron run refused by this rule, because such a provider records its own name as the run's `source`; one that does not load falls back to the built-in ticker and is served. The setting above gives it its memory back.
 
 `scripts/reembed_embeddings.py` checks and repairs the embeddings in the memory table. It uses the in-database model only; no text leaves the database.
 
