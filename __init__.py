@@ -322,9 +322,9 @@ _NO_MEMORY_UNKNOWN = (
 _CRON_SETTING = "HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY"
 _CRON_ON = frozenset({"1", "true", "yes", "on"})
 _CRON_REFUSAL = (
-    "Oracle memory is off for this cron run: Hermes did not start it from the schedule, so nothing is "
-    f"recalled, stored or searched for it or the agents it starts ({_CRON_SETTING} serves such runs), and "
-    "only the operator can change that."
+    "Oracle memory is off for this cron run: Hermes's built-in scheduler did not start it from the schedule, "
+    "so nothing is recalled, stored or searched for it or the agents it starts "
+    f"({_CRON_SETTING} serves such runs), and only the operator can change that."
 )
 # The sentence a session that got no memory scope is refused with (#74/#100):
 # an API-server session nobody can be named for, a required mode without an

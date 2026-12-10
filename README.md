@@ -370,7 +370,7 @@ Only the built-in scheduler's runs are served. A profile can fire its cron jobs 
 What such a run is told is one fixed sentence, in the provider's block of the system prompt where Hermes shows it, in the error of every `oracle_*` tool, and in `health()["init_error"]`:
 
 ```text
-Oracle memory is off for this cron run: Hermes did not start it from the schedule, so nothing is recalled, stored or searched for it or the agents it starts (HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY serves such runs), and only the operator can change that.
+Oracle memory is off for this cron run: Hermes's built-in scheduler did not start it from the schedule, so nothing is recalled, stored or searched for it or the agents it starts (HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY serves such runs), and only the operator can change that.
 ```
 
 The log has one WARNING per process, at the first refusal. The no-memory list still wins when it names `cron`: its own sentence and its own rules apply, and the run is refused whether or not the schedule started it.

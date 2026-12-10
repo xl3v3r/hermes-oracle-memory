@@ -43,9 +43,9 @@ SLOT = "2026-12-10T02:40:23.050037+00:00"
 # The one sentence a refused cron run is answered with. Fixed words, no
 # session, route or payload; it names the setting that serves such runs.
 SENTENCE = (
-    "Oracle memory is off for this cron run: Hermes did not start it from the schedule, so nothing is "
-    f"recalled, stored or searched for it or the agents it starts ({SETTING} serves such runs), and only "
-    "the operator can change that."
+    "Oracle memory is off for this cron run: Hermes's built-in scheduler did not start it from the schedule, "
+    "so nothing is recalled, stored or searched for it or the agents it starts "
+    f"({SETTING} serves such runs), and only the operator can change that."
 )
 # The sentence the no-memory list answers with for a platform it names. When both
 # would refuse, the list's wins and this rule is not read at all.
