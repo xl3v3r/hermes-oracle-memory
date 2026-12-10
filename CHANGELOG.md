@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.304] - 2026-12-10
+
+### Changed
+- **A cron run gets memory only when the schedule started it** (#117): the provider reads Hermes's own record of the run (`cron.execution_identity.current_cron_execution()`) when a session of the `cron` platform starts. A run the scheduler's tick fired is served as before (`source` `builtin` with the scheduled instant); a run started by a signed webhook delivery with `cron_job`, by `hermes cron run`, or by the API server's run endpoint is refused like a session of a platform on the no-memory list — no recall, no capture, no working `oracle_*` tool, and the agents it starts get no memory either. The API server's endpoint records `source` `builtin` with no scheduled instant (it only marks the job due and the tick fires it), which is why both fields are read. A record that is not bound (a Hermes version without the API, or a session outside a run) serves as before. New setting `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` (`1`, `true`, `yes` or `on`) serves unscheduled runs as they were served before; off by default, and a value that is not one of its on-words leaves the rule on. The no-memory list still wins when it names `cron`. The refusal is kept in the existing refused-session registry, so a tool call that reaches another provider, a skill event and a delegated child of the refused run are refused too. The rule accepts only the built-in scheduler's name: a profile whose `cron.provider` fires through another scheduler provider (Hermes ships `chronos`, `plugins/cron_providers/chronos`) records that provider's name as the run's `source`, so even a run fired for its scheduled slot is refused there, and `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` serves every refused run and gives such an install its memory back.
+
 ## [1.1.303] - 2026-12-09
 
 The twenty-seven approved fix PRs (#81, #82, #83, #84, #86, #88, #89, #92, #93, #94, #95, #98, #99, #100, #101, #102, #105, #106, #107, #109, #110, #111, #114, #115, #118, #119, #120), merged 2026-12-07–09 under owner merge approvals. No schema change: `TABLE_DDL` is byte-identical to 1.1.302's and no statement of the bootstrap alters a column.
