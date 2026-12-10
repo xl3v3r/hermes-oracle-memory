@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -119,6 +120,28 @@ def settings(no_memory=None, mode=None, **more):
         yield
 
 
+@contextmanager
+def _null():
+    yield
+
+
+@contextmanager
+def scheduled_cron():
+    """The record Hermes binds for a cron run the schedule started (#117).
+
+    This file is about platforms, not about how a run started: the `cron`
+    rows of the tables below keep their meaning -- a session of a platform
+    that is not on the no-memory list is served -- with the record such a run
+    has. The rule itself is tested in tests/test_cron_schedule_only.py."""
+    pkg = types.ModuleType("cron")
+    pkg.__path__ = []
+    mod = types.ModuleType("cron.execution_identity")
+    mod.current_cron_execution = lambda: types.SimpleNamespace(
+        source="builtin", scheduled_instant="2026-12-10T02:40:23.050037+00:00")
+    with patch.dict(sys.modules, {"cron": pkg, "cron.execution_identity": mod}):
+        yield
+
+
 def start(home, session_id=SID, *, provider=None, no_memory=None, mode=None, more=None, **kwargs):
     """initialize() with the pool build replaced: a provider that gets as far
     as the pool build gets a mock pool and is registered as live, as the real
@@ -132,7 +155,8 @@ def start(home, session_id=SID, *, provider=None, no_memory=None, mode=None, mor
         oracle_plugin._register_live_provider(p)
 
     kwargs.setdefault("hermes_home", str(home))
-    with settings(no_memory, mode, **(more or {})), \
+    cron = scheduled_cron() if kwargs.get("platform") == "cron" else _null()
+    with cron, settings(no_memory, mode, **(more or {})), \
             patch.object(p, "_initialize_pool_locked", side_effect=build) as pool_build:
         p.initialize(session_id, **kwargs)
     return p, pool_build
