@@ -2348,6 +2348,17 @@ _BACKLOG_MAX_ROWS = 5000
 _BACKLOG_MAX_BYTES = 32 * 1024 * 1024
 # How long one store operation waits for another process's write to end.
 _BACKLOG_BUSY_TIMEOUT_SECS = 2.0
+# #131: the whole keep phase of shutdown()'s leftover report is bounded to this
+# wall clock, checked before each row. One store operation already waits at most
+# _BACKLOG_BUSY_TIMEOUT_SECS for another process's write, so the same ceiling for
+# the phase means shutdown never spends longer keeping rows than a single backlog
+# operation can cost, however many are left. Healthy keeps are sub-millisecond,
+# so an ordinary batch fits entirely; a contended or unavailable store ends the
+# phase and the rows it did not reach fall back to the report (kept=no, counted).
+# A keep already running when the deadline passes finishes (the store call cannot
+# be interrupted without changing the store), so the phase ends at most one busy
+# timeout past the deadline -- far inside the join budgets shutdown allows.
+_SHUTDOWN_KEEP_BUDGET_SECS = _BACKLOG_BUSY_TIMEOUT_SECS
 # One replay pass: at most this many rows, oldest first.
 _BACKLOG_PASS_ROWS = 25
 # A pass claims its rows; a claim nobody refreshed for this long is free
@@ -10373,9 +10384,10 @@ class OracleMemoryProvider(MemoryProvider):
             wt.join(timeout=30.0)
             if wt.is_alive():
                 busy.append(wt)
-        # #108: whatever is still queued with no writer to drain it is lost: one
-        # WARNING per row (kind, memory_id, session; never content) and one count
-        # each, recorded before the summary below states them.
+        # #108/#131: whatever is still queued with no writer to drain it is
+        # reported -- one WARNING per row (kind, memory_id, session; never
+        # content) and one count each, recorded before the summary below states
+        # them -- and the background rows are kept for the next start.
         self._report_rows_left_queued()
         # 2. Skill-lifecycle writers (DELETE + re-INSERT of a skill, one
         # transaction; they queue backfills after their commit).
@@ -10425,24 +10437,42 @@ class OracleMemoryProvider(MemoryProvider):
         _release_pool_ref(pool, ref, "shutdown")
 
     def _report_rows_left_queued(self) -> None:
-        """#108: report and count the rows still queued when shutdown finds no
-        writer to drain them. One WARNING per row with its kind, memory_id and
-        session -- never its content -- and one write_drops["background"] count
-        each: a row that was never written lands in the counter a row the
-        provider could not deliver lands in everywhere else (#40/#42, and a
-        mirror without a pool in #64); write_failures is for a row whose insert
-        raised after the retry ladder, which never happened here. A live writer
-        -- even one still busy past its join budget -- is left to drain the queue
-        through the normal path, so its rows are not reported here. Never raises
-        into shutdown()."""
+        """#108/#131: report and count the rows still queued when shutdown finds
+        no writer to drain them, and keep the background ones for the next start.
+        One WARNING per row with its kind, memory_id and session -- never its
+        content. A background row (turn, session note, skill-use) goes through the
+        same keep path a dropped row uses (#63): _keep_row files it in the local
+        store for replay on the next start, and the line says kept=yes or
+        kept=no (<why>). A built-in memory mirror unit is never kept (#63: a
+        delete and an insert replayed after later edits could bring back an entry
+        the user removed); it is reported and lost as before. Every row is counted
+        in write_drops["background"]: a row that was never written lands in the
+        counter a row the provider could not deliver lands in everywhere else
+        (#40/#42, and a mirror without a pool in #64); write_failures is for a row
+        whose insert raised after the retry ladder, which never happened here. A
+        kept row also lands in write_backlog["kept"], the counter a kept failed row
+        lands in, and the loss summary states it as kept_for_retry. The keep does
+        file work on this thread, bounded to _SHUTDOWN_KEEP_BUDGET_SECS: rows not
+        reached within the budget fall back to the report (kept=no, counted), so
+        the phase costs shutdown at most that budget plus one keep already running
+        when the deadline passes. A queue item that is not a row -- the replay
+        marker _wake_backlog_replay leaves for the writer (#63) -- is skipped. A
+        live writer, even one still busy past its join budget, is left to drain
+        the queue through the normal path, so its rows are not reported here.
+        Never raises into shutdown()."""
         if self._write_worker is not None and self._write_worker.is_alive():
             return
+        deadline = time.monotonic() + _SHUTDOWN_KEEP_BUDGET_SECS
         while True:
             try:
                 item = self._write_queue.get_nowait()
             except queue.Empty:
                 return
             self._write_queue.task_done()
+            if "replay" in item:
+                # Not a row: the marker _wake_backlog_replay leaves on the queue
+                # for the writer (#63). Nothing to report, count or keep.
+                continue
             mirror = item.get("mirror")
             if mirror is not None:
                 logger.warning(
@@ -10452,9 +10482,21 @@ class OracleMemoryProvider(MemoryProvider):
                 )
             else:
                 kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                # #131: keep the leftover row through the path a dropped row uses,
+                # within the shutdown keep budget; the report says whether it was.
+                # _keep_row never raises on its own; if it ever did, the row falls
+                # back to kept=no and the count, and shutdown goes on.
+                kept = "no"
+                if time.monotonic() < deadline:
+                    try:
+                        kept = self._keep_row(item, "dropped", "writer never started")
+                    except Exception as e:
+                        logger.debug(
+                            "oracle write backlog: keeping a leftover row failed: %s", type(e).__name__,
+                        )
                 logger.warning(
                     "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
-                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", "no",
+                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", kept,
                 )
             self._record_drop("background")
 
