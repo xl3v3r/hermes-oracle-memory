@@ -2322,9 +2322,13 @@ _BACKFILL_MAX_ATTEMPTS = 8
 _BACKFILL_STARTUP_LIMIT = 500
 # Said once, so every line that reports a row left without an embedding says the
 # same true thing about it (#133). The startup scan is tied to a host id, so the
-# promise holds for a row whose metadata carries one and for no other row.
+# promise holds for a row whose metadata carries one and for no other row, and
+# only for as many rows as one scan takes: _BACKFILL_STARTUP_LIMIT, once per
+# process, newest first. The bound is read from the constant the scan is given,
+# never written out beside it.
 _NULL_EMBEDDING_FATE = (
-    "a row whose metadata names this host is re-queued by this host's next start; "
+    "a row whose metadata names this host is re-queued by this host's next start, "
+    f"which takes the newest {_BACKFILL_STARTUP_LIMIT} such rows of this host once per process; "
     "a row that names no host is left for scripts/reembed_embeddings.py --mode nulls"
 )
 _BACKFILL_SCANNED: set[tuple[str, str]] = set()  # (pool fingerprint, host id) pairs already scanned in this process
@@ -6781,7 +6785,9 @@ class OracleMemoryProvider(MemoryProvider):
         written before the host tag existed becomes claimable by being updated.
         The statement that does embed the new content leaves metadata alone:
         that row needs no claim, and its attribution is not this update's to
-        change. A tags-only update stores no new text and is unchanged."""
+        change. A tags-only update stores no new text and is unchanged.
+        A row whose metadata is not a JSON object refuses the stamp; the
+        content is then stored without it (see store_without_embedding)."""
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
         # The caller's own row: in a scoped session the id may carry the
@@ -6825,18 +6831,51 @@ class OracleMemoryProvider(MemoryProvider):
         def null_binds() -> dict[str, Any]:
             return {"c": content, "t": txt, "host": get_host_id(), **meta_binds}
 
+        def null_upd_sql(meta_clause: str) -> str:
+            return f"""
+                UPDATE /*+ NO_PARALLEL */ {self._table}
+                SET content = :c, embedding = NULL, content_txt = :t,
+                    embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{meta_clause}
+                WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
+            """  # nosec B608
+
+        def store_without_embedding(cur: Any) -> None:
+            """Store the new content with a NULL embedding, stamped if the row
+            lets itself be stamped.
+
+            The stamp is the one part of this statement that the row's own
+            metadata can refuse: JSON_TRANSFORM works on a JSON object, and a
+            metadata column holding an array, a scalar or a JSON null -- which
+            nothing in this provider writes, but a script or an import that
+            writes the table itself can -- makes the whole UPDATE fail, taking
+            the content with it. The content is worth more than the claim, so a
+            refused statement is sent again as the one this change replaced:
+            the caller's tags, no host. The row then stays host-less, as it was
+            before the stamp existed, and _NULL_EMBEDDING_FATE already says
+            what becomes of a host-less row.
+
+            The retry is not conditioned on an error code. Which ORA number
+            Oracle raises there is not something this provider can pin without
+            a live database, and a guess that is wrong would quietly give the
+            guarantee away; a failure the stamp is not to blame for fails the
+            second statement too and reaches the caller as before, at the cost
+            of one more statement in an already failing call.
+            """
+            try:
+                cur.execute(null_upd_sql(null_meta_set), null_binds())
+            except Exception as stamp_e:
+                logger.warning(
+                    "oracle_update: the row refused the host stamp (%s); storing the new content "
+                    "without it -- %s", stamp_e, _NULL_EMBEDDING_FATE,
+                )
+                cur.execute(null_upd_sql(meta_set), {"c": content, "t": txt, **meta_binds})
+
         if self._onnx_in_cooldown():
             # Same fallback as an ONNX transient error: store the new content
             # now (text search sees it at once) and re-embed it in the backfill.
-            null_upd_sql = f"""
-                UPDATE /*+ NO_PARALLEL */ {self._table}
-                SET content = :c, embedding = NULL, content_txt = :t,
-                    embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{null_meta_set}
-                WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
-            """  # nosec B608
             with self._acquire_checked() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(null_upd_sql, null_binds())
+                    store_without_embedding(cur)
                     n = cur.rowcount
                 conn.commit()
             if n:
@@ -6912,14 +6951,8 @@ class OracleMemoryProvider(MemoryProvider):
                             "In-database ONNX update hit transient/shape error (%s); updating row with null embedding and queueing backfill",
                             err_str,
                         )
-                        null_upd_sql = f"""
-                            UPDATE /*+ NO_PARALLEL */ {self._table}
-                            SET content = :c, embedding = NULL, content_txt = :t,
-                                embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{null_meta_set}
-                            WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
-                        """  # nosec B608
                         try:
-                            cur.execute(null_upd_sql, null_binds())
+                            store_without_embedding(cur)
                             backfill_after_commit = True
                         except Exception as null_e:
                             raise RuntimeError(

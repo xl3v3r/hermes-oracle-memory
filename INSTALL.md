@@ -27,7 +27,7 @@ The provider delivers enterprise-grade integration across Oracle Cloud Infrastru
 - **Direct OCI Autonomous AI Database 26ai Vector Capabilities**:
   - Native 768-dimensional `VECTOR(768, FLOAT32)` storage, in-database chunking via `DBMS_VECTOR.UTL_TO_CHUNKS`, and an in-memory HNSW vector index (`ORGANIZATION INMEMORY NEIGHBOR GRAPH`).
 - **No embedding service outside the database**:
-  - There is no fallback provider. While the in-database model is unavailable, a row is stored without an embedding and handed to a background backfill; text search and `oracle_get` keep working. A row the backfill cannot finish keeps its NULL embedding and is re-queued by the next start of the host its metadata names — the host that wrote it. A row that names no host (written by a release before this one, or by a tool that writes the table itself) is re-queued by no start and is filled by `scripts/reembed_embeddings.py --mode nulls`.
+  - There is no fallback provider. While the in-database model is unavailable, a row is stored without an embedding and handed to a background backfill; text search and `oracle_get` keep working. A row the backfill cannot finish keeps its NULL embedding and is re-queued by the next start of the host its metadata names — the host that wrote it, and one start takes the newest 500 such rows of that host. A row that names no host (written by a release before this one, or by a tool that writes the table itself) is re-queued by no start and is filled by `scripts/reembed_embeddings.py --mode nulls`.
 
 ---
 
@@ -325,7 +325,7 @@ python3 scripts/reembed_embeddings.py --mode reembed    # rewrite every row (aft
 
 (Export the `OCI_*` settings first, or add `--env-file <path to the env file>`; no script reads the Hermes env file on its own.)
 
-- The provider embeds rows as it writes them and backfills the rare row it had to store without an embedding, and a row that backfill never finished is re-queued by the next start of the host whose id the row carries. `--mode nulls` is therefore for the rows no start can claim: rows written by a release before this one, and rows written by a tool that writes the table itself instead of going through the provider.
+- The provider embeds rows as it writes them and backfills the rare row it had to store without an embedding, and a row that backfill never finished is re-queued by the next start of the host whose id the row carries, which takes the newest 500 such rows of that host. `--mode nulls` is therefore for the rows no start can claim: rows written by a release before this one, rows written by a tool that writes the table itself instead of going through the provider, and the rows past that bound.
 - The turn, session and skill-use rows the provider writes without a tool call (`HERMES_ORACLE_CAPTURE`) have no embedding on purpose, since no search reads them. `--mode nulls` and `--mode reembed` leave them as they are, and the audit counts them apart.
 - `--workers` sets the number of database sessions (default 3). `--mode nulls` always runs on one.
 - `--checkpoint <file> --resume` makes a long run resumable.
