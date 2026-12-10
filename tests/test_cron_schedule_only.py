@@ -47,6 +47,13 @@ SENTENCE = (
     f"recalled, stored or searched for it or the agents it starts ({SETTING} serves such runs), and only "
     "the operator can change that."
 )
+# The sentence the no-memory list answers with for a platform it names. When both
+# would refuse, the list's wins and this rule is not read at all.
+LIST_SENTENCE = (
+    "Oracle memory is off here: platform 'cron' is on the plugin's no-memory list "
+    "(HERMES_ORACLE_NO_MEMORY_PLATFORMS), so nothing is recalled, stored or searched for its "
+    "sessions or the agents they start, and only the operator can change that."
+)
 
 
 class Record:
@@ -59,11 +66,17 @@ class Record:
 
 @contextmanager
 def cron_api(record):
-    """Hermes with cron.execution_identity, returning *record* (None for no run)."""
+    """Hermes with cron.execution_identity, returning *record* (None for no
+    run, an Exception instance for a read that raises)."""
     pkg = types.ModuleType("cron")
     pkg.__path__ = []
     mod = types.ModuleType("cron.execution_identity")
-    mod.current_cron_execution = lambda: record
+    if isinstance(record, Exception):
+        def call():
+            raise record
+        mod.current_cron_execution = call
+    else:
+        mod.current_cron_execution = lambda: record
     with patch.dict(sys.modules, {"cron": pkg, "cron.execution_identity": mod}):
         yield
 
@@ -120,10 +133,6 @@ class _Case(unittest.TestCase):
         reset_process_state()
         self.addCleanup(reset_process_state)
 
-
-class TestTheFourMeasuredCases(_Case):
-    """The record shapes step 1 measured, at the provider level."""
-
     def served(self, record, session_id=SID):
         with cron_api(record):
             p, pool_build = start(self.home, session_id)
@@ -145,6 +154,10 @@ class TestTheFourMeasuredCases(_Case):
         self.assertEqual(json.loads(reply), {"error": SENTENCE})
         self.assertFalse((self.home / "oracle_backlog").exists(), "a local store was created")
         return p
+
+
+class TestTheFourMeasuredCases(_Case):
+    """The record shapes step 1 measured, at the provider level."""
 
     def test_case_a_the_schedulers_tick_is_served(self):
         self.served(Record("builtin", SLOT))
@@ -244,12 +257,30 @@ class TestTheEdgeCases(_Case):
             p, pool_build = start(self.home, no_memory="cron")
         pool_build.assert_not_called()
         self.assertNotEqual(p._no_memory, SENTENCE)
-        self.assertEqual(
-            p._no_memory,
-            f"Oracle memory is off here: platform 'cron' is on the plugin's no-memory list "
-            f"(HERMES_ORACLE_NO_MEMORY_PLATFORMS), so nothing is recalled, stored or searched for its "
-            "sessions or the agents they start, and only the operator can change that.",
-        )
+        self.assertEqual(p._no_memory, LIST_SENTENCE)
+
+    def test_the_no_memory_list_outranks_the_rule_for_an_unscheduled_run(self):
+        # both would refuse; the list's sentence is the one the session gets,
+        # so an inversion of the two checks cannot pass here
+        with cron_api(Record("direct", None)):
+            p, pool_build = start(self.home, no_memory="cron")
+        pool_build.assert_not_called()
+        self.assertNotEqual(p._no_memory, SENTENCE)
+        self.assertEqual(p._no_memory, LIST_SENTENCE)
+        self.assertEqual(oracle_plugin._no_memory_known(SID), LIST_SENTENCE)
+
+    def test_a_record_that_cannot_be_read_is_served_as_before(self):
+        # the guard around the read promises this: a raising current_cron_execution()
+        # must not reach out of initialize()
+        with cron_api(RuntimeError("the ledger row cannot be read")):
+            p, pool_build = start(self.home)
+        pool_build.assert_called_once()
+        self.assertEqual(p._no_memory, "")
+        self.assertFalse(p._refused)
+
+    def test_only_builtin_is_accepted_even_with_a_scheduled_instant(self):
+        # pins the whitelist: another scheduler provider's name is refused too
+        self.refused(Record("direct", SLOT))
 
     def test_a_child_of_a_refused_run_is_refused(self):
         with cron_api(Record("direct", None)):
