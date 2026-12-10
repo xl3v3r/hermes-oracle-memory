@@ -113,6 +113,27 @@ _SCOPE_WRITE = "scope_id = :scope"
 # Platforms where the caller is the operator of this machine.
 _SCOPE_LOCAL_PLATFORMS = frozenset({"cli", "tui", "cron", "local", "curator"})
 _SCOPE_ID_PREFIX_LEN = len("s.") + 16 + len(":")
+# A service scope (HERMES_ORACLE_SCOPE_SERVICE): one named scope for the local
+# sessions of a process that works for a service and not for a person, such as
+# the Kanban worker of a task that came in by mail. Hermes gives every such
+# worker a session and a route of its own ("agent:<agent>:local:dm:local-<id>"),
+# so the route alone gives every run a scope of its own and nothing one run
+# stored is recalled by the next. The scope is "s:<name>": the prefix keeps it
+# apart from every user scope ("u:...") and from 'global', whatever the name.
+# It is bound only for a session whose own key is a local route, or that has
+# no key and runs on a local platform: never for an API-server session, never
+# for a session of a messaging platform, and a fork takes its parent's scope
+# as it always did. The scope KEY stays the session's own key, as for
+# HERMES_ORACLE_SCOPE_API_SESSION, so a tool call's caller key keeps matching.
+_SERVICE_SETTING = "HERMES_ORACLE_SCOPE_SERVICE"
+_SERVICE_PREFIX = "s:"
+_SERVICE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+_LOCAL_ROUTE_RE = re.compile(r"^agent:[^:]+:local:")
+# Fixed words, as for the API-server refusals: the value is not repeated.
+_SERVICE_INVALID = (
+    f"{_SERVICE_SETTING} is set and is not a scope name (lower-case letters, digits, '.', '_' and '-', "
+    "at most 63 characters, starting with a letter or a digit), so no memory scope can be bound"
+)
 # Sentinel for "no scope argument given": distinct from None, which is the
 # scoping-off scope. _insert/_insert_rows/_insert_sql/_insert_binds resolve it
 # to the provider's live _scope_id; a replayed row passes its own captured
@@ -173,11 +194,8 @@ _API_PER_CHAT_WARNING = (
 )
 _API_PER_CHAT_WARNED = False
 _API_PER_CHAT_WARNED_LOCK = threading.Lock()
-_SCOPED_CHUNK_DESCRIPTION = (
-    "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
-    "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
-    "fact. Provide 'content'."
-)
+# _SCOPED_CHUNK_DESCRIPTION moved next to the embedding-window constants
+# (#113): it now carries the window sentence, which is built from them.
 _SCOPED_TOOL_REFUSALS = {
     "oracle_sync_skills": "oracle_sync_skills writes the shared skill corpus from this host's disk and is "
     "not available in a user-scoped session",
@@ -919,7 +937,9 @@ def _api_server_scope(mode: str, key: str, api_session: str) -> _Scope:
     return _Scope(_scope_name(key), key)  # auto: the per-chat scope
 
 
-def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "") -> _Scope:
+def _derive_scope(
+    mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "", service: str = "",
+) -> _Scope:
     """The memory scope of a session, from what Hermes passes to initialize()
     (never from tool arguments or the database user).
 
@@ -927,7 +947,13 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     else 'global' in auto mode and on local platforms, an error otherwise.
     A fork takes the scope of its live *parent* provider or fails closed.
     Platform api_server has rules of its own, with HERMES_ORACLE_SCOPE_API_SESSION
-    (*api_session*) naming the end user in the session id; see _api_server_scope."""
+    (*api_session*) naming the end user in the session id; see _api_server_scope.
+
+    *service* is HERMES_ORACLE_SCOPE_SERVICE. Set, it replaces the scope of a
+    local session (its key is a local route, or it has no key and its platform
+    is a local one) with the service scope "s:<name>", in auto and in required
+    mode; a value that is no scope name fails closed for such a session. It
+    changes nothing for any other session."""
     mode = mode.strip().lower() if isinstance(mode, str) else ""
     if mode in ("", "off"):
         return _Scope()
@@ -946,6 +972,11 @@ def _derive_scope(mode: Any, kwargs: dict[str, Any], parent: Any = None, api_ses
     key = _scope_key(kwargs.get("gateway_session_key"))
     if platform == "api_server":
         return _api_server_scope(mode, key, api_session)
+    service = service.strip() if isinstance(service, str) else ""
+    if service and (_LOCAL_ROUTE_RE.match(key) if key else platform in _SCOPE_LOCAL_PLATFORMS):
+        if not _SERVICE_NAME_RE.fullmatch(service):
+            return _Scope(error=_SERVICE_INVALID)
+        return _Scope(_SERVICE_PREFIX + service, key)
     if key:
         return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
@@ -1062,6 +1093,21 @@ _EMBED_DIM = 768
 _EMBED_TEXT_CHARS = 1200
 _EMBED_CACHE_MAX = 256
 _EMBED_BATCH = 32
+# Roughly how many words fit in one embedding window, for the oracle_chunk
+# description (#113): at about eight characters per word -- an ordinary-prose
+# average of word, space and punctuation -- the window holds about 150 words.
+# Denser text (code, JSON, URLs) reaches the window in fewer words, so the
+# description says "roughly" and "can exceed". Derived from _EMBED_TEXT_CHARS
+# so the number cannot drift from the window it describes.
+_EMBED_WINDOW_WORDS = _EMBED_TEXT_CHARS // 8
+# The one sentence both oracle_chunk tool descriptions carry about the window
+# (#113), built from the constants above: one place, no drift.
+_EMBED_WINDOW_SENTENCE = (
+    f"Chunks of roughly {_EMBED_WINDOW_WORDS} words or more can exceed the "
+    f"{_EMBED_TEXT_CHARS}-character embedding window: such a chunk is stored "
+    f"whole, but only its first {_EMBED_TEXT_CHARS} characters are embedded, "
+    "and the reply says how many stored chunks were longer than the window."
+)
 _ONNX_RETRY_AFTER_SECS = 60.0
 # ORA errors where the embedding engine/service misbehaved but the row is
 # fine: degrade to NULL-embedding insert + background backfill (turn/skill
@@ -2181,6 +2227,25 @@ def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[st
     return out
 
 
+def _vector_tie_break(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """#112: equal distances newest first AFTER the fetch, for the vector rows.
+
+    The approximate vector fetch orders by distance alone, so equal-distance
+    rows arrive in whatever order the index returns them. A stable sort on
+    (distance ascending, created_at descending) restores the order the exact
+    scan's ORDER BY produced, so the rest of the ranking sees what it saw
+    before whenever the fetched rows are the same. Vector rows only: a text row
+    has no distance, and the hybrid separation ranks text rows by score in
+    _fuse_legs, which already applies the same tie-break to its vector rows."""
+
+    def _ts(r: dict[str, Any]):
+        ca = r.get("created_at")
+        return ca.replace(tzinfo=None) if isinstance(ca, datetime) else datetime.min
+
+    newest_first = sorted(rows, key=_ts, reverse=True)
+    return sorted(newest_first, key=lambda r: r["dist"] if r.get("dist") is not None else float("inf"))
+
+
 _RANKING = _parse_ranking(_setting("HERMES_ORACLE_RANKING"))
 # Embedding backfill (rows written with a NULL embedding during an ONNX cooldown
 # or a transient error). Failed batches back off exponentially; a row is dropped
@@ -2713,6 +2778,10 @@ _WEIGHT_TELEMETRY = _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, 
 # oracle_sync_skills scans this host's directories and writes the shared
 # corpus: an operator action. A profile that wants it as a tool asks for it.
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
+# #112: an opt-in approximate vector fetch (FETCH APPROX FIRST) that lets the
+# optimizer use the HNSW vector index. Off unless the profile sets it on; with
+# it off every search statement is what it was before. See README.
+_APPROX_VECTOR_SEARCH = _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH"))
 # The rows the provider writes on its own, without a tool call: one per turn,
 # one per ended session, one per skill use. No search returns them (_JUNK);
 # oracle_get reads them by id, session or tag. They are stored without an
@@ -2785,6 +2854,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             "min_candidate_pool": _MIN_CANDIDATE_POOL,
             "telemetry_weight": _WEIGHT_TELEMETRY,
             "sync_skills_tool": _SYNC_SKILLS_TOOL,
+            "approx_vector_search": _APPROX_VECTOR_SEARCH,
             "add_similar_min": _ADD_SIMILAR_MIN,
             "capture": _CAPTURE,
             "optional_rules": _OPTIONAL_RULES_ON,
@@ -2799,6 +2869,7 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
         "min_candidate_pool": int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1)),
         "telemetry_weight": _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True),
         "sync_skills_tool": _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")),
+        "approx_vector_search": _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH")),
         "add_similar_min": _env_number("HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True),
         "capture": _parse_capture(_setting("HERMES_ORACLE_CAPTURE")),
         "optional_rules": _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULES")),
@@ -3139,7 +3210,8 @@ TOOL_SCHEMAS = [
         "description": (
             "Split long text or files with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store "
             "each chunk as its own VECTOR row. Use for documents, logs, notes, or conversation "
-            "imports too large for a single fact. Provide 'content' or 'file_path'."
+            "imports too large for a single fact. Provide 'content' or 'file_path'. "
+            f"{_EMBED_WINDOW_SENTENCE}"
         ),
         "parameters": {
             "type": "object",
@@ -3648,6 +3720,89 @@ def _load_module_from_path(name: str, path: Path):
     return mod
 
 
+# ---------------------------------------------------------------------------
+# #113: the embedding-window note. The full text of a row is stored (the
+# content column, which the text-search index covers), but the vector covers
+# only the first _EMBED_TEXT_CHARS characters of it. A write whose text was
+# longer says so in its reply: one more key, fixed words and counts only, as
+# the write-loss note (#64). Replies only -- no schema change beyond the
+# oracle_chunk description sentence, no prompt, no stored column.
+# ---------------------------------------------------------------------------
+
+# The key a write reply gains when some of its text was longer than the
+# embedding window. The window named in the note is _EMBED_TEXT_CHARS, the
+# same constant _safe_embed_text cuts with, so the note and the cut cannot
+# drift apart.
+_EMBED_WINDOW_FIELD = "embedding_window"
+
+
+def _embed_window_note(over: int, total: int, longest_uncovered: int, noun: str, *, count_only: bool = False) -> str:
+    """The note a write reply carries when *over* of the *total* texts it
+    stores were longer than the embedding window; *noun* is their plural
+    ("facts", "chunks") and *longest_uncovered* is how many characters the
+    longest of them leaves outside its vector. Fixed words and counts only,
+    as the write-loss note (#64): never row content, an id or an error text.
+    Empty when nothing was cut. With *count_only*, the count form is used even
+    for a single text (the chunk reply always names its count)."""
+    if not over:
+        return ""
+    w = _EMBED_TEXT_CHARS
+    if total == 1 and not count_only:
+        return (
+            f"The stored text is {longest_uncovered + w} characters, longer than the {w}-character "
+            f"embedding window: the vector covers only the first {w} characters and "
+            f"{longest_uncovered} are not covered. The full text is stored and found by text search."
+        )
+    return (
+        f"{over} of {total} stored {noun} are longer than the {w}-character embedding window; "
+        f"the longest leaves {longest_uncovered} characters outside its vector. "
+        f"The full {noun} are stored and found by text search."
+    )
+
+
+def _embed_window_note_for_lengths(lengths: list[int], noun: str, *, count_only: bool = False) -> str:
+    """_embed_window_note() for the character lengths of the texts one call
+    stores: how many of them are over the window, and how far the longest is
+    over it."""
+    uncovered = [n - _EMBED_TEXT_CHARS for n in lengths if n > _EMBED_TEXT_CHARS]
+    return _embed_window_note(len(uncovered), len(lengths), max(uncovered, default=0), noun, count_only=count_only)
+
+
+class _ChunkIds(list):
+    """The memory_ids _chunk_and_store stored, plus how many of those chunks
+    were longer than the embedding window (#113). To every existing caller it
+    is a plain list of ids -- len(), iteration, json.dumps -- carrying the two
+    counts the chunk reply's note needs. A mocked or older caller returns a
+    plain list, which carries no counts and gets no note."""
+
+    def __init__(self, ids=(), *, over_window: int = 0, longest_uncovered: int = 0):
+        super().__init__(ids)
+        self.over_window = over_window
+        self.longest_uncovered = longest_uncovered
+
+
+def _chunk_window_note(ids: list) -> str:
+    """The window note for a chunk reply (#113): how many of the stored chunks
+    were longer than the window. *ids* is what _chunk_and_store returned."""
+    return _embed_window_note(
+        getattr(ids, "over_window", 0),
+        len(ids),
+        getattr(ids, "longest_uncovered", 0),
+        "chunks",
+        count_only=True,
+    )
+
+
+# The oracle_chunk description a user-scoped session gets (no file_path). It
+# stood among the scope constants; it moved here because it now carries
+# _EMBED_WINDOW_SENTENCE, which is built from the window constants (#113).
+_SCOPED_CHUNK_DESCRIPTION = (
+    "Split long text with in-database DBMS_VECTOR.UTL_TO_CHUNKS, then store each chunk as its own "
+    "VECTOR row. Use for documents, logs, notes, or conversation imports too large for a single "
+    f"fact. Provide 'content'. {_EMBED_WINDOW_SENTENCE}"
+)
+
+
 class OracleMemoryProvider(MemoryProvider):
     """Oracle Autonomous AI Database 26ai VECTOR + Text + JSON memory."""
 
@@ -4044,7 +4199,7 @@ class OracleMemoryProvider(MemoryProvider):
             parent = _live_provider_of_session(kwargs.get("parent_session_id"), exclude=self)
         derived = _derive_scope(
             _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
-            api_session=_setting(_API_SESSION_SETTING),
+            api_session=_setting(_API_SESSION_SETTING), service=_setting(_SERVICE_SETTING),
         )
         if derived.error:
             self._fail_closed(derived.error)
@@ -5127,8 +5282,9 @@ class OracleMemoryProvider(MemoryProvider):
                 self._embed_cache.popitem(last=False)
 
     @staticmethod
-    def _safe_embed_text(text: str | None, max_chars: int = 1200) -> str:
-        """Clamp text length to safely fit within ONNX model's 512-token limit.
+    def _safe_embed_text(text: str | None, max_chars: int = _EMBED_TEXT_CHARS) -> str:
+        """Clamp text length to the embedding window (_EMBED_TEXT_CHARS) so it
+        safely fits within ONNX model's 512-token limit.
 
         Dense inputs (UUIDs, JSON, code, URLs) can exceed 512 tokens if 4000 characters
         are passed to VECTOR_EMBEDDING, causing ORA-54401 ONNX broadcast errors.
@@ -7076,8 +7232,30 @@ class OracleMemoryProvider(MemoryProvider):
             FETCH FIRST :k ROWS ONLY
         """  # nosec B608 - table and model names are sanitized at init; values are bound
 
-    def _vector_leg_sql(self, filters: str) -> str:
-        """Nearest rows to the query, embedded in the database. Binds :qv, :k."""
+    def _vector_leg_sql(self, filters: str, *, approx: bool = False) -> str:
+        """Nearest rows to the query, embedded in the database. Binds :qv, :k.
+
+        *approx* (#112, HERMES_ORACLE_APPROX_VECTOR_SEARCH, off by default):
+        order by distance alone and fetch approximately, so the optimizer can
+        use the HNSW vector index. NO_PARALLEL stays (without its hints the
+        hybrid statement gets a parallel plan, and parallel servers count
+        against the instance's session limit) and DYNAMIC_SAMPLING(4) is added
+        beside it. Equal distances are then ordered newest first after the
+        fetch in Python (_vector_tie_break), for the vector rows only. Off:
+        the exact scan with the created_at tie-break in the ORDER BY, exactly
+        as before."""
+        if approx:
+            return f"""
+            SELECT /*+ NO_PARALLEL DYNAMIC_SAMPLING(4) */ {self._SEARCH_COLUMNS},
+                   0 AS txt_score,
+                   VECTOR_DISTANCE(embedding, VECTOR_EMBEDDING({self._onnx_model} USING :qv AS DATA), COSINE) AS distance,
+                   created_at, {self._TAGS_COLUMN}
+            FROM {self._table}
+            WHERE embedding IS NOT NULL
+            {filters}
+            ORDER BY distance ASC
+            FETCH APPROX FIRST :k ROWS ONLY
+        """  # nosec B608
         return f"""
             SELECT /*+ NO_PARALLEL */ {self._SEARCH_COLUMNS},
                    0 AS txt_score,
@@ -7098,7 +7276,7 @@ class OracleMemoryProvider(MemoryProvider):
     def _build_vector_search_sql(self, query: str, fetch_k: int, tgt: str = "any", **filters: Any) -> tuple[str, dict]:
         where, binds = self._row_filters(tgt, **filters)
         binds.update({"qv": self._safe_embed_text(query), "k": fetch_k})
-        return self._vector_leg_sql(where), binds
+        return self._vector_leg_sql(where, approx=self._tune("approx_vector_search")), binds
 
     def _build_hybrid_search_sql(
         self, query: str, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any
@@ -7109,7 +7287,7 @@ class OracleMemoryProvider(MemoryProvider):
         columns = f"{self._SEARCH_COLUMNS}, txt_score, distance, created_at, tags"
         sql = f"""
             SELECT /*+ NO_PARALLEL */ {columns}
-            FROM ({self._vector_leg_sql(where)})
+            FROM ({self._vector_leg_sql(where, approx=self._tune("approx_vector_search"))})
             UNION ALL
             SELECT /*+ NO_PARALLEL */ {columns}
             FROM ({self._text_leg_sql(where)})
@@ -7578,6 +7756,12 @@ class OracleMemoryProvider(MemoryProvider):
                                     time.sleep(_51815_BACKOFF_SECS * (attempt + 1))
                                     continue
                                 raise
+                        # #112: the approximate fetch orders by distance alone;
+                        # restore (distance, created_at descending) before the
+                        # rest of the ranking sees the rows. Idempotent when the
+                        # setting is off, because the statement already ordered
+                        # them that way.
+                        rows = _vector_tie_break(rows)
                         for r in rows:
                             r.pop("dist", None)
                             if self._is_prefix_match(r.get("content"), query):
@@ -9542,6 +9726,9 @@ class OracleMemoryProvider(MemoryProvider):
             )
             if similar:
                 out["similar"] = similar
+            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+            if note:
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
 
         if len(facts_to_add) == 1:
@@ -9571,6 +9758,9 @@ class OracleMemoryProvider(MemoryProvider):
                 out["tags"] = add_tags
             if similar:
                 out["similar"] = similar
+            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+            if note:
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
         else:
             # One array insert, committed once: either every fact is
@@ -9594,6 +9784,9 @@ class OracleMemoryProvider(MemoryProvider):
             }
             if add_tags:
                 out["tags"] = add_tags
+            note = _embed_window_note_for_lengths([len(f) for f in facts_to_add], "facts")
+            if note:
+                out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
 
     def _tool_update(self, args: dict[str, Any]) -> str:
@@ -9619,6 +9812,11 @@ class OracleMemoryProvider(MemoryProvider):
         upd_out: dict[str, Any] = {"result": "updated", "memory_id": mid}
         if upd_tags is not None:
             upd_out["tags"] = upd_tags
+        # A content update is re-embedded: say when the vector will not cover
+        # all of it (#113). A tags-only update stores no text and says nothing.
+        note = _embed_window_note_for_lengths([len(content)], "facts")
+        if note:
+            upd_out[_EMBED_WINDOW_FIELD] = note
         return json.dumps(upd_out)
 
     def _tool_get(self, args: dict[str, Any]) -> str:
@@ -9791,9 +9989,11 @@ class OracleMemoryProvider(MemoryProvider):
 
                 if structured_turns and not content:
                     ids = self._chunk_and_store("", max_words, overlap, turns=structured_turns)
-                    return json.dumps(
-                        {"result": "chunked", "count": len(ids), "memory_ids": ids}
-                    )
+                    out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
+                    note = _chunk_window_note(ids)
+                    if note:
+                        out[_EMBED_WINDOW_FIELD] = note
+                    return json.dumps(out)
 
                 extracted_text = "\n\n".join(t["text"] for t in structured_turns)
                 file_text = extracted_text if extracted_text else raw_data
@@ -9807,9 +10007,11 @@ class OracleMemoryProvider(MemoryProvider):
         if not content:
             return tool_error("Content is empty")
         ids = self._chunk_and_store(content, max_words, overlap)
-        return json.dumps(
-            {"result": "chunked", "count": len(ids), "memory_ids": ids}
-        )
+        out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
+        note = _chunk_window_note(ids)
+        if note:
+            out[_EMBED_WINDOW_FIELD] = note
+        return json.dumps(out)
 
     def _tool_sync_skills(self, args: dict[str, Any]) -> str:
         """oracle_sync_skills: Index this host's skill directories into the skill corpus."""
@@ -9996,6 +10198,10 @@ class OracleMemoryProvider(MemoryProvider):
         turn_id / conv_ref, so the source conversation can be reassembled in
         order with `ORDER BY turn_index, chunk_index`. Passing only `content`
         keeps the old single-unit behaviour (one turn, turn_index 0).
+
+        Returns the stored ids as a _ChunkIds list: to every caller a plain
+        list of ids, carrying how many chunks were longer than the embedding
+        window (#113), for the reply's note.
         """
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
@@ -10003,6 +10209,11 @@ class OracleMemoryProvider(MemoryProvider):
             turns = [{"text": content}] if content else []
         ids = []
         rows = []
+        # How many stored chunks the vector will not cover in full (#113):
+        # counted as the rows are built, from the chunk texts themselves, so
+        # the reply's note and the cut in _safe_embed_text read one window.
+        over_window = 0
+        longest_uncovered = 0
         for t_index, turn in enumerate(turns):
             text = (turn.get("text") or "").strip()
             if not text:
@@ -10012,6 +10223,9 @@ class OracleMemoryProvider(MemoryProvider):
             turn_id = (turn.get("turn_id") or f"t{t_index:05d}")[:64]
             for c_index, ch in enumerate(self._chunk_text(text, max_words, overlap)):
                 mid = f"chk_{uuid.uuid4().hex[:16]}"
+                if len(ch) > _EMBED_TEXT_CHARS:
+                    over_window += 1
+                    longest_uncovered = max(longest_uncovered, len(ch) - _EMBED_TEXT_CHARS)
                 rows.append({
                     "memory_id": mid,
                     "session_id": self._session_id,
@@ -10035,7 +10249,7 @@ class OracleMemoryProvider(MemoryProvider):
 
         if rows:
             self._insert_many(rows)
-        return ids
+        return _ChunkIds(ids, over_window=over_window, longest_uncovered=longest_uncovered)
 
     def sync_skills(
         self,
@@ -10069,6 +10283,23 @@ class OracleMemoryProvider(MemoryProvider):
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.discard(self)
         self._write_stop.set()
+        # #108: rows queued while no writer ever started would be lost here in
+        # silence. Try once more to start the writer, within the join budget of
+        # step 1 below, so shutdown does not wait longer than it can today: a
+        # writer that starts drains the queue through the normal path, and its
+        # rows get the normal success, failure and loss handling. (_ensure_write_
+        # worker starts no second writer when one is already running.) A pool
+        # whose reference was already released (#28) is not used; its rows are
+        # reported below instead.
+        if (
+            not self._write_queue.empty()
+            and self._pool is not None
+            and not (self._pool_ref is not None and self._pool_ref.shared.retired)
+        ):
+            try:
+                self._ensure_write_worker()
+            except Exception:
+                pass  # the rows left behind are reported below
         busy: list[threading.Thread] = []
         # 1. The turn writer feeds the backfill queue, so it goes first.
         wt = self._write_worker
@@ -10076,6 +10307,10 @@ class OracleMemoryProvider(MemoryProvider):
             wt.join(timeout=30.0)
             if wt.is_alive():
                 busy.append(wt)
+        # #108: whatever is still queued with no writer to drain it is lost: one
+        # WARNING per row (kind, memory_id, session; never content) and one count
+        # each, recorded before the summary below states them.
+        self._report_rows_left_queued()
         # 2. Skill-lifecycle writers (DELETE + re-INSERT of a skill, one
         # transaction; they queue backfills after their commit).
         # _write_stop is already set, so _start_sync_thread() refuses new ones and
@@ -10122,6 +10357,40 @@ class OracleMemoryProvider(MemoryProvider):
             pool, self._pool = self._pool, None
             ref, self._pool_ref = self._pool_ref, None
         _release_pool_ref(pool, ref, "shutdown")
+
+    def _report_rows_left_queued(self) -> None:
+        """#108: report and count the rows still queued when shutdown finds no
+        writer to drain them. One WARNING per row with its kind, memory_id and
+        session -- never its content -- and one write_drops["background"] count
+        each: a row that was never written lands in the counter a row the
+        provider could not deliver lands in everywhere else (#40/#42, and a
+        mirror without a pool in #64); write_failures is for a row whose insert
+        raised after the retry ladder, which never happened here. A live writer
+        -- even one still busy past its join budget -- is left to drain the queue
+        through the normal path, so its rows are not reported here. Never raises
+        into shutdown()."""
+        if self._write_worker is not None and self._write_worker.is_alive():
+            return
+        while True:
+            try:
+                item = self._write_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._write_queue.task_done()
+            mirror = item.get("mirror")
+            if mirror is not None:
+                logger.warning(
+                    "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s memory_id=%s session=%s",
+                    "writer never started", mirror.get("action"), mirror.get("target"),
+                    (mirror.get("insert") or {}).get("memory_id") or "-", mirror.get("session_id") or "-",
+                )
+            else:
+                kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                logger.warning(
+                    "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
+                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", "no",
+                )
+            self._record_drop("background")
 
     def _finish_shutdown_when_idle(self, threads: list[threading.Thread], pool: Any) -> None:
         """Deferred end of a busy shutdown(): wait for the busy workers (bounded

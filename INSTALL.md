@@ -150,11 +150,17 @@ HERMES_ORACLE_ONNX_MODEL=BGE_BASE_EN_V1_5
 # =============================================================================
 # HERMES_ORACLE_SCOPE_MODE=required          # off | auto | required
 # HERMES_ORACLE_SCOPE_API_SESSION=owui       # API-server sessions: owui (Open WebUI) or re:<pattern>
+# HERMES_ORACLE_SCOPE_SERVICE=<name>         # local sessions share the scope s:<name>; set it for one service's process only (README)
 
 # =============================================================================
 # Platforms without memory (optional — see "Platforms without memory" in the README)
 # =============================================================================
 # HERMES_ORACLE_NO_MEMORY_PLATFORMS=webhook,msgraph_webhook   # the default; the value replaces it; none = no platform
+
+# =============================================================================
+# Vector search (optional — off by default; see "Environment Variables" in the README)
+# =============================================================================
+# HERMES_ORACLE_APPROX_VECTOR_SEARCH=1            # approximate vector fetch (FETCH APPROX FIRST) so the HNSW vector index can be used; an approximate fetch can return fewer or other rows than the exact scan, most likely under narrow filters, and its recall has not been measured
 ```
 
 With `HERMES_ORACLE_SCOPE_MODE=required`, a chat that comes in through the Hermes API server (Open WebUI and the like) has no memory until `HERMES_ORACLE_SCOPE_API_SESSION` is set: the provider refuses the session and names the setting in the log, in the session's system prompt and in every memory tool error. With `auto`, such a chat gets a scope of its own and the provider logs one WARNING per process. In both modes an API-server session that reaches the provider without a session key gets no memory.
