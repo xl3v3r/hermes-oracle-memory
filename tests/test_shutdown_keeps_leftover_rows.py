@@ -19,7 +19,14 @@ A built-in memory mirror unit is NOT kept (#63 excludes them on purpose: a
 delete and an insert replayed after later edits could bring back an entry the
 user removed); it is reported and lost as before. When the keep budget runs out,
 or the store is unavailable or busy, the row falls back to the report
-(``kept=no``, counted) and shutdown does not wait longer than it can today.
+(``kept=no``, counted) and the keep phase costs shutdown at most the budget plus
+one keep already running when the deadline passes.
+
+The later groups pin the edges a review asked for: a ``_keep_row`` that raises
+leaves the row at ``kept=no`` and lets shutdown go on (and an interrupt is still
+not swallowed); a provider without memory keeps nothing and counts nothing for a
+row queued before its refusal; the replay marker on the queue is not a row and
+is skipped; and the README says what is kept and what is still lost.
 
 Fully mocked; no database. The store is a temporary directory as the profile
 home, as every backlog test uses (conftest refuses a store outside it).
@@ -314,6 +321,167 @@ class TestCountersAndLossSummary(_Home):
         self.assertIn("background=2", summary[0])
         for secret in SECRETS:
             self.assertNotIn(secret, summary[0])
+
+
+class TestAKeepThatRaisesDoesNotStopShutdown(_Home):
+    """``_keep_row`` never raises on its own, but the call is the one piece of
+    file work shutdown does on this thread: an exception from it must not take
+    the rest of shutdown with it. The row falls back to ``kept=no`` and the
+    count, and shutdown goes on to its later steps."""
+
+    def test_a_keep_that_raises_leaves_kept_no_and_shutdown_finishes(self):
+        p = self.provider()
+        _queue(p, "turn_boom", "turn")
+        with patch.object(p, "_ensure_write_worker"), \
+                patch.object(p, "_keep_row", side_effect=RuntimeError("the store blew up")), \
+                self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm:
+            p.shutdown()
+        dropped = _dropped_lines(cm)
+        self.assertEqual(len(dropped), 1, _messages(cm))
+        self.assertTrue(dropped[0].endswith(" kept=no"), dropped[0])
+        for m in _messages(cm):
+            self.assertNotIn(CONTENT_MARK, m)
+            self.assertNotIn("the store blew up", m)  # the error text is not in the report
+        # The failure is stated once, at DEBUG, without the row.
+        self.assertEqual(
+            len([m for m in _messages(cm) if m.startswith("oracle write backlog: keeping a leftover row failed")]),
+            1, _messages(cm),
+        )
+        # Shutdown went on to its later steps: the loss summary ran, the pool closed.
+        self.assertEqual(len([m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")]), 1)
+        self.assertIsNone(p._pool)
+        h = p.health()
+        self.assertEqual(h["write_drops"]["background"], 1)  # counted as today
+        self.assertEqual(h["write_failures"], 0)
+
+    def test_a_keep_that_raises_base_exception_is_not_swallowed(self):
+        # Exception, not BaseException: an interrupt still ends the process.
+        p = self.provider()
+        _queue(p, "turn_interrupt", "turn")
+        with patch.object(p, "_ensure_write_worker"), \
+                patch.object(p, "_keep_row", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            p.shutdown()
+
+
+class TestRefusedAndNoMemoryProvidersKeepNothing(_Home):
+    """#85: a session without memory keeps nothing and loses nothing. A row
+    queued before the refusal is still in the queue at shutdown: it is not
+    kept, no loss is counted, and no line carries the row's content."""
+
+    def _refused(self, *, scope):
+        """A provider that queued a row while it still had memory and was then
+        refused -- for its memory scope (*scope*), or because its platform has
+        no memory."""
+        p = self.provider()
+        _queue(p, "turn_before_the_refusal", "turn")
+        refusal = ("No memory scope could be bound for this session."
+                   if scope else "Sessions of this platform have no memory.")
+        if not scope:
+            p._no_memory = refusal
+        p._refuse_no_memory(refusal, own=False, invalid=False, scope=scope)
+        return p
+
+    def _shutdown(self, p):
+        self.assertEqual(p._write_queue.qsize(), 1)
+        with patch.object(p, "_ensure_write_worker"), \
+                self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm:
+            p.shutdown()
+        return cm
+
+    def _assert_nothing_kept_and_no_loss(self, p, cm):
+        self.assertFalse(self.store_file().exists())  # nothing reached the store
+        self.assertEqual(_stored(self.home), [])
+        h = p.health()
+        self.assertEqual(h["write_drops"], {"background": 0, "lifecycle": 0})
+        self.assertEqual(h["write_failures"], 0)
+        self.assertEqual(h["write_backlog"]["kept"], 0)
+        self.assertEqual([m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")], [])
+        for m in _messages(cm):
+            self.assertNotIn(CONTENT_MARK, m)
+
+    def test_a_scope_refused_provider_keeps_nothing_and_counts_nothing(self):
+        p = self._refused(scope=True)
+        cm = self._shutdown(p)
+        dropped = _dropped_lines(cm)
+        self.assertEqual(len(dropped), 1, _messages(cm))
+        self.assertTrue(dropped[0].endswith(" kept=no (no memory scope)"), dropped[0])
+        self._assert_nothing_kept_and_no_loss(p, cm)
+
+    def test_a_no_memory_provider_keeps_nothing_and_counts_nothing(self):
+        p = self._refused(scope=False)
+        cm = self._shutdown(p)
+        dropped = _dropped_lines(cm)
+        self.assertEqual(len(dropped), 1, _messages(cm))
+        self.assertTrue(dropped[0].endswith(" kept=no (no memory scope)"), dropped[0])
+        self._assert_nothing_kept_and_no_loss(p, cm)
+
+
+class TestTheReplayMarkerIsNotARow(_Home):
+    """initialize() puts a ``{"replay": True}`` marker on the queue to wake the
+    backlog replay (#63). It is not a row: left queued at shutdown it is
+    skipped -- not reported, not counted, not kept -- and the rows behind it
+    are handled as usual."""
+
+    def test_a_leftover_replay_marker_is_skipped_and_the_row_behind_it_is_kept(self):
+        p = self.provider()
+        p._write_queue.put({"replay": True})
+        _queue(p, "turn_after_the_marker", "turn")
+        self.assertEqual(p._write_queue.qsize(), 2)
+        with patch.object(p, "_ensure_write_worker"), \
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+            p.shutdown()
+        dropped = _dropped_lines(cm)
+        self.assertEqual(len(dropped), 1, _messages(cm))  # the marker made no line
+        self.assertIn("memory_id=turn_after_the_marker", dropped[0])
+        self.assertTrue(dropped[0].endswith(" kept=yes"), dropped[0])
+        self.assertNotIn("kind=?", " ".join(_messages(cm)))
+        # Only the row is in the store, and only the row was counted.
+        self.assertEqual([r["memory_id"] for r in _stored(self.home)], ["turn_after_the_marker"])
+        h = p.health()
+        self.assertEqual(h["write_drops"]["background"], 1)
+        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (1, 0))
+
+    def test_a_marker_alone_leaves_shutdown_with_nothing_to_report(self):
+        p = self.provider()
+        p._write_queue.put({"replay": True})
+        with patch.object(p, "_ensure_write_worker"):
+            p.shutdown()
+        self.assertTrue(p._write_queue.empty())
+        self.assertFalse(self.store_file().exists())
+        h = p.health()
+        self.assertEqual(h["write_drops"], {"background": 0, "lifecycle": 0})
+        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 0))
+
+
+class TestReadme(unittest.TestCase):
+    """The README says what shutdown keeps now, and what is still lost."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.readme = (Path(root_dir) / "README.md").read_text(encoding="utf-8")
+        start = cls.readme.index("#### Rows kept to be written again")
+        cls.section = cls.readme[start:cls.readme.index("\n### ", start)]
+        cls.failures = cls.readme.split("### Write failures\n", 1)[1].split("\n#", 1)[0]
+
+    def test_the_third_cause_is_named_where_the_kept_rows_are_introduced(self):
+        intro = self.section.split("\n- ", 1)[0]
+        self.assertIn("still queued when the provider stopped", intro)
+        self.assertIn("no writer reached it", intro)
+        self.assertIn("2 seconds", intro)
+
+    def test_what_is_still_lost_is_the_process_end_and_the_busy_writer(self):
+        not_kept = self.section.split("- **What is not kept**", 1)[1].split("- **When rows are written again", 1)[0]
+        self.assertIn("ended without running `shutdown()`", not_kept)
+        self.assertIn("left a busy writer running", not_kept)
+        # The one kept=no the list above does not name: the budget ran out.
+        self.assertIn("bare `kept=no`", not_kept)
+        self.assertIn("no reason in brackets", not_kept)
+
+    def test_the_dropped_line_in_the_table_names_the_shutdown_cause(self):
+        rows = [r for r in self.failures.splitlines() if r.startswith("| `oracle background insert dropped:`")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertIn("writer never started", rows[0])
 
 
 if __name__ == "__main__":
