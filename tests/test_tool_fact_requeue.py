@@ -478,14 +478,42 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
                 with self.subTest(file=name, promise=promise):
                     self.assertNotIn(promise, body)
 
-    def test_the_documents_name_the_host_and_the_repair_script(self):
+    def test_the_documents_say_what_happens_to_each_kind_of_row(self):
+        # The four statements design D rewrites, each pinned by the clause that
+        # carries its meaning: a weakening is a failing test, not a silent
+        # half-truth.
+        statements = {
+            "README.md": (
+                # the overview paragraph
+                "the next start of the host its metadata names re-queues it",
+                "the scan takes the newest 500 such rows per host",
+                "A row that names no host — written by a release before this one, or by a tool "
+                "that writes the table itself — is re-queued by no start; "
+                "`scripts/reembed_embeddings.py --mode nulls` fills it.",
+                # the ORA-04036 bullet
+                "Both writes stamp the row with this host's id, so if the background backfill "
+                "never finishes it, this host's next start re-queues it.",
+            ),
+            "INSTALL.md": (
+                # the feature list
+                "A row the backfill cannot finish keeps its NULL embedding and is re-queued by "
+                "the next start of the host its metadata names",
+                "A row that names no host (written by a release before this one, or by a tool "
+                "that writes the table itself) is re-queued by no start and is filled by "
+                "`scripts/reembed_embeddings.py --mode nulls`.",
+                # the re-embedding script section
+                "a row that backfill never finished is re-queued by the next start of the host "
+                "whose id the row carries",
+                "`--mode nulls` is therefore for the rows no start can claim",
+            ),
+        }
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        for name in ("README.md", "INSTALL.md"):
+        for name, phrases in statements.items():
             with open(os.path.join(root, name), encoding="utf-8") as fh:
                 body = fh.read()
-            with self.subTest(file=name):
-                self.assertIn("scripts/reembed_embeddings.py --mode nulls", body)
-                self.assertIn("names no host", body)
+            for phrase in phrases:
+                with self.subTest(file=name, phrase=phrase[:40]):
+                    self.assertIn(phrase, body)
 
 
 class TestTheNextStartOfTheSameHostClaimsIt(unittest.TestCase):
