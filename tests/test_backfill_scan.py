@@ -275,8 +275,12 @@ class TestWhichRowsEachProfileClaims(unittest.TestCase):
             "skill row of the profile dev": _skill_row("testbox-dev"),
             "skill row of another machine": _skill_row("otherbox"),
             "skill row of the host-less legacy corpus": _skill_row(""),
-            "fact stored by a tool": {"memory_id": "fact_0123456789abcdef", "metadata": {"kind": "tool"}},
-            "row under a caller-chosen id that begins like a mirror id": {
+            # Both tool rows are written before the host stamp of #133: a tool
+            # row written since carries metadata.host and is claimed by its own
+            # host (see tests/test_tool_fact_requeue.py).
+            "fact stored by a tool before the host stamp": {
+                "memory_id": "fact_0123456789abcdef", "metadata": {"kind": "tool"}},
+            "row under a caller-chosen id that begins like a mirror id, before the host stamp": {
                 "memory_id": "md_notes", "metadata": {"kind": "tool", "tags": ["notes"]}},
             "row outside the corpus tagged with the bare id": {
                 "memory_id": "fact_aaaaaaaaaaaaaaaa", "metadata": {"host": "testbox"}},
@@ -369,7 +373,7 @@ class TestWhichRowsEachProfileClaims(unittest.TestCase):
     def test_rows_without_a_host_tag_are_claimed_by_no_profile(self):
         rows = self._rows()
         untagged = {name for name, row in rows.items() if "host" not in (row.get("metadata") or {})}
-        self.assertEqual(len(untagged), 7)  # three capture rows, the old mirror, the legacy skill, two tool rows
+        self.assertEqual(len(untagged), 7)  # three capture rows, the old mirror, the legacy skill, two pre-stamp tool rows
         for profile, explicit in ((None, None), ("work", None), ("work", "Box-1")):
             with self.subTest(profile=profile, explicit=explicit):
                 new, _ = self._claimed(rows, profile=profile, explicit=explicit)

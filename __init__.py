@@ -2309,12 +2309,24 @@ def _vector_tie_break(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 _RANKING = _parse_ranking(_setting("HERMES_ORACLE_RANKING"))
 # Embedding backfill (rows written with a NULL embedding during an ONNX cooldown
 # or a transient error). Failed batches back off exponentially; a row is dropped
-# from the in-memory queue after _BACKFILL_MAX_ATTEMPTS (it keeps its NULL
-# embedding in the table and is picked up again by the startup re-queue scan).
+# from the in-memory queue after _BACKFILL_MAX_ATTEMPTS and keeps its NULL
+# embedding in the table. What happens to it then is _NULL_EMBEDDING_FATE: the
+# startup scan claims a row only by the host its metadata names (#41/#69), so
+# this host's next start re-queues the rows it wrote, and a row that names no
+# host -- written by a release before this one, or by a tool that writes the
+# table itself -- is claimed by no start and waits for
+# scripts/reembed_embeddings.py.
 _BACKFILL_BASE_DELAY_SECS = 2.0
 _BACKFILL_MAX_DELAY_SECS = 300.0
 _BACKFILL_MAX_ATTEMPTS = 8
 _BACKFILL_STARTUP_LIMIT = 500
+# Said once, so every line that reports a row left without an embedding says the
+# same true thing about it (#133). The startup scan is tied to a host id, so the
+# promise holds for a row whose metadata carries one and for no other row.
+_NULL_EMBEDDING_FATE = (
+    "a row whose metadata names this host is re-queued by this host's next start; "
+    "a row that names no host is left for scripts/reembed_embeddings.py --mode nulls"
+)
 _BACKFILL_SCANNED: set[tuple[str, str]] = set()  # (pool fingerprint, host id) pairs already scanned in this process
 _BACKFILL_SCANNED_LOCK = threading.Lock()
 # Background turn/session/usage inserts (#42): a failed row is retried a
@@ -6245,7 +6257,9 @@ class OracleMemoryProvider(MemoryProvider):
         (_BACKFILL_BASE_DELAY_SECS doubling up to _BACKFILL_MAX_DELAY_SECS, each
         wait jittered down to no less than half of that, #41); a
         row that failed _BACKFILL_MAX_ATTEMPTS times leaves the in-memory queue
-        (it keeps its NULL embedding and the next startup re-queues it). During
+        and keeps its NULL embedding, under _NULL_EMBEDDING_FATE: this host's
+        next start re-queues it when its metadata names this host, and nothing
+        does when it names no host (#133). During
         an ONNX cooldown the worker waits for the cooldown to end instead of
         burning attempts. After shutdown() has begun each pending batch gets one
         attempt (no backoff), so teardown drains what it can within its join
@@ -6268,9 +6282,10 @@ class OracleMemoryProvider(MemoryProvider):
                     if self._embed_worker is threading.current_thread():
                         self._embed_worker = None
                     logger.info(
-                        "embed backfill: %d row(s) keep NULL embeddings (%s); the next startup re-queues them",
+                        "embed backfill: %d row(s) keep NULL embeddings (%s); %s",
                         left,
                         "provider shut down" if self._pool is None else "ONNX cooldown at shutdown",
+                        _NULL_EMBEDDING_FATE,
                     )
                     return
                 batch: list[tuple[str, str]] = []
@@ -6300,7 +6315,8 @@ class OracleMemoryProvider(MemoryProvider):
                         # embedding meanwhile or are gone; otherwise re-queued
                         # once more with the text the database holds now. Not
                         # during shutdown: the drain must not spend its join
-                        # budget on retries (the next startup re-queues them).
+                        # budget on retries (what becomes of such a row is
+                        # _NULL_EMBEDDING_FATE).
                         recheck = bool(unmatched) and not self._write_stop.is_set()
                         reread = self._backfill_reread(conn, unmatched) if recheck else {}
                     for mid, text in reread.items():
@@ -6312,7 +6328,7 @@ class OracleMemoryProvider(MemoryProvider):
                                 self._embed_attempts.pop(mid, None)
                                 logger.warning(
                                     "embed backfill: %s never matched its stored text; it keeps a NULL "
-                                    "embedding until the next startup", mid,
+                                    "embedding -- %s", mid, _NULL_EMBEDDING_FATE,
                                 )
                                 continue
                             self._embed_attempts[mid] = n
@@ -6321,7 +6337,7 @@ class OracleMemoryProvider(MemoryProvider):
                     if unmatched and not recheck:
                         logger.info(
                             "embed backfill: %d row(s) not confirmed written; not re-checked during shutdown "
-                            "(any still without an embedding is re-queued at the next startup)", len(unmatched),
+                            "(any still without an embedding: %s)", len(unmatched), _NULL_EMBEDDING_FATE,
                         )
                     elif unmatched:
                         logger.info(
@@ -6349,9 +6365,10 @@ class OracleMemoryProvider(MemoryProvider):
                 self._embed_pending.extendleft(reversed(keep))
             if dropped:
                 logger.warning(
-                    "embed backfill: %d row(s) left with NULL embeddings after %s; the next startup re-queues them",
+                    "embed backfill: %d row(s) left with NULL embeddings after %s; %s",
                     dropped,
                     "shutdown" if stopping else f"{_BACKFILL_MAX_ATTEMPTS} attempts",
+                    _NULL_EMBEDDING_FATE,
                 )
             if not remaining:
                 fails = 0
@@ -6413,10 +6430,13 @@ class OracleMemoryProvider(MemoryProvider):
         holds one row lock for one statement (#41).
 
         Rows carrying no host attribution are left alone: the turn, session
-        and skill-use rows, which have no embedding by design (#28), and
-        mirrors older than the tag. Each id defaults to a fresh resolution;
-        the startup scan passes both, resolved on its scheduling thread, so a
-        context-local profile home cannot shift them."""
+        and skill-use rows, which have no embedding by design (#28), mirrors
+        older than the tag, and rows written before the writing host was
+        stamped or by a tool that writes the table itself (#133). Those wait
+        for scripts/reembed_embeddings.py --mode nulls. Each id defaults to a
+        fresh resolution; the startup scan passes both, resolved on its
+        scheduling thread, so a context-local profile home cannot shift
+        them."""
         pool = self._pool
         if pool is None or not self._onnx_model:
             return 0
@@ -6751,17 +6771,30 @@ class OracleMemoryProvider(MemoryProvider):
         """Update a row's content (re-embedded in-database) and/or replace its
         metadata.tags. Returns the number of rows updated (0 = not found).
         Skill-corpus rows (role='skill') are never updated here: the next skill
-        sync would silently revert the edit."""
+        sync would silently revert the edit.
+
+        #133: the two statements that store the new content with a NULL
+        embedding -- the ONNX cooldown and the transient/shape fallback -- also
+        stamp metadata.host with this host's id, the key and the source the
+        startup scan's host condition reads. The row is handed to the backfill
+        there, so it must be claimable when the backfill lets it go; a row
+        written before the host tag existed becomes claimable by being updated.
+        The statement that does embed the new content leaves metadata alone:
+        that row needs no claim, and its attribution is not this update's to
+        change. A tags-only update stores no new text and is unchanged."""
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
         # The caller's own row: in a scoped session the id may carry the
         # scope's prefix, and another scope's row never matches.
         id_sql, id_binds = self._id_match(mid)
-        meta_set = ""
         meta_binds: dict[str, Any] = dict(id_binds)
+        tags_op = ""
         if tags is not None:
-            meta_set = ", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{}')), SET '$.tags' = JSON(:tags))"
+            tags_op = "SET '$.tags' = JSON(:tags)"
             meta_binds["tags"] = json.dumps(list(tags))
+        meta_set = (
+            f", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')), {tags_op})" if tags_op else ""
+        )
         if content is None:
             if tags is None:
                 return 0
@@ -6782,18 +6815,28 @@ class OracleMemoryProvider(MemoryProvider):
             )
         txt = self._safe_varchar_bytes(content, 4000)
         embed_txt = self._safe_embed_text(content)
+        # The statements that store the new content without an embedding
+        # (#133). One assignment of the column, however many operations it
+        # carries: the host stamp and the tag replacement cannot be two SET
+        # clauses. The host is resolved on the thread writing the row.
+        null_ops = [op for op in (tags_op, "SET '$.host' = :host") if op]
+        null_meta_set = f", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')), {', '.join(null_ops)})"
+
+        def null_binds() -> dict[str, Any]:
+            return {"c": content, "t": txt, "host": get_host_id(), **meta_binds}
+
         if self._onnx_in_cooldown():
             # Same fallback as an ONNX transient error: store the new content
             # now (text search sees it at once) and re-embed it in the backfill.
             null_upd_sql = f"""
                 UPDATE /*+ NO_PARALLEL */ {self._table}
                 SET content = :c, embedding = NULL, content_txt = :t,
-                    embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{meta_set}
+                    embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{null_meta_set}
                 WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
             """  # nosec B608
             with self._acquire_checked() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(null_upd_sql, {"c": content, "t": txt, **meta_binds})
+                    cur.execute(null_upd_sql, null_binds())
                     n = cur.rowcount
                 conn.commit()
             if n:
@@ -6872,11 +6915,11 @@ class OracleMemoryProvider(MemoryProvider):
                         null_upd_sql = f"""
                             UPDATE /*+ NO_PARALLEL */ {self._table}
                             SET content = :c, embedding = NULL, content_txt = :t,
-                                embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{meta_set}
+                                embedding_model = NULL, embedding_updated_at = SYSTIMESTAMP{null_meta_set}
                             WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
                         """  # nosec B608
                         try:
-                            cur.execute(null_upd_sql, {"c": content, "t": txt, **meta_binds})
+                            cur.execute(null_upd_sql, null_binds())
                             backfill_after_commit = True
                         except Exception as null_e:
                             raise RuntimeError(
@@ -7006,7 +7049,10 @@ class OracleMemoryProvider(MemoryProvider):
                     role="fact",
                     content=content,
                     target=target,
-                    metadata=metadata or {"kind": "tool"},
+                    # #133: a caller that hands in no metadata still gets the
+                    # writing host's id, so the row is claimable by this host's
+                    # startup scan when it is stored without an embedding.
+                    metadata=metadata or {"kind": "tool", "host": get_host_id()},
                 )
                 out = {"result": "Fact stored.", "memory_id": mid, "upserted": False}
             except Exception as e:
@@ -9762,7 +9808,14 @@ class OracleMemoryProvider(MemoryProvider):
             req_mid = _normalize_memory_id(req_mid) if req_mid not in (None, "") else None
         except ValueError as ve:
             return tool_error(str(ve))
-        add_meta: dict[str, Any] = {"kind": "tool"}
+        # #133: the writing host's id, under the key and from the source the
+        # startup scan's host condition reads (get_host_id()). A fact stored
+        # with a NULL embedding -- an ONNX cooldown, or a transient error on
+        # the embedding statement -- is then claimed by this host's next scan
+        # instead of keeping that NULL embedding for good. Every id shape goes
+        # through this dict: the generated fact_ id, the batch, and the insert
+        # of a caller-chosen id through _upsert_fact.
+        add_meta: dict[str, Any] = {"kind": "tool", "host": get_host_id()}
         if add_tags:
             add_meta["tags"] = add_tags
 
@@ -10280,6 +10333,11 @@ class OracleMemoryProvider(MemoryProvider):
         # the reply's note and the cut in _safe_embed_text read one window.
         over_window = 0
         longest_uncovered = 0
+        # #133: the writing host, resolved once for the whole call, under the
+        # key and from the source the startup scan's host condition reads. A
+        # chunk stored with a NULL embedding is claimed by this host's next
+        # scan instead of keeping that NULL embedding for good.
+        chunk_host = get_host_id()
         for t_index, turn in enumerate(turns):
             text = (turn.get("text") or "").strip()
             if not text:
@@ -10300,6 +10358,7 @@ class OracleMemoryProvider(MemoryProvider):
                     "target": "memory",
                     "metadata": {
                         "kind": "chunk",
+                        "host": chunk_host,
                         "index": t_index,
                         "chunk_index": c_index,
                         "turn_id": turn_id,
@@ -10389,8 +10448,9 @@ class OracleMemoryProvider(MemoryProvider):
             if t.is_alive():
                 busy.append(t)
         # 3. Drain the embedding backfill: with _write_stop set every pending
-        # batch gets one attempt and no backoff (rows it cannot embed keep NULL
-        # embeddings and are re-queued by the next startup scan).
+        # batch gets one attempt and no backoff. A row it cannot embed keeps a
+        # NULL embedding, under _NULL_EMBEDDING_FATE: this host's next start
+        # re-queues it when its metadata names this host (#133).
         et = self._ensure_embed_worker()
         if et and et.is_alive():
             et.join(timeout=30.0)
