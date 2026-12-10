@@ -1,5 +1,5 @@
 name: oracle
-version: 1.1.303
+version: 1.1.304
 description: "Oracle AI Database 26ai — vector search (HNSW), Oracle Text, fused hybrid recall, shared cross-server skill corpus, live lifecycle ingest, zombie-safe sync."
 # Oldest Hermes release with every API this plugin imports
 # (agent.memory_provider.RecallStatus, is_trivial_prompt, agent.secret_scope).
@@ -13,4 +13,4 @@ pip_dependencies:
   - oracledb>=26.1.0
 
 # Version badge
-# [![Version](https://img.shields.io/badge/version-1.1.303-blue.svg)](https://github.com/xl3v3r/hermes-oracle-memory)
+# [![Version](https://img.shields.io/badge/version-1.1.304-blue.svg)](https://github.com/xl3v3r/hermes-oracle-memory)
