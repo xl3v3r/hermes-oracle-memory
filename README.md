@@ -76,6 +76,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_PREFETCH_WAIT` | `3` | Seconds a turn waits for background recall before continuing without it (0.1–7) |
 | `HERMES_ORACLE_SCOPE_MODE` | `off` | `off`, `auto` or `required`: keep each caller's memory apart — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_SCOPE_API_SESSION` | - | For API-server sessions: a named preset (`owui`) or `re:<pattern>` whose first capture group is the end user. `required` mode refuses API-server sessions without it — see [Per-user scope](#per-user-scope) |
+| `HERMES_ORACLE_SCOPE_SERVICE` | - | A name: the local sessions of the process share the service scope `s:<name>` in place of a scope per session. For a process that works for a service, such as the Kanban worker of a mailed task — see [Per-user scope](#per-user-scope) |
 | `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | `webhook,msgraph_webhook` | Platforms whose sessions get no memory from the plugin: platform names separated by commas (the value replaces the default list), or `none` — see [Platforms without memory](#platforms-without-memory) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
@@ -291,6 +292,27 @@ The setting takes a named preset or a custom pattern, and the first capture grou
 - The scope **key stays the full route**, so a tool call (whose caller key is the route) keeps matching; only the stored rows are grouped per user. Rows written earlier under per-chat scopes stay in the table under their old scope and are not moved.
 - With the setting set, a session whose id names no user is refused in `required` mode and falls back to the per-chat scope in `auto` mode.
 - Other platforms, `cli`, `tui`, `cron` and forks are unaffected by the setting and by the rules above. A fork of an API-server session takes its parent's scope, and has no memory when its parent has none.
+
+#### A service scope
+
+Hermes gives every local session a route of its own (`agent:<agent>:local:dm:local-<id>`), and the route is its session key. So a Kanban worker, which is a new local session at every run, gets a scope of its own at every run (`u:agent:main:local:dm:local-<id>`), and nothing one run stored is recalled by the next.
+
+`HERMES_ORACLE_SCOPE_SERVICE=<name>` gives such sessions one scope: `s:<name>`. The name is lower-case letters, digits, `.`, `_` and `-`, at most 63 characters, and starts with a letter or a digit. The prefix `s:` keeps the scope apart from every user's scope (`u:…`) and from `global`, whatever the name is.
+
+| Session | With the setting |
+|---|---|
+| its key is a local route (`agent:<agent>:local:…`) | `s:<name>` |
+| no key, on `cli`, `tui`, `cron`, `local` or `curator` | `s:<name>`, in place of the operator's rows |
+| an API-server session | unchanged: the rules above |
+| any other key (a messaging platform's route, a header value) | unchanged: the scope of that key |
+| a fork | unchanged: its parent's scope |
+| `HERMES_ORACLE_SCOPE_MODE=off` | unchanged: no scoping |
+
+- A value that is not such a name fails closed for the sessions it would apply to: they have no memory, and `health()["init_error"]` says that the setting is not a scope name. The value is not repeated in that message.
+- The setting is read like the other scope settings: the profile's `.env` first, then the process environment. Set it for the process that does the service's work and for nothing else. In a profile's `.env` it applies to every local session of that profile, the operator's own `hermes` command line and scheduled jobs among them: they would then read and write the service's rows and no longer the operator's.
+- The scope key stays the session's own key, so a tool call keeps matching its session. A service scope is a scoped session like a user's: everything under "In a scoped session" below holds for it, and `health()["scope"]` says `user` for it.
+- Everything that runs in the service scope shares its rows: what one run stores, the next run recalls and is given as its own memory, whoever asked for either run. Whoever starts a process with the setting decides who shares.
+- Rows written earlier under the per-run scopes stay in the table under those scopes and are not moved.
 
 In a scoped session:
 
