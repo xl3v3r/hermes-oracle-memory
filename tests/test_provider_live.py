@@ -91,6 +91,73 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, 0)
 
+    def test_a_fact_longer_than_the_window_is_stored_whole_and_flagged(self):
+        """#113: a fact longer than the embedding window is stored in full --
+        the text leg finds a word placed past the cut -- and its reply carries
+        the embedding_window note naming how many characters the vector does
+        not cover. Only the CI database job runs this."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-window-{marker}"
+        plugin = common.load_plugin()
+        window = plugin._EMBED_TEXT_CHARS
+        # A unique term placed well past the cut, after enough filler to push
+        # it there. The note must name the uncovered count exactly.
+        filler = "the quick brown fox jumps over the lazy dog. "
+        text = (filler * (window // len(filler) + 3)) + f" The term longfact{marker} sits past the cut."
+        text = text.strip()
+        tail = f"longfact{marker}"
+        self.assertGreater(len(text), window)
+        self.assertGreater(text.index(tail), window)
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                added = json.loads(provider.handle_tool_call("oracle_add", {"content": text}))
+                mid = added.get("memory_id")
+                self.assertTrue(mid, added)
+                note = added.get(plugin._EMBED_WINDOW_FIELD)
+                self.assertTrue(note, added)
+                self.assertIn(str(len(text)), note)
+                self.assertIn(str(len(text) - window), note)
+                self.assertIn("found by text search", note)
+                table = provider._table
+                with provider._pool.acquire() as conn, conn.cursor() as cur:
+                    # Stored whole: the full length is there and the term past
+                    # the cut is in the stored text, not only in the request.
+                    cur.execute(
+                        f"SELECT LENGTH(content), INSTR(content, :tail) FROM {table} WHERE memory_id = :mid",  # nosec B608
+                        {"tail": tail, "mid": mid},
+                    )
+                    stored_len, tail_at = cur.fetchone()
+                self.assertEqual(stored_len, len(text))
+                self.assertGreater(tail_at, window)
+                # The text leg finds the term past the cut (the index syncs in
+                # the background, so poll within the wait every test allows).
+                deadline = time.monotonic() + _TEXT_INDEX_WAIT
+                hit = False
+                while time.monotonic() < deadline:
+                    sr = json.loads(provider.handle_tool_call(
+                        "oracle_search", {"query": tail, "mode": "text", "session_id": session_id}))
+                    if any(str(r.get("memory_id")) == str(mid) for r in sr.get("results") or []):
+                        hit = True
+                        break
+                    time.sleep(0.5)
+                self.assertTrue(hit, "text search did not find the term past the cut")
+            finally:
+                if provider._pool is None:
+                    provider.initialize(session_id)
+                if provider._pool is not None:
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        conn.commit()
+                        cur.execute(f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        left = cur.fetchone()[0]
+                    provider.shutdown()
+                    self.assertEqual(left, 0)
+
     def test_approximate_vector_fetch_matches_the_exact_fetch(self):
         """#112 on a real database: with HERMES_ORACLE_APPROX_VECTOR_SEARCH on,
         the vector leg fetches approximately (FETCH APPROX FIRST beside
