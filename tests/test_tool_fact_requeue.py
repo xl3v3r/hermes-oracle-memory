@@ -558,6 +558,35 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
         self.assertEqual(len(sent), 1, sent)
         self.assertIn("SET '$.host' = :host", sent[0][0])
 
+    def test_the_warning_names_the_failure_and_not_a_cause_it_cannot_know(self):
+        # Every failure of the stamped statement reaches this line, and the
+        # code learns only that it failed: a deadlock on the row is as much a
+        # reason as a metadata column that is not a JSON object. So the line
+        # states what failed and hands the database's own error on, instead of
+        # naming a cause. It is also the only record that this row, which the
+        # caller is told was updated, now carries no host -- so it carries the
+        # fate of a host-less row with it, once, whichever route stored it.
+        for cooldown in (True, False):
+            with self.subTest(cooldown=cooldown):
+                p, _, cur = _provider()
+                if cooldown:
+                    p._onnx_failed_at = time.monotonic()
+                else:
+                    _refuse_every_embedding(cur)
+                _refuse_the_stamp(cur, error=ROW_REFUSED)  # a deadlock, not the metadata
+                with self.assertLogs(oracle_plugin.logger, "WARNING") as logs:
+                    reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+                self.assertEqual(reply["result"], "updated")
+                name = oracle_plugin.logger.name
+                self.assertEqual(
+                    [line for line in logs.output if "oracle_update:" in line],
+                    [f"WARNING:{name}:oracle_update: the stamped statement failed ({ROW_REFUSED}); "
+                     f"storing the new content without the host stamp -- {FATE}"],
+                    logs.output,
+                )
+                # Said once, and said nowhere else.
+                self.assertEqual(len([line for line in logs.output if FATE in line]), 1, logs.output)
+
 
 class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
     """Design D: the two endings the issue names, and the wording each one
