@@ -1,3 +1,4 @@
+import re as _re
 import sys
 import types
 from unittest.mock import MagicMock
@@ -315,7 +316,6 @@ def release_tag_state(repo_dir, tag, branch="master"):
 # Every other secret carries letters, which no number can swallow, and is
 # still looked for as a plain substring.
 # ---------------------------------------------------------------------------
-import re as _re
 
 
 def secret_is_in(text, secret):
@@ -328,8 +328,32 @@ def secret_is_in(text, secret):
 
 def assert_no_secrets(case, text, secrets):
     """Fail the test unless none of *secrets* is in *text* (see secret_is_in).
-    The one way this suite asserts that a number is absent from a report."""
+    The one way this suite asserts that a number is absent from a report.
+
+    *text* must be a str: the report itself, as it is written. A list of
+    lines or a parsed object is refused rather than searched, because ``in``
+    over a container compares whole elements and would silently miss a
+    secret sitting inside one; join or dump it first. An empty secret is
+    refused too: it is in every text, so a list holding one asserts nothing
+    about the rest of it.
+
+    A new secret should carry letters (``v4471q``, not ``4471``). A secret
+    that is only digits is looked for as a whole token, so it is not found
+    where those digits are glued inside an identifier -- ``turn_4471`` holds
+    the secret ``4471`` and no whole-token check sees it. A check whose
+    report can print such an identifier is then weaker than it reads.
+    """
+    if not isinstance(text, str):
+        raise TypeError(
+            f"assert_no_secrets needs the text as a str, not {type(text).__name__}; "
+            "join the lines or dump the object first"
+        )
     for secret in secrets:
+        if not secret:
+            raise ValueError(
+                "assert_no_secrets was given an empty secret, which is in every text; "
+                "every secret must be a value the report must not carry"
+            )
         if secret_is_in(text, secret):
             case.fail(f"{secret!r} unexpectedly found in {text!r}")
 
