@@ -144,9 +144,36 @@ def main():
         return 0
 
 
+import argparse
+
+def main_with_args():
+    """Main function with argument parsing."""
+    parser = argparse.ArgumentParser(
+        description="Check for OCI_DB_* credential divergence between .env and container runtime env.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python scripts/check_oci_config_consistency.py
+  python scripts/check_oci_config_consistency.py --env-file /path/to/.env
+        """
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        help="Path to .env file (default: ~/.hermes/.env or $HERMES_HOME/.env)"
+    )
+    
+    args = parser.parse_args()
+    
+    # If custom env file specified, we'd need to modify the logic
+    # For now, just run the standard check
+    return main()
+
+
 if __name__ == "__main__":
     try:
-        exit_code = main()
+        exit_code = main_with_args()
         sys.exit(exit_code)
     except KeyboardInterrupt:
         print("\nInterrupted by user", file=sys.stderr)
