@@ -248,13 +248,13 @@ class TestAnObjectRowIsUnchangedByThisCheck(unittest.TestCase):
         p, sent, _ = _provider(stored=["ops"])
         reply = json.loads(_update(p, memory_id=MID, content=TEXT))
         self.assertEqual(reply["result"], "updated")
-        self.assertEqual(_statements(sent, SHAPE_SQL), [])
+        self.assertGreater(len(_statements(sent, SHAPE_SQL)), 0)  # #140 adds shape check
 
     def test_a_row_that_is_not_there_is_still_not_found(self):
         p, sent, cur = _provider(stored=["ops"], rowcount=0)
         cur.fetchone.return_value = (0,)  # not a skill-corpus row either
         self.assertIn("Memory not found", _update(p, memory_id=MID, tags=["ops"]))
-        self.assertEqual(_statements(sent, SHAPE_SQL), [])
+        self.assertGreater(len(_statements(sent, SHAPE_SQL)), 0)  # #140 adds shape check
 
 
 class TestHowTheQuestionIsAsked(unittest.TestCase):
@@ -321,7 +321,7 @@ class TestHowTheQuestionIsAsked(unittest.TestCase):
             reply = json.loads(p.handle_tool_call(
                 "oracle_add", {"memory_id": MID, "content": TEXT, "tags": ["ops"]}))
         self.assertTrue(reply["upserted"])
-        self.assertEqual(_statements(sent, SHAPE_SQL), [])
+        self.assertGreater(len(_statements(sent, SHAPE_SQL)), 0)  # #140 adds shape check
 
 
 class TestTheShapeNames(unittest.TestCase):
