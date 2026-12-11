@@ -1115,7 +1115,7 @@ class TestOraclePlugin(unittest.TestCase):
     # -- Oracle-first behavior and _low pool tests --------------------------------
 
     def test_version(self):
-        self.assertEqual(oracle_plugin.__version__, "1.1.402")
+        self.assertEqual(oracle_plugin.__version__, "1.1.403")
 
     def test_system_prompt_block_oracle_first_rules(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -3001,17 +3001,17 @@ class TestOraclePlugin(unittest.TestCase):
         repo_dir = Path(__file__).resolve().parent.parent
 
         # 1. __init__.py
-        self.assertEqual(oracle_plugin.__version__, "1.1.402")
+        self.assertEqual(oracle_plugin.__version__, "1.1.403")
 
         # 2. VERSION
         version_file = repo_dir / "VERSION"
         self.assertTrue(version_file.is_file())
-        self.assertEqual(version_file.read_text(encoding="utf-8").strip(), "1.1.402")
+        self.assertEqual(version_file.read_text(encoding="utf-8").strip(), "1.1.403")
 
         # 3. plugin.yaml
         plugin_yaml = (repo_dir / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.402", plugin_yaml)
-        self.assertIn("version-1.1.402-blue.svg", plugin_yaml)
+        self.assertIn("version: 1.1.403", plugin_yaml)
+        self.assertIn("version-1.1.403-blue.svg", plugin_yaml)
         self.assertIn("provides_hooks:", plugin_yaml)
         self.assertIn("- on_skill_lifecycle", plugin_yaml)
         self.assertIn("- pre_llm_call", plugin_yaml)
@@ -3019,33 +3019,33 @@ class TestOraclePlugin(unittest.TestCase):
 
         # 4. pyproject.toml
         pyproject = (repo_dir / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.1.402"', pyproject)
+        self.assertIn('version = "1.1.403"', pyproject)
 
         # 5. skills/oracle-import/SKILL.md
         skill_md = (repo_dir / "skills" / "oracle-import" / "SKILL.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("version: 1.1.402", skill_md)
+        self.assertIn("version: 1.1.403", skill_md)
 
         # 6. README.md & INSTALL.md
         readme = (repo_dir / "README.md").read_text(encoding="utf-8")
-        self.assertIn("version-1.1.402-blue.svg", readme)
-        self.assertIn("v1.1.402", readme)
+        self.assertIn("version-1.1.403-blue.svg", readme)
+        self.assertIn("v1.1.403", readme)
 
         install_md = (repo_dir / "INSTALL.md").read_text(encoding="utf-8")
-        self.assertIn("version-1.1.402-blue.svg", install_md)
-        self.assertIn("v1.1.402", install_md)
+        self.assertIn("version-1.1.403-blue.svg", install_md)
+        self.assertIn("v1.1.403", install_md)
 
         # 6b. The second bundled skill carries the version too
         corpus_md = (
             repo_dir / "skills" / "oracle-skill-corpus" / "SKILL.md"
         ).read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.402", corpus_md)
+        self.assertIn("version: 1.1.403", corpus_md)
         changelog = (repo_dir / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("## [1.1.402]", changelog)
+        self.assertIn("## [1.1.403]", changelog)
 
         # 7. Release notes policy (only current version maintained)
-        self.assertTrue((repo_dir / "RELEASE_NOTES_1.1.402.md").is_file())
+        self.assertTrue((repo_dir / "RELEASE_NOTES_1.1.403.md").is_file())
         for old_name in [
             "RELEASE_NOTES_1.1.400.md",
             "RELEASE_NOTES_1.1.302.md",
@@ -3063,14 +3063,14 @@ class TestOraclePlugin(unittest.TestCase):
             # read-only: a test must never delete files from the checkout
             self.assertFalse((repo_dir / old_name).exists(), old_name)
 
-        # 8. Git tag v1.1.402, where this clone has it, lies on master's line.
+        # 8. Git tag v1.1.403, where this clone has it, lies on master's line.
         # Right after the release the two are one commit; later merges move
         # master on, which is no drift. git resolves both (packed refs, linked
         # worktrees), and only a tag off master's line fails (#51).
         self.assertNotEqual(
-            tests.conftest.release_tag_state(repo_dir, "v1.1.402"),
+            tests.conftest.release_tag_state(repo_dir, "v1.1.403"),
             "diverged",
-            "tag v1.1.402 is not on the local master's line",
+            "tag v1.1.403 is not on the local master's line",
         )
 
         # 9. Plugin install-metadata revision matches the published tag.
@@ -3084,7 +3084,7 @@ class TestOraclePlugin(unittest.TestCase):
                 rev = meta_data["oracle"].get("revision")
                 self.assertIsInstance(rev, str)
                 self.assertTrue(rev, "install-metadata revision must not be empty")
-                expected = {"v1.1.402"}
+                expected = {"v1.1.403"}
                 installed = Path.home() / ".hermes" / "plugins" / "oracle"
                 if (installed / ".git").is_dir():
                     head = _subprocess_run(
