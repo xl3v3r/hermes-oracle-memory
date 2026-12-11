@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.305] - 2026-12-11
+
+Fixes from four merged PRs (#139, #137, #135, #134) plus new OCI configuration consistency diagnostic tooling (#129). No schema changes; all backward-compatible bug fixes and enhancements.
+
+### Added
+- **OCI config consistency diagnostic** (#129): New script `scripts/check_oci_config_consistency.py` compares OCI_DB_USER/PASSWORD/DSN between process environment and .env file to detect configuration drift. Exit codes: 0 (consistent), 1 (divergent), 2 (error). Masks values in output for security.
+
+### Fixed
+- **oracle_update shape handling** (#138, PR #139): JSON number decoding in metadata improved; shape now read from document not SQL query; oracle_update no longer reports tags it did not apply.
+- **Secret digit-only absence checks** (#136, PR #137): Tests pin digit-only absence check through helper; secret that is a number is absent as whole token.
+- **Embedding requeue for failed tool-written facts** (#133, PR #135): Tool-written fact whose embedding failed is re-queued by host's next start; warning says what failed, not cause code cannot know.
+- **Shutdown keep behavior documentation** (#131, PR #134): Keep runs on shutdown thread clarified; README documents which rows shutdown keeps and which are still lost.
+
+### Changed
+- Version bumped to 1.1.305 across all files (plugin.yaml, VERSION, pyproject.toml, README.md, INSTALL.md, skills/*.md)
+- Test suite updated to expect version 1.1.305 in consistency tests
+- Release notes created: RELEASE_NOTES_1.1.305.md
+
+---
+
 ## [1.1.304] - 2026-12-09
 
 Seven approved fix PRs (#122, #123, #126, #127, #128, #130, #132), merged 2026-12-09 and 2026-12-10 under owner merge approvals. No schema change: `TABLE_DDL` is byte-identical to 1.1.303's and no statement of the bootstrap alters a column.
