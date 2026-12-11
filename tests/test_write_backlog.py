@@ -29,6 +29,7 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import tests.conftest  # noqa: F401
+from tests.conftest import assert_no_secrets
 import __init__ as oracle_plugin
 
 SECRET = "the vault code is 4471 and the courier is Marlow"
@@ -396,8 +397,7 @@ class TestStoreFailures(_Home):
         self.assertEqual(health["write_drops"]["background"], 1)
         self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 1))
         for m in messages:
-            for secret in SECRETS:
-                self.assertNotIn(secret, m)
+            assert_no_secrets(self, m, SECRETS)
 
     def test_no_profile_folder(self):
         p = _provider(self.home / "gone", pool=False)
@@ -616,8 +616,7 @@ class TestPrivacy(_Home):
         text = "\n".join(_messages(cm)) + json.dumps(p.health()) + p._write_loss_note()
         self.assertIn("parked", text)
         self.assertIn("evicted", text)
-        for secret in SECRETS:
-            self.assertNotIn(secret, text)
+        assert_no_secrets(self, text, SECRETS)
 
 
 class TestReplay(_Home):

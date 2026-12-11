@@ -18,6 +18,7 @@ if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
 import tests.conftest  # noqa: E402,F401
+from tests.conftest import assert_no_secrets  # noqa: E402
 import __init__ as oracle_plugin  # noqa: E402
 import audit_embeddings  # noqa: E402
 import reembed_embeddings  # noqa: E402
@@ -194,7 +195,7 @@ class TestAuditDoesNotReportThem(unittest.TestCase):
         out = "\n".join(logs.output)
         self.assertIn("7 rows carry embedding_model='(NULL)'", out)
         self.assertIn("3 rows written after provenance began", out)
-        self.assertNotIn("340", out)
+        assert_no_secrets(self, out, ("340",))
 
     def test_another_model_is_still_a_problem(self):
         cur = _AuditCursor([(MODEL, 10), ("OTHER_MODEL", 2), (self.BY_DESIGN, 4)])

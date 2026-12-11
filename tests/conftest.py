@@ -299,6 +299,42 @@ def release_tag_state(repo_dir, tag, branch="master"):
 
 
 # ---------------------------------------------------------------------------
+# Secrets a report must not carry (#136). A test gives a fixture a value no
+# output may repeat -- a row's text, a scope, a connect string -- and then
+# asserts the value is absent. A secret that is only digits is a trap: it can
+# turn up inside a number the report legitimately prints, and the check then
+# fails although nothing leaked. The report of the local write backlog prints
+# raw epoch times, and the secret 4471 sits inside the epoch 1796944712.82;
+# the same digits turn up in a byte count, in an id and in the random name of
+# a temporary directory a report names.
+#
+# So a secret that is only digits is looked for as a whole token: the digits
+# with no letter, digit or underscore beside them. A leak of the value itself
+# still matches wherever it sits ("code is 4471", "scope=u:telegram:4242",
+# '"4471"'), so the check is as strict as a substring was for a real leak.
+# Every other secret carries letters, which no number can swallow, and is
+# still looked for as a plain substring.
+# ---------------------------------------------------------------------------
+import re as _re
+
+
+def secret_is_in(text, secret):
+    """True when *secret* is in *text*: a whole token for a secret that is
+    only digits, a plain substring for every other."""
+    if secret.isdigit():
+        return _re.search(rf"\b{_re.escape(secret)}\b", text) is not None
+    return secret in text
+
+
+def assert_no_secrets(case, text, secrets):
+    """Fail the test unless none of *secrets* is in *text* (see secret_is_in).
+    The one way this suite asserts that a number is absent from a report."""
+    for secret in secrets:
+        if secret_is_in(text, secret):
+            case.fail(f"{secret!r} unexpectedly found in {text!r}")
+
+
+# ---------------------------------------------------------------------------
 # Session pools are shared process-wide, keyed by configuration (#28), and most
 # tests initialize a provider on a mocked driver with the same few settings.
 # Every test starts from an empty registry, so a pool (or a recorded schema

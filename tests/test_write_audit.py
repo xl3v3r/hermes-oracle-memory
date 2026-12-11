@@ -25,6 +25,8 @@ PLUGIN_SOURCE = REPO / "__init__.py"
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tests.conftest import assert_no_secrets  # noqa: E402
+
 
 def _load_module():
     spec = importlib.util.spec_from_file_location("audit_write_gaps", SCRIPT)
@@ -1279,6 +1281,7 @@ class TestBacklogStore(_AuditCase):
     so a change of its schema fails here."""
 
     SECRET = "the vault code is 4471 and the courier is Marlow"
+    SECRETS = (SECRET, "vault", "Marlow", "4471", "u:telegram", "4242", "dbhost")
 
     @staticmethod
     def _plugin():
@@ -1329,9 +1332,8 @@ class TestBacklogStore(_AuditCase):
         for fmt in ("json", "text"):
             with self.subTest(fmt=fmt):
                 text, err, _ = self._run_raw(build, fmt=fmt)
-                for secret in (self.SECRET, "vault", "Marlow", "4471", "u:telegram", "4242", "dbhost"):
-                    self.assertNotIn(secret, text)
-                    self.assertNotIn(secret, err)
+                assert_no_secrets(self, text, self.SECRETS)
+                assert_no_secrets(self, err, self.SECRETS)
                 self.assertIn("local store of kept rows: 2 rows", err)
                 if fmt == "text":
                     self.assertIn("Local store of kept rows: ", text)

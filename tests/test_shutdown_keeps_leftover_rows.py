@@ -45,6 +45,7 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import tests.conftest  # noqa: F401
+from tests.conftest import assert_no_secrets
 import __init__ as oracle_plugin
 from tests.test_write_backlog import _Home, _db_provider, _messages, _rows, SECRETS
 
@@ -319,8 +320,7 @@ class TestCountersAndLossSummary(_Home):
         self.assertIn("kept_for_retry=2", summary[0])
         self.assertIn("write_failures=0", summary[0])
         self.assertIn("background=2", summary[0])
-        for secret in SECRETS:
-            self.assertNotIn(secret, summary[0])
+        assert_no_secrets(self, summary[0], SECRETS)
 
 
 class TestAKeepThatRaisesDoesNotStopShutdown(_Home):

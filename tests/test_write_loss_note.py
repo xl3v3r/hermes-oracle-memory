@@ -21,6 +21,7 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import tests.conftest  # noqa: F401
+from tests.conftest import assert_no_secrets
 import __init__ as oracle_plugin
 
 KEY = "write_loss"
@@ -281,10 +282,8 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
         for out in (ok, err):
             note = json.loads(out)[KEY]
             self.assertEqual(_counts(note), ("1", "1", "2"))
-            for secret in SECRETS:
-                self.assertNotIn(secret, note)
-        for secret in SECRETS:  # and the error reply as a whole
-            self.assertNotIn(secret, err)
+            assert_no_secrets(self, note, SECRETS)
+        assert_no_secrets(self, err, SECRETS)  # and the error reply as a whole
 
     def test_registry_routed_tool_call_carries_it(self):
         # The plugin's own 'oracle' toolset answers through the same method.
