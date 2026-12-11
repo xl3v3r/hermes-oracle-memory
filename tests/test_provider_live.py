@@ -667,6 +667,126 @@ class TestProviderLive(unittest.TestCase):
             stacklevel=1,
         )
 
+    def _metadata_document(self, provider, memory_id):
+        """What the row's metadata column holds, as the server describes it:
+        (JSON_TYPE, the document). JSON_TYPE answers None for a SQL NULL
+        column, which holds no document at all."""
+        id_sql, binds = provider._id_match(memory_id)
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT JSON_TYPE(metadata), JSON_SERIALIZE(metadata) "  # nosec B608
+                f"FROM {provider._table} WHERE {id_sql}",
+                binds,
+            )
+            rows = cur.fetchall()
+        self.assertEqual(len(rows), 1, (memory_id, rows))
+        shape, document = rows[0]
+        return (str(shape) if shape is not None else None), json.loads(str(document))
+
+    def _row_content(self, provider, memory_id):
+        id_sql, binds = provider._id_match(memory_id)
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT DBMS_LOB.SUBSTR(content, 4000, 1) FROM {provider._table} "  # nosec B608
+                f"WHERE {id_sql}",
+                binds,
+            )
+            rows = cur.fetchall()
+        self.assertEqual(len(rows), 1, (memory_id, rows))
+        return str(rows[0][0])
+
+    def test_an_update_does_not_claim_tags_a_non_object_metadata_never_took(self):
+        """#138 on a real database: the reply of oracle_update says what the
+        row holds.
+
+        An array, a scalar and a JSON null where the metadata belongs -- which
+        this provider never writes, but a script, an import or a manual
+        statement can leave -- take no key from JSON_TRANSFORM's SET. The
+        server applies nothing, raises nothing and reports the row as changed
+        all the same, so the rowcount alone cannot tell the caller the truth.
+
+        Each shape is given a tags-only update and then one that also carries
+        new content. Both are answered the same way: an error naming the shape
+        instead of "updated", while the document stays exactly as it was and
+        the new content of the second call stays stored. An object row runs
+        the same two calls as the control, where the tags are applied and
+        reported.
+
+        The row is written under this test's own session id and deleted
+        afterwards; what the server answered for each shape is printed into
+        the job's output, because that is this test's measurement.
+        """
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-shape-{marker}"
+        plugin = common.load_plugin()
+        measured = {}
+        shapes = (
+            ("an array", ["ops", marker]),
+            ("a string scalar", f"relay-{marker}"),
+            ("a number scalar", 17),
+            ("a JSON null", None),
+            ("an object", {"kind": "tool", "tags": ["ops"]}),
+        )
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                for name, written in shapes:
+                    with self.subTest(metadata=name):
+                        control = isinstance(written, dict)
+                        first = f"The harbor relay {marker} keeps {name} where its metadata belongs."
+                        second = f"The harbor relay {marker} was given new text with {name} in its metadata."
+                        added = json.loads(provider.handle_tool_call("oracle_add", {"content": first}))
+                        mid = added.get("memory_id")
+                        self.assertTrue(mid, added)
+                        self._legacy_row(provider, mid, json.dumps(written))
+                        shape, document = self._metadata_document(provider, mid)
+                        self.assertEqual(document, written)
+
+                        tags_only = provider.handle_tool_call(
+                            "oracle_update", {"memory_id": mid, "tags": ["ops", "relay"]})
+                        with_content = provider.handle_tool_call(
+                            "oracle_update", {"memory_id": mid, "content": second, "tags": ["ops", "relay"]})
+                        after_shape, after = self._metadata_document(provider, mid)
+
+                        if control:
+                            # The control: an object takes the tags, both
+                            # calls say so, and the row carries them.
+                            for reply in (tags_only, with_content):
+                                self.assertEqual(json.loads(reply).get("result"), "updated", reply)
+                                self.assertEqual(json.loads(reply).get("tags"), ["ops", "relay"], reply)
+                            self.assertEqual(after.get("tags"), ["ops", "relay"])
+                            self.assertEqual(after_shape, shape)
+                            measured[name] = "tags applied and reported"
+                        else:
+                            # Neither call claims the tags, and both name the
+                            # shape the server named.
+                            for reply in (tags_only, with_content):
+                                self.assertNotIn('"result": "updated"', reply)
+                                self.assertIn("tags not applied", reply)
+                                self.assertIn(f"JSON {shape}", reply)
+                            # The document is untouched: no tags, nothing
+                            # replaced, the shape it had.
+                            self.assertEqual(after, written)
+                            self.assertEqual(after_shape, shape)
+                            measured[name] = f"{shape}: not applied, not claimed, document unchanged"
+                        # Content that was stored stays stored, refused claim
+                        # or not: that is the half of the call that worked.
+                        self.assertEqual(self._row_content(provider, mid), second)
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+        warnings.warn(
+            "#138 live: oracle_update over a metadata column holding "
+            + "; ".join(f"{name}: {found}" for name, found in sorted(measured.items())),
+            stacklevel=1,
+        )
+
     def test_column_widths_are_read_from_the_table(self):
         """#77: the bootstrap reads the widths the table has, the dictionary
         and the table's own description agree on them, a column narrower than

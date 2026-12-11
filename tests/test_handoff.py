@@ -189,7 +189,9 @@ class TestUpdateTags(unittest.TestCase):
         p, _, cur = _provider(rowcount=1)
         out = json.loads(p.handle_tool_call("oracle_update", {"memory_id": "handoff:x", "tags": ["done"]}))
         self.assertEqual(out["tags"], ["done"])
-        sql, binds = cur.execute.call_args[0]
+        # The UPDATE by name, not by position: #138 added a read of the row's
+        # metadata shape after it, inside the same transaction.
+        sql, binds = next(c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0])
         self.assertIn("JSON_TRANSFORM", sql)
         self.assertNotIn("VECTOR_EMBEDDING", sql)  # no re-embed when content unchanged
         self.assertEqual(binds, {"id": "handoff:x", "tags": '["done"]'})

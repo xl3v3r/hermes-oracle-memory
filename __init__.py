@@ -2060,6 +2060,34 @@ _SKILL_ROW_READONLY = (
 )
 
 
+_METADATA_SHAPE_CASE = (
+    # #138: what the metadata column holds, named for the reply -- the type
+    # of the document, and SQL NULL for an empty column, which COALESCE makes
+    # an object. The NVL is for a JSON null, the one document a server may
+    # describe by saying nothing. See
+    # OracleMemoryProvider._non_object_metadata.
+    "CASE WHEN metadata IS NULL THEN NULL ELSE NVL(JSON_TYPE(metadata), 'NULL') END"
+)
+
+
+def _metadata_shape_refusal(mid: str, shape: str, *, content_stored: bool) -> str:
+    """What oracle_update says instead of "updated" when the tags were not
+    applied (#138): the shape the row's metadata holds, in the words of the
+    server that named it.
+
+    The first sentence is the same for a tags-only update and for one that
+    also carried new content, because the reason is the same one. The second
+    says what became of the content, which is the only thing the two calls
+    differ in: a stored update is never undone to make this reply tidy.
+    """
+    return (
+        f"tags not applied: the metadata of {mid} is a JSON {shape}, not an object, and the "
+        "update left that column unchanged -- neither the tags nor the host key that is written "
+        "beside them lands in a document of that shape. "
+        + ("The new content was stored." if content_stored else "Nothing was changed.")
+    )
+
+
 class _SearchRows(list):
     """The rows of one search. ``degraded`` is None, or says why a hybrid
     request was answered without its vector leg (see _degraded_note); the
@@ -6782,11 +6810,27 @@ class OracleMemoryProvider(MemoryProvider):
         for mid, text in pending:
             self._queue_embed_backfill(mid, text)
 
-    def _update_row(self, mid: str, content: str | None, tags: list[str] | None = None) -> int:
+    def _update_row(
+        self,
+        mid: str,
+        content: str | None,
+        tags: list[str] | None = None,
+        shape_out: dict[str, Any] | None = None,
+    ) -> int:
         """Update a row's content (re-embedded in-database) and/or replace its
         metadata.tags. Returns the number of rows updated (0 = not found).
         Skill-corpus rows (role='skill') are never updated here: the next skill
         sync would silently revert the edit.
+
+        #138: with new tags and a *shape_out* dict, the shape of the metadata
+        the statement left in the column is read back inside the same
+        transaction, and a document the tag operation cannot write into -- an
+        array, a scalar, a JSON null -- is named in shape_out["metadata_type"]
+        for the caller to report instead of claiming the tags. The row is left
+        exactly as the statement left it: the content that was stored stays
+        stored, and only what the caller is told about the tags changes. A
+        caller that hands in no dict, or no tags, asks nothing and is answered
+        as before (see _non_object_metadata).
 
         #133: the two statements that store the new content with a NULL
         embedding -- the ONNX cooldown and the transient/shape fallback -- also
@@ -6812,6 +6856,18 @@ class OracleMemoryProvider(MemoryProvider):
         meta_set = (
             f", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')), {tags_op})" if tags_op else ""
         )
+
+        def note_shape(cur: Any, n: int) -> None:
+            """#138: what the statement left in the metadata column, for a
+            caller that asked (shape_out) and gave tags to apply. Called with
+            the rowcount already read, because the question is a SELECT and a
+            cursor reports the rowcount of its last statement."""
+            if shape_out is None or tags is None or not n:
+                return
+            shape = self._non_object_metadata(cur, id_sql, id_binds)
+            if shape:
+                shape_out["metadata_type"] = shape
+
         if content is None:
             if tags is None:
                 return 0
@@ -6824,6 +6880,7 @@ class OracleMemoryProvider(MemoryProvider):
                 with conn.cursor() as cur:
                     cur.execute(sql, meta_binds)
                     n = cur.rowcount
+                    note_shape(cur, n)
                 conn.commit()
             return n
         if not self._onnx_model:
@@ -6896,6 +6953,7 @@ class OracleMemoryProvider(MemoryProvider):
                 with conn.cursor() as cur:
                     store_without_embedding(cur)
                     n = cur.rowcount
+                    note_shape(cur, n)
                 conn.commit()
             if n:
                 for stored in self._lookup_ids(mid):
@@ -6978,11 +7036,55 @@ class OracleMemoryProvider(MemoryProvider):
                                 f"In-database ONNX update failed ({err_str}) and fallback update failed ({null_e})"
                             ) from null_e
                 n = cur.rowcount
+                note_shape(cur, n)
             conn.commit()
         if backfill_after_commit and n:
             for stored in self._lookup_ids(mid):
                 self._queue_embed_backfill(stored, content)
         return n
+
+    def _non_object_metadata(self, cur: Any, id_sql: str, id_binds: dict[str, Any]) -> str | None:
+        """The JSON type of the row's metadata when the column holds a
+        document the tag operation cannot be applied to, and None when it
+        holds an object -- or when the question could not be answered.
+
+        #138: JSON_TRANSFORM's SET writes a key into an object. Handed a
+        document that is not one (an array, a scalar, a JSON null, which only
+        something writing the table itself leaves behind), the server applies
+        nothing, raises nothing and still reports the row as changed. So the
+        column is read back, and what it says decides what the caller is told.
+
+        Both of the questions the issue offers would answer it; this one asks
+        JSON_TYPE, because the reply has to name the shape it will not claim
+        tags for, and JSON_TYPE returns that name where `IS JSON OBJECT` would
+        only answer yes or no and leave a second statement to ask what the
+        document is. What the predicate is better at -- a JSON null, whose
+        type name is the one a server may answer with silence -- the CASE
+        around the call does instead: a document that is there and names no
+        type is a JSON null, and no object either way.
+
+        A SQL NULL column is no shape and no refusal: COALESCE turns it into
+        an empty object and the tags are applied there, so the CASE answers
+        NULL for it and this returns None.
+
+        Advisory, like every other read this provider makes on the side: a
+        server that cannot answer (an older one, a column that is not JSON)
+        leaves the caller exactly where this change found it -- told what the
+        rowcount said -- rather than turning a stored update into an error.
+        """
+        try:
+            cur.execute(
+                f"SELECT {_METADATA_SHAPE_CASE} FROM {self._table} "  # nosec B608
+                f"WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'",
+                dict(id_binds),
+            )
+            for row in cur.fetchall():
+                shape = str(row[0]).strip().upper() if row and row[0] is not None else ""
+                if shape and shape != "OBJECT":
+                    return shape
+        except Exception as e:
+            logger.debug("oracle_update: the metadata shape could not be read: %s", e)
+        return None
 
     def _is_skill_row(self, mid: str) -> bool:
         try:
@@ -9975,11 +10077,21 @@ class OracleMemoryProvider(MemoryProvider):
             upd_tags = _normalize_tags(args.get("tags")) if has_tags else None
         except ValueError as ve:
             return tool_error(str(ve))
-        n = self._update_row(mid, content or None, tags=upd_tags)
+        # #138: a row whose metadata is not a JSON object takes no tags from
+        # JSON_TRANSFORM and the server says nothing about it, so the shape is
+        # read back and named here instead of being reported as applied. The
+        # content of this call, if it carried any, is stored by then and stays
+        # stored: only the claim about the tags changes.
+        shape: dict[str, Any] = {}
+        n = self._update_row(mid, content or None, tags=upd_tags, shape_out=shape)
         if not n:
             if self._is_skill_row(mid):
                 return tool_error(_SKILL_ROW_READONLY)
             return tool_error(f"Memory not found: {mid}")
+        if shape.get("metadata_type"):
+            return tool_error(
+                _metadata_shape_refusal(mid, str(shape["metadata_type"]), content_stored=bool(content))
+            )
         upd_out: dict[str, Any] = {"result": "updated", "memory_id": mid}
         if upd_tags is not None:
             upd_out["tags"] = upd_tags
