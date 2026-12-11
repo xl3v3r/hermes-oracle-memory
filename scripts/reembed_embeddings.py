@@ -60,7 +60,7 @@ _DEFAULT_TABLE = "HERMES_AGENT_MEMORY"
 _DEFAULT_BATCH = 500
 _DEFAULT_TOL = 0.01
 _DEFAULT_WORKERS = 3
-_MAX_CONTENT = 4000  # the plugin embeds (content or "")[:4000]
+_MAX_CONTENT = int(os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "1200"))  # match plugin embedding window
 _PGA_ERR = "ORA-04036"
 
 
