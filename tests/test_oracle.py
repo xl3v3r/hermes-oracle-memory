@@ -2428,12 +2428,12 @@ class TestOraclePlugin(unittest.TestCase):
         # 2. VERSION
         version_file = repo_dir / "VERSION"
         self.assertTrue(version_file.is_file())
-        self.assertEqual(version_file.read_text(encoding="utf-8").strip(), "1.1.304")
+        self.assertEqual(version_file.read_text(encoding="utf-8").strip(), "1.1.305")
 
         # 3. plugin.yaml
         plugin_yaml = (repo_dir / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.304", plugin_yaml)
-        self.assertIn("version-1.1.304-blue.svg", plugin_yaml)
+        self.assertIn("version: 1.1.305", plugin_yaml)
+        self.assertIn("version-1.1.305-blue.svg", plugin_yaml)
         self.assertIn("provides_hooks:", plugin_yaml)
         self.assertIn("- on_skill_lifecycle", plugin_yaml)
         self.assertIn("- pre_llm_call", plugin_yaml)
@@ -2441,29 +2441,29 @@ class TestOraclePlugin(unittest.TestCase):
 
         # 4. pyproject.toml
         pyproject = (repo_dir / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.1.304"', pyproject)
+        self.assertIn('version = "1.1.305"', pyproject)
 
         # 5. skills/oracle-import/SKILL.md
         skill_md = (repo_dir / "skills" / "oracle-import" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.304", skill_md)
+        self.assertIn("version: 1.1.305", skill_md)
 
         # 6. README.md & INSTALL.md
         readme = (repo_dir / "README.md").read_text(encoding="utf-8")
-        self.assertIn("version-1.1.304-blue.svg", readme)
-        self.assertIn("v1.1.304", readme)
+        self.assertIn("version-1.1.305-blue.svg", readme)
+        self.assertIn("v1.1.305", readme)
 
         install_md = (repo_dir / "INSTALL.md").read_text(encoding="utf-8")
-        self.assertIn("version-1.1.304-blue.svg", install_md)
-        self.assertIn("v1.1.304", install_md)
+        self.assertIn("version-1.1.305-blue.svg", install_md)
+        self.assertIn("v1.1.305", install_md)
 
         # 6b. The second bundled skill carries the version too
         corpus_md = (repo_dir / "skills" / "oracle-skill-corpus" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.304", corpus_md)
+        self.assertIn("version: 1.1.305", corpus_md)
         changelog = (repo_dir / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("## [1.1.304]", changelog)
+        self.assertIn("## [1.1.305]", changelog)
 
         # 7. Release notes policy (only current version maintained)
-        self.assertTrue((repo_dir / "RELEASE_NOTES_1.1.304.md").is_file())
+        self.assertTrue((repo_dir / "RELEASE_NOTES_1.1.305.md").is_file())
         for old_name in ["RELEASE_NOTES_1.1.302.md", "RELEASE_NOTES_1.1.3.md", "RELEASE_NOTES_1.1.2.md", "RELEASE_NOTES_1.1.1.4.md", "RELEASE_NOTES_1.1.1.3.md", "RELEASE_NOTES_1.1.1.3.md", "RELEASE_NOTES_1.1.1.md", "RELEASE_NOTES_1.1.0.1.md", "RELEASE_NOTES_1.0.9.6.md", "RELEASE_NOTES_1.0.9.5.md", "RELEASE_NOTES_1.0.9.4.2.md"]:
             # read-only: a test must never delete files from the checkout
             self.assertFalse((repo_dir / old_name).exists(), old_name)
