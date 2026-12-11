@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.400] - 2026-12-11
+
+GitLab CI/CD integration and version-reference consistency. No schema changes; no provider behaviour changes; drop-in upgrade.
+
+### Added
+- **GitLab CI/CD pipeline** (`.gitlab-ci.yml`, now tracked): pytest with JUnit XML reporting plus lint jobs, mirroring the GitHub Actions workflow. `PIP_CACHE_DIR` is set outside the checkout (`/tmp/pip-cache`) so the sterile-tree scan does not flag cached wheel metadata; this supersedes the pre-install cache clean-up hotfix, which could not hold because pip repopulates the cache afterwards.
+- **`.cache/`** excluded from the sterile-tree check and gitignored.
+
+### Changed
+- **Mirror reconciliation**: the GitLab master's migration-day chain was merged back into GitHub master; both remotes now carry identical trees, and the fast-forward-only mirror sync reports IN_SYNC for this repository.
+- **Version references completed for 1.1.400**: `VERSION`, `__init__.py`, `plugin.yaml` (version and badge), `pyproject.toml`, both bundled skills, README and INSTALL badges and current-release lines, and the expectations in `tests/test_oracle.py`.
+
 ## [1.1.305] - 2026-12-11
 
 Fixes from four merged PRs (#139, #137, #135, #134) plus new OCI configuration consistency diagnostic tooling (#129). No schema changes; all backward-compatible bug fixes and enhancements.
