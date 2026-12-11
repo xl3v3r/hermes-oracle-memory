@@ -87,7 +87,12 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
         self.assertTrue(out["memory_id"].startswith("fact_"))
         sql, binds = cur.execute.call_args[0]
         self.assertIn("INSERT", sql)
-        self.assertEqual(json.loads(binds[7]), {"kind": "tool", "tags": ["handoff", "project:x"]})
+        self.assertEqual(
+            json.loads(binds[7]),
+            # #133: the writing host's id, so the startup scan can claim the
+            # row if it ever has to be stored without an embedding.
+            {"kind": "tool", "host": oracle_plugin.get_host_id(), "tags": ["handoff", "project:x"]},
+        )
 
     def test_add_with_memory_id_inserts_when_absent(self):
         p, _, cur = _provider(rowcount=0)  # UPDATE finds nothing -> INSERT

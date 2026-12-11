@@ -268,7 +268,7 @@ class TestBackfillEdges(unittest.TestCase):
         self.assertFalse([c for c in cur.execute.call_args_list if "IN (" in str(c[0][0])])
         self.assertEqual(list(p._embed_pending), [])
         self.assertNotIn("m1", p._embed_attempts)
-        self.assertTrue(any("next startup" in m for m in logs.output))
+        self.assertTrue(any(oracle_plugin._NULL_EMBEDDING_FATE in m for m in logs.output))
 
 
 if __name__ == "__main__":

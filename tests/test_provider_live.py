@@ -19,6 +19,7 @@ import time
 import types
 import unittest
 import uuid
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -446,6 +447,225 @@ class TestProviderLive(unittest.TestCase):
                 conn.commit()
             cur.execute(f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
             return sorted(str(r[0]) for r in cur.fetchall())
+
+    def _legacy_row(self, provider, memory_id, metadata):
+        """Leave the row as something that is not this provider left it: the
+        given metadata document (as text), and no embedding -- the shape the
+        start-up scan looks at. The metadata bind is the one the provider's
+        own INSERT uses for the column."""
+        id_sql, binds = provider._id_match(memory_id)
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {provider._table} SET metadata = :meta, embedding = NULL, "  # nosec B608
+                f"embedding_model = NULL WHERE {id_sql}",
+                {"meta": metadata, **binds},
+            )
+            self.assertEqual(cur.rowcount, 1, memory_id)
+            conn.commit()
+
+    def _null_embedding_row(self, provider, memory_id):
+        """The row behind a caller's memory_id, read with the provider's own
+        id match: (stored id, content, metadata.host, metadata as text,
+        whether it has an embedding, its model stamp). The host is read the
+        way the start-up scan reads it, so metadata that is not a JSON object
+        gives NULL instead of an error."""
+        id_sql, binds = provider._id_match(memory_id)
+        with provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT memory_id, DBMS_LOB.SUBSTR(content, 4000, 1), "  # nosec B608
+                f"JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host'), JSON_SERIALIZE(metadata), "
+                f"CASE WHEN embedding IS NULL THEN 0 ELSE 1 END, embedding_model "
+                f"FROM {provider._table} WHERE {id_sql}",
+                binds,
+            )
+            rows = cur.fetchall()
+        self.assertEqual(len(rows), 1, (memory_id, rows))
+        stored, content, host, metadata, has_vec, model = rows[0]
+        return str(stored), str(content), host, json.loads(str(metadata)), has_vec, model
+
+    @contextlib.contextmanager
+    def _cooldown_update(self, provider, plugin):
+        """The route oracle_update takes when it cannot embed: the ONNX
+        cooldown, set the way the unit tests of #133 set it. Nothing is
+        handed to the backfill worker while the block runs, so the row the
+        statement stored is read as that statement left it.
+
+        Yields (queued, said): the (memory_id, content) pairs the update
+        asked the backfill for, and the text of every warning it logged.
+        """
+        queued, said = [], []
+        warn = plugin.logger.warning
+
+        def record(msg, *args, **kwargs):
+            said.append(str(msg) % args if args else str(msg))
+            return warn(msg, *args, **kwargs)
+
+        scan = provider._backfill_scan_thread
+        if scan is not None:  # a start-up scan of this provider is over first
+            scan.join(60)
+            self.assertFalse(scan.is_alive(), "the provider's start-up scan did not finish")
+        provider._onnx_failed_at = time.monotonic()
+        self.assertTrue(provider._onnx_in_cooldown())
+        try:
+            with patch.object(provider, "_queue_embed_backfill", lambda mid, text: queued.append((mid, text))), \
+                    patch.object(plugin.logger, "warning", record):
+                yield queued, said
+        finally:
+            provider._onnx_failed_at = None
+
+    def _claims(self, provider, stored_id):
+        """Whether the start-up scan of this host claims the row, run with the
+        ids a start resolves for itself. Nothing is embedded."""
+        claimed = []
+        with patch.object(provider, "_queue_embed_backfill", lambda mid, text: claimed.append(str(mid))):
+            provider._requeue_null_embeddings()
+        return stored_id in claimed
+
+    def test_an_update_that_stores_no_embedding_stamps_the_writing_host(self):
+        """#133 on a real database: oracle_update with new content, on the
+        route that stores a NULL embedding (the ONNX cooldown), leaves the row
+        carrying get_host_id() under metadata.host and the caller's tags, and
+        this host's next start then claims it.
+
+        The row starts out as the rows of the report did: written by a tool,
+        with its kind and its tags and no host, which no start claims. The
+        unit tests pin the statement the provider sends; only this one sees
+        what Oracle's JSON_TRANSFORM makes of it. The row is written under
+        this test's own session id and deleted afterwards."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-stamp-{marker}"
+        first = f"The harbor relay {marker} keeps its log for thirty days."
+        second = f"The harbor relay {marker} keeps its log for ninety days."
+        plugin = common.load_plugin()
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                added = json.loads(provider.handle_tool_call(
+                    "oracle_add", {"content": first, "tags": ["ops"]}))
+                mid = added.get("memory_id")
+                self.assertTrue(mid, added)
+
+                # The row of the report: a tool's fact with no host and no
+                # embedding, which no start claims.
+                self._legacy_row(provider, mid, json.dumps({"kind": "tool", "tags": ["ops"]}))
+                stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
+                self.assertEqual((content, host, has_vec, model), (first, None, 0, None))
+                self.assertFalse(self._claims(provider, stored), "a host-less row was claimed")
+
+                with self._cooldown_update(provider, plugin) as (queued, said):
+                    reply = json.loads(provider.handle_tool_call(
+                        "oracle_update", {"memory_id": mid, "content": second, "tags": ["ops", "relay"]}))
+                self.assertEqual(reply.get("result"), "updated", reply)
+                self.assertEqual([line for line in said if line.startswith("oracle_update: ")], [],
+                                 "the stamped statement did not go through")
+
+                stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
+                # The new text, no embedding, and the id the scan's host
+                # condition reads -- beside the caller's tags and the kind the
+                # row already carried, which the stamp did not displace.
+                self.assertEqual(content, second)
+                self.assertEqual((has_vec, model), (0, None))
+                self.assertEqual(host, plugin.get_host_id())
+                self.assertEqual(metadata, {"kind": "tool", "host": plugin.get_host_id(), "tags": ["ops", "relay"]})
+                self.assertEqual(queued, [(i, second) for i in provider._lookup_ids(mid)])
+                # What the stamp is for: this host's next start claims it.
+                self.assertTrue(self._claims(provider, stored), "the stamped row was not claimed")
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+
+    def test_an_update_of_a_row_whose_metadata_is_not_an_object_leaves_it_host_less(self):
+        """#133 on a real database: the case the retry in
+        store_without_embedding was written for, measured instead of guessed.
+
+        A metadata column holding an array or a scalar -- which nothing in
+        this provider writes, but a script or an import that writes the table
+        itself can -- is handed the same oracle_update on the same
+        NULL-embedding route.
+
+        Oracle does not refuse the statement. JSON_TRANSFORM's SET leaves a
+        document that is not an object alone: the UPDATE goes through, the new
+        content lands, the metadata comes back unchanged, and the row carries
+        no host, so no start claims it -- the second half of
+        _NULL_EMBEDDING_FATE. There is no ORA code to pin and the retry is
+        never reached, so neither is the warning that would record a host-less
+        row. What this run measured, and on which server version, is printed
+        into the job's output as a warning, because the suite runs under
+        `pytest -q`.
+
+        The retry stays unconditional all the same: it answers any failure of
+        the stamped statement, whatever a server does there. This test is what
+        says which failures this database actually has -- none, for this shape
+        of metadata, on the version the smoke job runs."""
+        from scripts import _common as common
+
+        marker = uuid.uuid4().hex[:12]
+        session_id = f"verify-nonobject-{marker}"
+        plugin = common.load_plugin()
+        measured, version = {}, ""
+        with patch.object(plugin, "get_secret", _env_secret):
+            provider = plugin.OracleMemoryProvider()
+            try:
+                provider.initialize(session_id)
+                self.assertIsNotNone(provider._pool, provider._init_error)
+                with provider._pool.acquire() as conn:
+                    version = str(conn.version)
+                for shape, written in (("an array", ["ops", marker]), ("a scalar", f"relay-{marker}")):
+                    with self.subTest(metadata=shape):
+                        first = f"The harbor relay {marker} keeps {shape} where its metadata belongs."
+                        second = f"The harbor relay {marker} was given new text with {shape} in its metadata."
+                        added = json.loads(provider.handle_tool_call("oracle_add", {"content": first}))
+                        mid = added.get("memory_id")
+                        self.assertTrue(mid, added)
+                        self._legacy_row(provider, mid, json.dumps(written))
+                        self.assertEqual(self._null_embedding_row(provider, mid)[3], written)
+
+                        # No tags: the only operation the statement carries is
+                        # the stamp, so what it does to this row is all this
+                        # test sees.
+                        with self._cooldown_update(provider, plugin) as (queued, said):
+                            reply = json.loads(provider.handle_tool_call(
+                                "oracle_update", {"memory_id": mid, "content": second}))
+
+                        stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
+                        # The content lands, and is handed to the backfill.
+                        self.assertEqual(reply.get("result"), "updated", reply)
+                        self.assertEqual(content, second)
+                        self.assertEqual((has_vec, model), (0, None))
+                        self.assertEqual(queued, [(i, second) for i in provider._lookup_ids(mid)])
+                        # The stamp is not applied and the document is not
+                        # rewritten: the row is left exactly as host-less as
+                        # it was, and no start of this host claims it.
+                        self.assertIsNone(host)
+                        self.assertEqual(metadata, written)
+                        self.assertFalse(self._claims(provider, stored), "a host-less row was claimed")
+                        # Not an error: no statement failed, so the retry did
+                        # not run and nothing was logged. A server that does
+                        # refuse the stamp has to be seen, so it fails here.
+                        refusals = [line for line in said if line.startswith("oracle_update: ")]
+                        self.assertEqual(
+                            refusals, [],
+                            "the stamped statement was refused on this server; the retry stored the content")
+                        measured[shape] = "not refused (no ORA code), host not set, document unchanged"
+            finally:
+                if provider._pool is not None:
+                    left = self._session_rows(provider, session_id, delete=True)
+                    provider.shutdown()
+                    self.assertEqual(left, [])
+        # Into the job's output: -q prints no stdout of a passing test, and
+        # what this server does with the stamp is the test's result, not only
+        # its assertion.
+        warnings.warn(
+            f"#133 live (Oracle {version}): the statement that stamps metadata.host over "
+            + "; ".join(f"{shape}: {found}" for shape, found in sorted(measured.items())),
+            stacklevel=1,
+        )
 
     def test_column_widths_are_read_from_the_table(self):
         """#77: the bootstrap reads the widths the table has, the dictionary
