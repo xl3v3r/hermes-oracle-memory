@@ -29,6 +29,7 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import tests.conftest  # noqa: F401
+from tests.conftest import assert_no_secrets
 import __init__ as oracle_plugin
 
 W = oracle_plugin._EMBED_TEXT_CHARS
@@ -171,8 +172,7 @@ class TestNoteHelper(unittest.TestCase):
         # The helper takes lengths only, so content cannot enter by
         # construction; the handler-level tests pin the same at the reply.
         note = self._note([len(SECRET_CONTENT) + W + 1])
-        for secret in SECRETS:
-            self.assertNotIn(secret, note)
+        assert_no_secrets(self, note, SECRETS)
 
 
 class TestAddNote(unittest.TestCase):
@@ -249,9 +249,7 @@ class TestAddNote(unittest.TestCase):
         out = self._add(p, {"content": SECRET_CONTENT + " " + "x" * (W + 1)})
         note = out.get(FIELD, "")
         self.assertTrue(note)
-        for secret in SECRETS:
-            self.assertNotIn(secret, note)
-        self.assertNotIn(SECRET_CONTENT, note)
+        assert_no_secrets(self, note, (*SECRETS, SECRET_CONTENT))
 
 
 class TestUpdateNote(unittest.TestCase):
@@ -295,8 +293,7 @@ class TestUpdateNote(unittest.TestCase):
         out = self._update(p, {"memory_id": "fact_1", "content": SECRET_CONTENT + " " + "x" * (W + 1)})
         note = out.get(FIELD, "")
         self.assertTrue(note)
-        for secret in SECRETS:
-            self.assertNotIn(secret, note)
+        assert_no_secrets(self, note, (*SECRETS, SECRET_CONTENT))
 
 
 class TestChunkDescription(unittest.TestCase):

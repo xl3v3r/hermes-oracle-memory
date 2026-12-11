@@ -23,11 +23,16 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import tests.conftest  # noqa: F401
+from tests.conftest import assert_no_secrets
 from scripts import _common as common
 from scripts import write_backlog as cli
 from tests.test_write_backlog import SECRET, SECRETS, _FakeDb
 
 SCOPE_USER = "u:telegram:4242"
+# An epoch whose digits hold 4471, one of the secrets the reports are checked
+# for: the seconds 1796944712 carry it from their sixth digit. About one epoch
+# second in 2500 reads like this (#136).
+CLOCK_WITH_SECRET_DIGITS = 1796944712.82
 
 
 class _Case(unittest.TestCase):
@@ -102,8 +107,7 @@ class TestList(_Case):
         self.assertTrue(lines[0].endswith(" age=3h2m error=DPY-4005 attempts=0 parked=no"), lines[0])
         self.assertTrue(lines[1].endswith(" error=ORA-01400 attempts=0 parked=yes"), lines[1])
         self.assertIn(" scope=yes ", lines[2])
-        for secret in (*SECRETS, SCOPE_USER, "4242", "dbhost", "example.invalid", "private"):
-            self.assertNotIn(secret, out)
+        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "4242", "dbhost", "example.invalid", "private"))
 
     def test_json_has_the_same_and_no_content(self):
         self.keep("turn_1", scope=SCOPE_USER)
@@ -113,8 +117,36 @@ class TestList(_Case):
         self.assertEqual((report["rows"], report["waiting"], report["by_scope"]["with a scope"]), (1, 1, 1))
         self.assertEqual(report["entries"][0]["memory_id"], "turn_1")
         self.assertFalse({"content", "metadata", "scope_id", "error_line"} & set(report["entries"][0]))
-        for secret in (*SECRETS, SCOPE_USER, "dbhost"):
-            self.assertNotIn(secret, out)
+        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "dbhost"))
+
+    def test_json_passes_when_the_clock_prints_the_digits_of_a_secret(self):
+        """#136: the report prints raw epoch times, and one checked secret is
+        the number 4471, which sits inside the epoch 1796944712.82. A number
+        is read as a whole token, so the report passes; the same check still
+        fails on the value itself, wherever in the report it would sit."""
+        with patch("time.time", return_value=CLOCK_WITH_SECRET_DIGITS):
+            self.keep("turn_1", scope=SCOPE_USER)
+            rc, out, _ = self.run_cli("list", "--json")
+        self.assertEqual(rc, 0)
+        self.assertIn(f'"kept_at": {CLOCK_WITH_SECRET_DIGITS}', out)  # the digits are really there
+        self.assertIn("4471", out)
+        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "dbhost"))
+        for leak in (f'"content": "{SECRET}"', '"scope_id": "u:telegram:4242"', '"code": 4471'):
+            with self.assertRaises(self.failureException):
+                assert_no_secrets(self, out + leak, (*SECRETS, SCOPE_USER, "4242"))
+
+    def test_list_passes_when_the_store_path_holds_the_digits_of_a_secret(self):
+        """The text report names the store file, and the random name of a
+        temporary directory holds digits of its own: a secret that is a
+        number is not matched inside one of them either (#136)."""
+        self.home = self.home.parent / "tmp4471ab8"
+        self.home.mkdir()
+        self.store = self.plugin._WriteBacklog(self.plugin._backlog_file(self.home))
+        self.keep("turn_1", scope=SCOPE_USER)
+        rc, out, err = self.run_cli("list")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("tmp4471ab8", out)  # the digits are really there
+        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "4242", "dbhost"))
 
     def test_a_store_that_cannot_be_read_is_reported_and_left(self):
         self.store.path.parent.mkdir()
@@ -152,8 +184,7 @@ class TestReplay(_Case):
         self.assertIn("Written again: 1; found already stored: 1; still waiting (scoping off): 0; parked: 0.", out)
         self.assertEqual(self.ids(), ["turn_2"])  # a user's row: not this shell's to write
         self.assertTrue(self._started[0]._write_stop.is_set())  # the provider was shut down
-        for secret in (*SECRETS, SCOPE_USER):
-            self.assertNotIn(secret, out)
+        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER))
 
     def test_the_scope_of_the_shell_is_derived_as_the_provider_derives_it(self):
         self.keep("turn_1", scope="global")

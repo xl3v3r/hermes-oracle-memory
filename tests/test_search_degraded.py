@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
+from tests.conftest import assert_no_secrets  # noqa: E402
 import __init__ as oracle_plugin  # noqa: E402
 
 PGA = "ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT"
@@ -108,8 +109,9 @@ class TestEmbeddingFailure(unittest.TestCase):
         _refuse_embedding(cur, PGA + " (session of APP_USER on db-host.example, dsn tcps://db-host.example:1522/svc)")
         raw = _search(p)
         self.assertEqual(json.loads(raw)["degraded"], EMBEDDING_ERROR)
-        for leaked in ("PGA", "APP_USER", "db-host", "tcps", "1522"):
-            self.assertNotIn(leaked, raw)
+        # Through the helper, so the port 1522 is asserted absent as a whole
+        # token, the way every other digit-only secret in this suite is.
+        assert_no_secrets(self, raw, ("PGA", "APP_USER", "db-host", "tcps", "1522"))
 
     def test_a_text_leg_that_finds_nothing_says_the_vector_leg_did_not_run(self):
         p, _, cur = _provider()
