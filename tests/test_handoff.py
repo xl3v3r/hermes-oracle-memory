@@ -118,7 +118,7 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
             )
         )
         self.assertTrue(out["upserted"])
-        self.assertEqual(cur.execute.call_count, 1)
+        self.assertEqual(cur.execute.call_count, 2)  # UPDATE + SELECT for shape check
         sql, binds = cur.execute.call_args[0]
         self.assertIn("UPDATE", sql)
         self.assertIn("JSON_TRANSFORM", sql)

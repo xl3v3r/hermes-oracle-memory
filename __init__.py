@@ -41,7 +41,7 @@ except ImportError:  # older Hermes
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.1.305"
+__version__ = "1.1.306"
 
 VECTOR_INDEX_DDL = (
     "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
@@ -4397,6 +4397,30 @@ class OracleMemoryProvider(MemoryProvider):
         password = pwd_val if isinstance(pwd_val, str) else ""
         dsn_val = get_secret("OCI_DB_DSN")
         self._dsn = dsn_val if isinstance(dsn_val, str) else ""
+        
+        # #129: Warn about credential precedence when .env may have stale values
+        # The container runtime env wins because dotenv loads with override=False.
+        # If someone tests ".env credentials" directly, they'll hit ORA-01017.
+        hermes_home_path = _hermes_home_path(kwargs.get("hermes_home"))
+        env_file = hermes_home_path / ".env" if isinstance(hermes_home_path, Path) else Path(str(hermes_home_path)) / ".env"
+        if env_file.exists():
+            # Check if OCI_DB_* keys exist in .env (we can't easily compare values here
+            # without reading the file, but we can warn that divergence is possible)
+            try:
+                with open(env_file, "r") as f:
+                    content = f.read()
+                    has_oci_in_env = any(k in content for k in ["OCI_DB_USER", "OCI_DB_PASSWORD", "OCI_DB_DSN"])
+                    if has_oci_in_env and logger.isEnabledFor(logging.INFO):
+                        logger.info(
+                            "Oracle memory: OCI_DB_* credentials found in %s. Note: container runtime env "
+                            "takes precedence (dotenv override=False). Testing .env credentials directly may "
+                            "fail with ORA-01017 if they diverge. Run scripts/check_credential_divergence.py "
+                            "to diagnose.",
+                            env_file
+                        )
+            except Exception:
+                pass  # Don't fail initialization over a diagnostic check
+        
         if self._dsn:
             # Auto-normalize _high service tier to _low for conservative pool and serial query safety
             self._dsn = _re.sub(r"([a-zA-Z0-9_]+)_high\b", r"\1_low", self._dsn, flags=_re.IGNORECASE)
@@ -7227,8 +7251,19 @@ class OracleMemoryProvider(MemoryProvider):
     ) -> dict[str, Any]:
         """oracle_add with a caller-chosen memory_id: update the row when it exists
         (content re-embedded; tags replaced only when given), otherwise insert it."""
-        n = self._update_row(mid, content, tags=tags)
+        # #140: check if metadata is a non-object shape before claiming tags applied
+        shape_out: dict[str, Any] = {}
+        n = self._update_row(mid, content, tags=tags, shape_out=shape_out)
         if n:
+            # Check if we hit a non-object metadata row
+            if "metadata_type" in shape_out and tags:
+                shape = shape_out["metadata_type"]
+                return {
+                    "error": f"Cannot apply tags to row {mid}: metadata column holds a {shape}, not an object. "
+                             f"The tags were not written. Use oracle_update or write an object document first.",
+                    "memory_id": mid,
+                    "metadata_type": shape,
+                }
             out: dict[str, Any] = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
         else:
             try:
@@ -7248,10 +7283,21 @@ class OracleMemoryProvider(MemoryProvider):
                 if "ORA-00001" not in str(e):
                     raise
                 # Lost a race with a concurrent writer of the same id: update instead.
-                if not self._update_row(mid, content, tags=tags):
+                # #140: also check for non-object metadata shape on retry
+                shape_out_retry: dict[str, Any] = {}
+                if not self._update_row(mid, content, tags=tags, shape_out=shape_out_retry):
                     raise RuntimeError(
                         f"upsert of {mid} raced with a concurrent delete; nothing was written, retry"
                     ) from e
+                # Check if we hit a non-object metadata row on retry
+                if "metadata_type" in shape_out_retry and tags:
+                    shape = shape_out_retry["metadata_type"]
+                    return {
+                        "error": f"Cannot apply tags to row {mid}: metadata column holds a {shape}, not an object. "
+                                 f"The tags were not written. Use oracle_update or write an object document first.",
+                        "memory_id": mid,
+                        "metadata_type": shape,
+                    }
                 out = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
         if tags:
             out["tags"] = tags
