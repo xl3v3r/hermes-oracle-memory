@@ -136,7 +136,7 @@ def run(args: argparse.Namespace) -> int:
     for mid in ids:
         cur.execute(
             f"""SELECT /*+ NO_PARALLEL */ ROUND(VECTOR_DISTANCE(m.embedding,
-                    VECTOR_EMBEDDING({args.expected_model} USING DBMS_LOB.SUBSTR(m.content, 4000, 1) AS DATA),
+                    VECTOR_EMBEDDING({args.expected_model} USING DBMS_LOB.SUBSTR(m.content, 1200, 1) AS DATA),
                     COSINE), 6)
                 FROM {table} m WHERE m.memory_id = :mid""",  # nosec B608
             [mid],
