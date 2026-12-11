@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.402] - 2026-12-11
+
+- **#140**: `oracle_add` with a caller-chosen id no longer reports tags it did not apply. The upsert writes tags with the same `JSON_TRANSFORM` transform `oracle_update` uses; handed a `metadata` document that is not an object — an array, a scalar, a JSON null, reachable only from something writing the table itself — the server applies nothing, raises nothing, and still reports the row as changed. The shape is now read back inside the statement's transaction and named in the reply, mirroring the #138/#139 fix for `oracle_update`. The stored content is unaffected; only the claim about the tags changes. Tests: `tests/test_upsert_metadata_shape.py`.
+- **GitLab #4**: `scripts/reembed_embeddings.py` reads `HERMES_ORACLE_EMBED_TEXT_CHARS` with the same invalid-value fallback and the same 100–8000 clamp the provider applies, so the script and the plugin can never disagree about the embedding window.
+- **Docs**: the settings table names `HERMES_ORACLE_EMBED_TEXT_CHARS`; the provider has read it since 1.1.401, and the docs test requires a table row for every setting the code reads.
+- **Version references completed for 1.1.402**: `VERSION`, `__init__.py`, `plugin.yaml` (version and badge), `pyproject.toml`, both bundled skills, README and INSTALL badges and current-release lines, and the expectations in `tests/test_oracle.py`. The 1.1.401 release moved `VERSION` alone; this sweep brings every reference into line, which is what the consistency tests had been reporting since.
+
+## [1.1.401] - 2026-12-11
+
+Recorded retrospectively. The embedding window became configurable via `HERMES_ORACLE_EMBED_TEXT_CHARS` (bounds 100–8000, default 1200), and `scripts/reembed_embeddings.py` was aligned to the same variable. The release was committed directly to both remotes (GitHub `c0b62b9`, GitLab `95839bc`) without a CHANGELOG section or a version-reference sweep; 1.1.402 completes the sweep.
+
 ## [1.1.400] - 2026-12-11
 
 GitLab CI/CD integration and version-reference consistency. No schema changes; no provider behaviour changes; drop-in upgrade.
