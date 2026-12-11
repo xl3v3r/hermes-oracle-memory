@@ -7227,8 +7227,19 @@ class OracleMemoryProvider(MemoryProvider):
     ) -> dict[str, Any]:
         """oracle_add with a caller-chosen memory_id: update the row when it exists
         (content re-embedded; tags replaced only when given), otherwise insert it."""
-        n = self._update_row(mid, content, tags=tags)
+        # #140: check if metadata is a non-object shape before claiming tags applied
+        shape_out: dict[str, Any] = {}
+        n = self._update_row(mid, content, tags=tags, shape_out=shape_out)
         if n:
+            # Check if we hit a non-object metadata row
+            if "metadata_type" in shape_out and tags:
+                shape = shape_out["metadata_type"]
+                return {
+                    "error": f"Cannot apply tags to row {mid}: metadata column holds a {shape}, not an object. "
+                             f"The tags were not written. Use oracle_update or write an object document first.",
+                    "memory_id": mid,
+                    "metadata_type": shape,
+                }
             out: dict[str, Any] = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
         else:
             try:
@@ -7248,10 +7259,21 @@ class OracleMemoryProvider(MemoryProvider):
                 if "ORA-00001" not in str(e):
                     raise
                 # Lost a race with a concurrent writer of the same id: update instead.
-                if not self._update_row(mid, content, tags=tags):
+                # #140: also check for non-object metadata shape on retry
+                shape_out_retry: dict[str, Any] = {}
+                if not self._update_row(mid, content, tags=tags, shape_out=shape_out_retry):
                     raise RuntimeError(
                         f"upsert of {mid} raced with a concurrent delete; nothing was written, retry"
                     ) from e
+                # Check if we hit a non-object metadata row on retry
+                if "metadata_type" in shape_out_retry and tags:
+                    shape = shape_out_retry["metadata_type"]
+                    return {
+                        "error": f"Cannot apply tags to row {mid}: metadata column holds a {shape}, not an object. "
+                                 f"The tags were not written. Use oracle_update or write an object document first.",
+                        "memory_id": mid,
+                        "metadata_type": shape,
+                    }
                 out = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
         if tags:
             out["tags"] = tags
