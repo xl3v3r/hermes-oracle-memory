@@ -926,7 +926,7 @@ class TestOraclePlugin(unittest.TestCase):
     # -- Oracle-first behavior and _low pool tests --------------------------------
 
     def test_version(self):
-        self.assertEqual(oracle_plugin.__version__, "1.1.304")
+        self.assertEqual(oracle_plugin.__version__, "1.1.305")
 
     def test_system_prompt_block_oracle_first_rules(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -2423,7 +2423,7 @@ class TestOraclePlugin(unittest.TestCase):
         repo_dir = Path(__file__).resolve().parent.parent
 
         # 1. __init__.py
-        self.assertEqual(oracle_plugin.__version__, "1.1.304")
+        self.assertEqual(oracle_plugin.__version__, "1.1.305")
 
         # 2. VERSION
         version_file = repo_dir / "VERSION"
@@ -2468,13 +2468,13 @@ class TestOraclePlugin(unittest.TestCase):
             # read-only: a test must never delete files from the checkout
             self.assertFalse((repo_dir / old_name).exists(), old_name)
 
-        # 8. Git tag v1.1.304, where this clone has it, lies on master's line.
+        # 8. Git tag v1.1.305, where this clone has it, lies on master's line.
         # Right after the release the two are one commit; later merges move
         # master on, which is no drift. git resolves both (packed refs, linked
         # worktrees), and only a tag off master's line fails (#51).
         self.assertNotEqual(
-            tests.conftest.release_tag_state(repo_dir, "v1.1.304"), "diverged",
-            "tag v1.1.304 is not on the local master's line")
+            tests.conftest.release_tag_state(repo_dir, "v1.1.305"), "diverged",
+            "tag v1.1.305 is not on the local master's line")
 
         # 9. Plugin install-metadata revision matches the published tag.
         # Hermes records a fresh install's revision as the 40-char commit SHA, and
@@ -2489,7 +2489,7 @@ class TestOraclePlugin(unittest.TestCase):
                 self.assertTrue(
                     rev,
                     "install-metadata revision must not be empty")
-                expected = {"v1.1.304"}
+                expected = {"v1.1.305"}
                 installed = Path.home() / ".hermes" / "plugins" / "oracle"
                 if (installed / ".git").is_dir():
                     head = _subprocess_run(
