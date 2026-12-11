@@ -60,7 +60,8 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_HOST_ID` | short host name, lower case; named profiles append `-<profile>` | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`). An explicit value is used verbatim and never re-keyed — see [Host identity](#storage-layout) |
 | `HERMES_ORACLE_TABLE` | `HERMES_AGENT_MEMORY` | Memory table name |
 | `HERMES_ORACLE_SCHEMA_POLICY` | - | Unset: start-up reads the data dictionary and runs only the DDL for a table, column or index that is missing, so a start on a current schema sends none. `REQUIRE_EXISTING`: run no DDL at start-up, only check the schema; a host that runs several processes can set it once the table is bootstrapped — see [INSTALL.md](INSTALL.md#step-7-security--least-privilege-operation) |
-| `HERMES_ORACLE_ONNX_MODEL` | `BGE_BASE_EN_V1_5` | In-database ONNX model name |
+|| `HERMES_ORACLE_ONNX_MODEL` | `BGE_BASE_EN_V1_5` | In-database ONNX model name |
+|| `HERMES_ORACLE_EMBED_TEXT_CHARS` | `1200` | How many characters of a row's text go to the embedding model (100–8000). The rest is stored in full but not vectorized. Raise for long documents; lower for dense code/JSON where 1,200 chars already exceeds the model's word budget |
 | `HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS` | `400` | Safety cap for chunk reassembly during `oracle_load_skill(fetch)` |
 | `HERMES_ORACLE_ADD_SIMILAR_MIN` | `0.9` | Vector similarity (0 to 1) from which `oracle_add` reports a stored row as similar to the new fact; `0` turns the lookup off |
 | `HERMES_ORACLE_CAPTURE` | `turn,session` | Rows the provider writes without a tool call: `turn`, `session`, `skill_usage`, a list of them, `all` or `none` — see [Rows written without a tool call](#rows-written-without-a-tool-call) |
