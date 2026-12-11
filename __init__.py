@@ -7228,8 +7228,17 @@ class OracleMemoryProvider(MemoryProvider):
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """oracle_add with a caller-chosen memory_id: update the row when it exists
-        (content re-embedded; tags replaced only when given), otherwise insert it."""
-        n = self._update_row(mid, content, tags=tags)
+        (content re-embedded; tags replaced only when given), otherwise insert it.
+
+        #140: the tag write of an update is the same JSON_TRANSFORM transform
+        oracle_update uses (#138/#139): handed a metadata document that is not an
+        object it lands nothing and the server says nothing, so the shape is read
+        back inside the statement's transaction and named in the reply instead of
+        the tags being reported as applied. The content of the call is stored by
+        then and stays stored: only the claim about the tags changes."""
+        shape: dict[str, Any] = {}
+        n = self._update_row(mid, content, tags=tags, shape_out=shape)
+        refused = bool(n) and bool(shape.get("metadata_type"))
         if n:
             out: dict[str, Any] = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
         else:
@@ -7250,12 +7259,16 @@ class OracleMemoryProvider(MemoryProvider):
                 if "ORA-00001" not in str(e):
                     raise
                 # Lost a race with a concurrent writer of the same id: update instead.
-                if not self._update_row(mid, content, tags=tags):
+                shape.clear()
+                if not self._update_row(mid, content, tags=tags, shape_out=shape):
                     raise RuntimeError(
                         f"upsert of {mid} raced with a concurrent delete; nothing was written, retry"
                     ) from e
                 out = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
-        if tags:
+                refused = bool(shape.get("metadata_type"))
+        if refused:
+            out["result"] = _metadata_shape_refusal(mid, str(shape["metadata_type"]), content_stored=True)
+        elif tags:
             out["tags"] = tags
         return out
 

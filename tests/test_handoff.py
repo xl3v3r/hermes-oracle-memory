@@ -118,9 +118,14 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
             )
         )
         self.assertTrue(out["upserted"])
-        self.assertEqual(cur.execute.call_count, 1)
-        sql, binds = cur.execute.call_args[0]
-        self.assertIn("UPDATE", sql)
+        # #140: the upsert's tag write is the same JSON_TRANSFORM transform
+        # oracle_update uses (#138/#139), so the shape is read back inside the
+        # statement's transaction and named in the reply instead of the tags
+        # being reported as applied. Two statements: UPDATE + shape read.
+        self.assertEqual(cur.execute.call_count, 2)
+        # The UPDATE by name, not by position: #140 added a read of the row's
+        # metadata shape after it, inside the same transaction.
+        sql, binds = next(c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0])
         self.assertIn("JSON_TRANSFORM", sql)
         self.assertEqual(binds["id"], "handoff:proj:topic")
         self.assertEqual(json.loads(binds["tags"]), ["handoff", "p"])

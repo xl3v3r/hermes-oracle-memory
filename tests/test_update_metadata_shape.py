@@ -312,16 +312,20 @@ class TestHowTheQuestionIsAsked(unittest.TestCase):
         reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
         self.assertEqual(reply["result"], "updated")
 
-    def test_the_upsert_of_oracle_add_asks_nothing(self):
-        # oracle_add under an existing id updates the row too. Its reply is
-        # not this issue's, and it spends no statement on the question.
+    def test_the_upsert_of_oracle_add_asks_the_question_too(self):
+        # #140 extended this file's fix to oracle_add's upsert: the tag write
+        # is the same JSON_TRANSFORM transform, so the shape is read back
+        # inside the statement's transaction and named in the reply when the
+        # document cannot take the tags. The content stays stored; only the
+        # claim about the tags changes.
         p, sent, _ = _provider(stored=["ops"])
         p._similar_rows = MagicMock(return_value=[])
         with _identity():
             reply = json.loads(p.handle_tool_call(
                 "oracle_add", {"memory_id": MID, "content": TEXT, "tags": ["ops"]}))
         self.assertTrue(reply["upserted"])
-        self.assertEqual(_statements(sent, SHAPE_SQL), [])
+        self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
+        self.assertIn("ARRAY", json.dumps(reply))
 
 
 class TestTheShapeNames(unittest.TestCase):
