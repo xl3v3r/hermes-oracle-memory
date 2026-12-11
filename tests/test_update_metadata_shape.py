@@ -11,17 +11,26 @@ not happened. The host key PR #135 added to the same transform does not land
 there either.
 
 The direction built here is the first of the issue's two: the tags are not
-reported as applied. The shape the column holds is read back inside the
-statement's own transaction and named in the reply instead. The second
-direction -- replacing a document something else wrote with an object holding
-the new tags -- is not built: that is the owner's call, not this change's.
+reported as applied. The row is read back inside the statement's own
+transaction and the shape its metadata holds is named in the reply instead.
+The second direction -- replacing a document something else wrote with an
+object holding the new tags -- is not built: that is the owner's call, not
+this change's.
 
-What the tests below pin: the three shapes of the report, a tags-only update
-and a content-plus-tags update answered the same way and for the same reason,
-an object row (and a SQL NULL column, which COALESCE makes an object) left
-behaving exactly as before, the content of a refused claim still stored and
-still queued for its embedding, an update without tags untouched, and a
-server that cannot answer the question leaving the caller where it found it.
+The shape is read from the document, not asked for with a JSON function: the
+live run of #138 measured that JSON_TYPE is not a SQL function on the
+database the CI smoke job runs (ORA-00904), and the column already reaches
+this provider as a value it can read. The one thing the value cannot say is
+whether a None is a JSON null or an empty column, and plain SQL says that in
+the second selected column.
+
+What the tests below pin: the shapes of the report, a tags-only update and a
+content-plus-tags update answered the same way and for the same reason, an
+object row (and an empty column, which COALESCE makes an object) left
+behaving exactly as before, both of the conventions a driver may return a
+JSON column in, the content of a refused claim still stored and still queued
+for its embedding, an update without tags untouched, and a server that cannot
+answer the question leaving the caller where it found it.
 
 Fully mocked: no database, no real Hermes home, no network.
 """
@@ -45,19 +54,32 @@ from tests.test_backfill_scan import _identity  # noqa: E402
 TABLE = "HERMES_AGENT_MEMORY"
 MID = "handoff:billing:state"
 TEXT = "The export runs nightly at 02:00 and owns the billing table"
-# The statement that asks the row what shape its metadata has.
-SHAPE_SQL = "JSON_TYPE(metadata)"
-# What the server answers for a document JSON_TRANSFORM's SET cannot write
-# into. The names are Oracle's own; the provider repeats what it is told
-# rather than translating it.
-NOT_OBJECTS = ("ARRAY", "NULL", "STRING", "NUMBER", "BOOLEAN")
+# The statement that reads the row's metadata back.
+SHAPE_SQL = "SELECT metadata, CASE WHEN metadata IS NULL THEN 1 ELSE 0 END"
+# Documents JSON_TRANSFORM's SET cannot write into, as a driver that decodes
+# a JSON column hands them back, with the name the reply gives each.
+NOT_OBJECTS = (
+    (["ops", "relay"], "ARRAY"),
+    ("relay-7", "STRING"),
+    (17, "NUMBER"),
+    (1.5, "NUMBER"),
+    (True, "BOOLEAN"),
+    (None, "NULL"),  # a JSON null, not an empty column
+)
+# The same documents as a driver that does not decode hands them back.
+AS_TEXT = (
+    ('["ops", "relay"]', "ARRAY"),
+    ('"relay-7"', "STRING"),
+    ("17", "NUMBER"),
+    ("null", "NULL"),
+)
 
 
-def _provider(shape="OBJECT", rowcount=1, refuse_shape_read=False):
-    """A provider on a mocked pool whose one row answers *shape* when it is
-    asked for the JSON type of its metadata.
+def _provider(stored=None, empty=False, rowcount=1, refuse_shape_read=False):
+    """A provider on a mocked pool whose one row holds *stored* where its
+    metadata belongs -- the value a driver hands back for that column.
 
-    shape=None is a SQL NULL column: JSON_TYPE answers NULL for it, and the
+    empty=True is a SQL NULL column, which holds no document at all: the
     COALESCE in the update turns it into the empty object the tags land in.
 
     Returns (provider, sent, cursor), where *sent* is every statement the call
@@ -84,15 +106,15 @@ def _provider(shape="OBJECT", rowcount=1, refuse_shape_read=False):
         if SHAPE_SQL in text:
             # A real cursor reports the rowcount of its last statement, so
             # after this SELECT it no longer reports the UPDATE's. A provider
-            # that asked the question before reading the rowcount would lose
-            # the row it just updated.
+            # that read the row before the rowcount would lose the row it
+            # just updated.
             cur.rowcount = 0
             if refuse_shape_read:
                 raise RuntimeError("ORA-00904: \"JSON_TYPE\": invalid identifier")
 
     def fetchall():
         if sent and SHAPE_SQL in sent[-1][0]:
-            return [(shape,)]
+            return [(stored, 1 if empty else 0)]
         return []
 
     cur.execute.side_effect = execute
@@ -121,9 +143,9 @@ class TestTagsAreNotReportedOnADocumentThatCannotTakeThem(unittest.TestCase):
     """The reply of a row whose metadata is not an object."""
 
     def test_a_tags_only_update_names_the_shape_instead_of_updating(self):
-        for shape in NOT_OBJECTS:
-            with self.subTest(metadata=shape):
-                p, sent, _ = _provider(shape=shape)
+        for document, shape in NOT_OBJECTS:
+            with self.subTest(metadata=document):
+                p, sent, _ = _provider(stored=document)
                 reply = _update(p, memory_id=MID, tags=["ops"])
                 self.assertNotIn('"result": "updated"', reply)
                 self.assertNotIn('"tags"', reply)
@@ -135,9 +157,9 @@ class TestTagsAreNotReportedOnADocumentThatCannotTakeThem(unittest.TestCase):
                 self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
 
     def test_a_content_and_tags_update_names_the_same_shape(self):
-        for shape in NOT_OBJECTS:
-            with self.subTest(metadata=shape):
-                p, sent, _ = _provider(shape=shape)
+        for document, shape in NOT_OBJECTS:
+            with self.subTest(metadata=document):
+                p, sent, _ = _provider(stored=document)
                 reply = _update(p, memory_id=MID, content=TEXT, tags=["ops"])
                 self.assertNotIn('"result": "updated"', reply)
                 self.assertIn("tags not applied", reply)
@@ -149,11 +171,19 @@ class TestTagsAreNotReportedOnADocumentThatCannotTakeThem(unittest.TestCase):
                 self.assertIn("VECTOR_EMBEDDING", stored[0])
                 self.assertEqual(stored[1]["c"], TEXT)
 
+    def test_a_driver_that_returns_the_document_as_text_is_read_the_same_way(self):
+        for document, shape in AS_TEXT:
+            with self.subTest(metadata=document):
+                p, _, _ = _provider(stored=document)
+                reply = _update(p, memory_id=MID, tags=["ops"])
+                self.assertIn("tags not applied", reply)
+                self.assertIn(f"JSON {shape}", reply)
+
     def test_the_two_calls_refuse_for_the_same_reason_in_the_same_words(self):
         # The issue asks for one answer, not two: the sentence that says why
         # is the same, and only the sentence about the content differs.
-        p_tags, _, _ = _provider(shape="ARRAY")
-        p_both, _, _ = _provider(shape="ARRAY")
+        p_tags, _, _ = _provider(stored=["ops"])
+        p_both, _, _ = _provider(stored=["ops"])
         tags_only = _update(p_tags, memory_id=MID, tags=["ops"])
         both = _update(p_both, memory_id=MID, content=TEXT, tags=["ops"])
         reason = oracle_plugin._metadata_shape_refusal(MID, "ARRAY", content_stored=False)
@@ -166,7 +196,7 @@ class TestTagsAreNotReportedOnADocumentThatCannotTakeThem(unittest.TestCase):
         # The same transform carries metadata.host on the routes that store
         # the content without an embedding (PR #135). It is applied as little
         # as the tags are, so the reply says so and claims neither.
-        p, sent, _ = _provider(shape="ARRAY")
+        p, sent, _ = _provider(stored=["ops"])
         p._onnx_failed_at = time.monotonic()  # the cooldown route, which stamps
         reply = _update(p, memory_id=MID, content=TEXT, tags=["ops"])
         stamped = _updates(sent)[-1]
@@ -184,22 +214,25 @@ class TestAnObjectRowIsUnchangedByThisCheck(unittest.TestCase):
     """The control: everything the tags do land in."""
 
     def test_an_object_row_is_updated_and_reports_its_tags(self):
-        p, sent, _ = _provider(shape="OBJECT")
-        reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
-        self.assertEqual(reply["result"], "updated")
-        self.assertEqual(reply["tags"], ["ops"])
-        self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
+        for document in ({"kind": "tool"}, '{"kind": "tool"}'):
+            with self.subTest(metadata=document):
+                p, sent, _ = _provider(stored=document)
+                reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
+                self.assertEqual(reply["result"], "updated")
+                self.assertEqual(reply["tags"], ["ops"])
+                self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
 
     def test_an_object_row_with_new_content_is_updated(self):
-        p, _, _ = _provider(shape="OBJECT")
+        p, _, _ = _provider(stored={"kind": "tool"})
         reply = json.loads(_update(p, memory_id=MID, content=TEXT, tags=["ops"]))
         self.assertEqual(reply["result"], "updated")
         self.assertEqual(reply["tags"], ["ops"])
 
-    def test_a_null_column_is_the_empty_object_the_tags_land_in(self):
-        # JSON_TYPE answers SQL NULL for a column that holds no document.
-        # COALESCE makes one, so the tags are applied and reported.
-        p, _, _ = _provider(shape=None)
+    def test_an_empty_column_is_the_empty_object_the_tags_land_in(self):
+        # A column holding no document at all answers None like a JSON null
+        # does, and is told apart from one by the second column of the read.
+        # COALESCE makes it an object, so the tags are applied and reported.
+        p, _, _ = _provider(stored=None, empty=True)
         reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
         self.assertEqual(reply["result"], "updated")
         self.assertEqual(reply["tags"], ["ops"])
@@ -207,29 +240,29 @@ class TestAnObjectRowIsUnchangedByThisCheck(unittest.TestCase):
     def test_an_update_without_tags_asks_nothing_and_is_unchanged(self):
         # Nothing is claimed about the metadata of such a call, so there is
         # nothing to check and no statement to spend on it.
-        p, sent, _ = _provider(shape="ARRAY")
+        p, sent, _ = _provider(stored=["ops"])
         reply = json.loads(_update(p, memory_id=MID, content=TEXT))
         self.assertEqual(reply["result"], "updated")
         self.assertEqual(_statements(sent, SHAPE_SQL), [])
 
     def test_a_row_that_is_not_there_is_still_not_found(self):
-        p, sent, cur = _provider(shape="ARRAY", rowcount=0)
+        p, sent, cur = _provider(stored=["ops"], rowcount=0)
         cur.fetchone.return_value = (0,)  # not a skill-corpus row either
         self.assertIn("Memory not found", _update(p, memory_id=MID, tags=["ops"]))
         self.assertEqual(_statements(sent, SHAPE_SQL), [])
 
 
 class TestHowTheQuestionIsAsked(unittest.TestCase):
-    def test_the_shape_is_read_after_the_update_inside_its_transaction(self):
+    def test_the_row_is_read_after_the_update_inside_its_transaction(self):
         # What is reported is what the statement left in the column, not what
         # stood there before it, and the read sees the uncommitted row.
-        p, sent, _ = _provider(shape="ARRAY")
+        p, sent, _ = _provider(stored=["ops"])
         _update(p, memory_id=MID, tags=["ops"])
         kinds = [sql.split()[0].upper() if sql != "COMMIT" else "COMMIT" for sql, _ in sent]
         self.assertEqual(kinds, ["UPDATE", "SELECT", "COMMIT"])
 
-    def test_the_question_is_bound_to_the_same_row_as_the_update(self):
-        p, sent, _ = _provider(shape="ARRAY")
+    def test_the_read_is_bound_to_the_same_row_as_the_update(self):
+        p, sent, _ = _provider(stored=["ops"])
         _update(p, memory_id=MID, tags=["ops"])
         asked_sql, asked_binds = _statements(sent, SHAPE_SQL)[0]
         self.assertIn(f"FROM {TABLE}", asked_sql)
@@ -238,44 +271,78 @@ class TestHowTheQuestionIsAsked(unittest.TestCase):
         self.assertEqual(asked_binds, {"id": MID})
         self.assertNotIn("tags", asked_binds)
 
-    def test_the_question_names_the_shape_and_tells_an_empty_column_apart(self):
-        # JSON_TYPE, because the reply has to carry the name. The CASE around
-        # it keeps the two silences apart: an empty column, where the tags are
-        # applied, and a JSON null, where they are not.
-        p, sent, _ = _provider(shape="ARRAY")
+    def test_the_read_asks_for_no_json_function(self):
+        # The live run of #138 measured ORA-00904 for JSON_TYPE on the
+        # database the CI smoke job runs. Nothing here depends on a JSON
+        # function being there: the document is read and named in Python.
+        p, sent, _ = _provider(stored=["ops"])
         _update(p, memory_id=MID, tags=["ops"])
         asked_sql, _ = _statements(sent, SHAPE_SQL)[0]
-        self.assertIn("CASE WHEN metadata IS NULL THEN NULL", asked_sql)
-        self.assertIn("ELSE NVL(JSON_TYPE(metadata), 'NULL') END", asked_sql)
+        self.assertNotIn("JSON_TYPE", asked_sql.upper())
+        self.assertNotIn("IS JSON", asked_sql.upper())
+        self.assertIn("CASE WHEN metadata IS NULL THEN 1 ELSE 0 END", asked_sql)
 
-    def test_the_rowcount_of_the_update_is_read_before_the_question(self):
-        # The question is a statement of its own, and a cursor reports the
-        # rowcount of its last one. Asking first would turn every updated row
+    def test_the_rowcount_of_the_update_is_read_before_the_row(self):
+        # The read is a statement of its own, and a cursor reports the
+        # rowcount of its last one. Reading first would turn every updated row
         # into a row that was not found.
-        p, sent, _ = _provider(shape="OBJECT")
+        p, sent, _ = _provider(stored={"kind": "tool"})
         reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
         self.assertEqual(reply["result"], "updated")
         self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
 
     def test_a_server_that_cannot_answer_leaves_the_reply_as_it_was(self):
-        # The check is advisory: an older server, or a column that is not
-        # JSON, must not turn a stored update into an error.
-        p, sent, _ = _provider(shape="ARRAY", refuse_shape_read=True)
+        # The check is advisory: a server that refuses the read must not turn
+        # a stored update into an error.
+        p, sent, _ = _provider(stored=["ops"], refuse_shape_read=True)
         reply = json.loads(_update(p, memory_id=MID, content=TEXT, tags=["ops"]))
         self.assertEqual(reply["result"], "updated")
         self.assertEqual(reply["tags"], ["ops"])
         self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
 
+    def test_a_value_the_provider_cannot_name_claims_nothing_and_refuses_nothing(self):
+        # Neither a document it can name nor a reason to refuse: the reply is
+        # the one the rowcount earns, as it was before this change.
+        p, _, _ = _provider(stored=object())
+        reply = json.loads(_update(p, memory_id=MID, tags=["ops"]))
+        self.assertEqual(reply["result"], "updated")
+
     def test_the_upsert_of_oracle_add_asks_nothing(self):
         # oracle_add under an existing id updates the row too. Its reply is
         # not this issue's, and it spends no statement on the question.
-        p, sent, _ = _provider(shape="ARRAY")
+        p, sent, _ = _provider(stored=["ops"])
         p._similar_rows = MagicMock(return_value=[])
         with _identity():
             reply = json.loads(p.handle_tool_call(
                 "oracle_add", {"memory_id": MID, "content": TEXT, "tags": ["ops"]}))
         self.assertTrue(reply["upserted"])
         self.assertEqual(_statements(sent, SHAPE_SQL), [])
+
+
+class TestTheShapeNames(unittest.TestCase):
+    """_metadata_shape_name on its own: what each value is called."""
+
+    def test_every_json_type_has_a_name(self):
+        name = oracle_plugin._metadata_shape_name
+        self.assertEqual(name({"a": 1}), "OBJECT")
+        self.assertEqual(name([1, 2]), "ARRAY")
+        self.assertEqual(name("text"), "STRING")
+        self.assertEqual(name(7), "NUMBER")
+        self.assertEqual(name(7.5), "NUMBER")
+        self.assertEqual(name(True), "BOOLEAN")  # before NUMBER: True is an int
+        self.assertEqual(name(False), "BOOLEAN")
+        self.assertEqual(name(None), "NULL")
+
+    def test_text_and_lobs_are_decoded_first(self):
+        name = oracle_plugin._metadata_shape_name
+        lob = MagicMock()
+        lob.read.return_value = '{"kind": "tool"}'
+        self.assertEqual(name(lob), "OBJECT")
+        self.assertEqual(name(b'["ops"]'), "ARRAY")
+        self.assertEqual(name('{"kind": "tool"}'), "OBJECT")
+
+    def test_a_value_it_cannot_name_is_not_named(self):
+        self.assertEqual(oracle_plugin._metadata_shape_name(object()), "")
 
 
 if __name__ == "__main__":

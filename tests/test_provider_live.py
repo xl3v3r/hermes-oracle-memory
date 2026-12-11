@@ -668,20 +668,22 @@ class TestProviderLive(unittest.TestCase):
         )
 
     def _metadata_document(self, provider, memory_id):
-        """What the row's metadata column holds, as the server describes it:
-        (JSON_TYPE, the document). JSON_TYPE answers None for a SQL NULL
-        column, which holds no document at all."""
+        """What the row's metadata column holds: (whether the column is
+        empty, the document). JSON_SERIALIZE and nothing else -- the live run
+        of #138 measured that JSON_TYPE is not a SQL function on this
+        database (ORA-00904), so what the document is is decided here, from
+        the document."""
         id_sql, binds = provider._id_match(memory_id)
         with provider._pool.acquire() as conn, conn.cursor() as cur:
             cur.execute(
-                f"SELECT JSON_TYPE(metadata), JSON_SERIALIZE(metadata) "  # nosec B608
-                f"FROM {provider._table} WHERE {id_sql}",
+                f"SELECT CASE WHEN metadata IS NULL THEN 1 ELSE 0 END, "  # nosec B608
+                f"JSON_SERIALIZE(metadata) FROM {provider._table} WHERE {id_sql}",
                 binds,
             )
             rows = cur.fetchall()
         self.assertEqual(len(rows), 1, (memory_id, rows))
-        shape, document = rows[0]
-        return (str(shape) if shape is not None else None), json.loads(str(document))
+        empty, document = rows[0]
+        return bool(empty), (None if empty else json.loads(str(document)))
 
     def _row_content(self, provider, memory_id):
         id_sql, binds = provider._id_match(memory_id)
@@ -723,34 +725,37 @@ class TestProviderLive(unittest.TestCase):
         plugin = common.load_plugin()
         measured = {}
         shapes = (
-            ("an array", ["ops", marker]),
-            ("a string scalar", f"relay-{marker}"),
-            ("a number scalar", 17),
-            ("a JSON null", None),
-            ("an object", {"kind": "tool", "tags": ["ops"]}),
+            ("an array", ["ops", marker], "ARRAY"),
+            ("a string scalar", f"relay-{marker}", "STRING"),
+            ("a number scalar", 17, "NUMBER"),
+            ("a JSON null", None, "NULL"),
+            ("an object", {"kind": "tool", "tags": ["ops"]}, "OBJECT"),
         )
         with patch.object(plugin, "get_secret", _env_secret):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
-                for name, written in shapes:
+                for name, written, shape in shapes:
                     with self.subTest(metadata=name):
-                        control = isinstance(written, dict)
+                        control = shape == "OBJECT"
                         first = f"The harbor relay {marker} keeps {name} where its metadata belongs."
                         second = f"The harbor relay {marker} was given new text with {name} in its metadata."
                         added = json.loads(provider.handle_tool_call("oracle_add", {"content": first}))
                         mid = added.get("memory_id")
                         self.assertTrue(mid, added)
                         self._legacy_row(provider, mid, json.dumps(written))
-                        shape, document = self._metadata_document(provider, mid)
+                        empty, document = self._metadata_document(provider, mid)
+                        # The row really holds that document, and the column
+                        # is not simply empty -- a JSON null is not SQL NULL.
+                        self.assertFalse(empty)
                         self.assertEqual(document, written)
 
                         tags_only = provider.handle_tool_call(
                             "oracle_update", {"memory_id": mid, "tags": ["ops", "relay"]})
                         with_content = provider.handle_tool_call(
                             "oracle_update", {"memory_id": mid, "content": second, "tags": ["ops", "relay"]})
-                        after_shape, after = self._metadata_document(provider, mid)
+                        after_empty, after = self._metadata_document(provider, mid)
 
                         if control:
                             # The control: an object takes the tags, both
@@ -759,11 +764,10 @@ class TestProviderLive(unittest.TestCase):
                                 self.assertEqual(json.loads(reply).get("result"), "updated", reply)
                                 self.assertEqual(json.loads(reply).get("tags"), ["ops", "relay"], reply)
                             self.assertEqual(after.get("tags"), ["ops", "relay"])
-                            self.assertEqual(after_shape, shape)
                             measured[name] = "tags applied and reported"
                         else:
                             # Neither call claims the tags, and both name the
-                            # shape the server named.
+                            # shape the row holds.
                             for reply in (tags_only, with_content):
                                 self.assertNotIn('"result": "updated"', reply)
                                 self.assertIn("tags not applied", reply)
@@ -771,8 +775,8 @@ class TestProviderLive(unittest.TestCase):
                             # The document is untouched: no tags, nothing
                             # replaced, the shape it had.
                             self.assertEqual(after, written)
-                            self.assertEqual(after_shape, shape)
                             measured[name] = f"{shape}: not applied, not claimed, document unchanged"
+                        self.assertFalse(after_empty)
                         # Content that was stored stays stored, refused claim
                         # or not: that is the half of the call that worked.
                         self.assertEqual(self._row_content(provider, mid), second)

@@ -2060,14 +2060,47 @@ _SKILL_ROW_READONLY = (
 )
 
 
-_METADATA_SHAPE_CASE = (
-    # #138: what the metadata column holds, named for the reply -- the type
-    # of the document, and SQL NULL for an empty column, which COALESCE makes
-    # an object. The NVL is for a JSON null, the one document a server may
-    # describe by saying nothing. See
-    # OracleMemoryProvider._non_object_metadata.
-    "CASE WHEN metadata IS NULL THEN NULL ELSE NVL(JSON_TYPE(metadata), 'NULL') END"
+_METADATA_SHAPE_SQL = "metadata, CASE WHEN metadata IS NULL THEN 1 ELSE 0 END"
+# The JSON types a decoded metadata value can have, bool before int because
+# True is an int. A document that is not one of these is named by nothing and
+# claims nothing (see _metadata_shape_name).
+_JSON_SHAPE_NAMES: tuple[tuple[type, str], ...] = (
+    (bool, "BOOLEAN"), (dict, "OBJECT"), (list, "ARRAY"), (str, "STRING"),
+    (int, "NUMBER"), (float, "NUMBER"),
 )
+
+
+def _metadata_shape_name(value: Any) -> str:
+    """The JSON type of a metadata value the driver handed back (#138):
+    "OBJECT" for the document a tag update is applied to, the type name for
+    every other, and "" for a value this cannot name.
+
+    The value is decoded the way _metadata_dict decodes one, because the same
+    column reaches this provider as a decoded object (a JSON column on the
+    thin driver), as text, or as a LOB. A str is a document when it parses as
+    one and a JSON string otherwise, which is the one place the two
+    conventions disagree: a driver that decodes gives the string itself, and
+    one that does not gives it quoted.
+
+    None is a JSON null here. The caller tells it from an empty column, which
+    this function never sees: an empty column takes the tags (COALESCE makes
+    it an object) and is no refusal.
+    """
+    if hasattr(value, "read"):
+        value = value.read()
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            return "STRING"
+    if value is None:
+        return "NULL"
+    for kind, name in _JSON_SHAPE_NAMES:
+        if isinstance(value, kind):
+            return name
+    return ""
 
 
 def _metadata_shape_refusal(mid: str, shape: str, *, content_stored: bool) -> str:
@@ -7054,32 +7087,32 @@ class OracleMemoryProvider(MemoryProvider):
         nothing, raises nothing and still reports the row as changed. So the
         column is read back, and what it says decides what the caller is told.
 
-        Both of the questions the issue offers would answer it; this one asks
-        JSON_TYPE, because the reply has to name the shape it will not claim
-        tags for, and JSON_TYPE returns that name where `IS JSON OBJECT` would
-        only answer yes or no and leave a second statement to ask what the
-        document is. What the predicate is better at -- a JSON null, whose
-        type name is the one a server may answer with silence -- the CASE
-        around the call does instead: a document that is there and names no
-        type is a JSON null, and no object either way.
-
-        A SQL NULL column is no shape and no refusal: COALESCE turns it into
-        an empty object and the tags are applied there, so the CASE answers
-        NULL for it and this returns None.
+        The row is read, not interrogated: neither of the questions the issue
+        offers is asked in SQL, because the document itself answers both and
+        the functions that would ask are not on every server this provider is
+        pointed at -- JSON_TYPE is not a SQL function on the database the CI
+        smoke job runs, which answers ORA-00904 for it. The column already
+        reaches this provider as a value it can read (_metadata_dict reads one
+        on every search), so the shape is named from that value, and the
+        second column -- plain SQL -- tells a JSON null (no tags, a refusal)
+        from an empty column (COALESCE makes it an object, and the tags are
+        applied there).
 
         Advisory, like every other read this provider makes on the side: a
-        server that cannot answer (an older one, a column that is not JSON)
-        leaves the caller exactly where this change found it -- told what the
-        rowcount said -- rather than turning a stored update into an error.
+        server that cannot answer leaves the caller exactly where this change
+        found it -- told what the rowcount said -- rather than turning a
+        stored update into an error.
         """
         try:
             cur.execute(
-                f"SELECT {_METADATA_SHAPE_CASE} FROM {self._table} "  # nosec B608
+                f"SELECT {_METADATA_SHAPE_SQL} FROM {self._table} "  # nosec B608
                 f"WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'",
                 dict(id_binds),
             )
             for row in cur.fetchall():
-                shape = str(row[0]).strip().upper() if row and row[0] is not None else ""
+                if not row or len(row) < 2 or row[1]:  # an empty column takes the tags
+                    continue
+                shape = _metadata_shape_name(row[0])
                 if shape and shape != "OBJECT":
                     return shape
         except Exception as e:
