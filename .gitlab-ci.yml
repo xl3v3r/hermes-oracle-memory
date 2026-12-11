@@ -5,28 +5,20 @@ stages:
   - test
 
 variables:
-  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  # Keep the pip cache OUTSIDE the checkout: tests/test_sterile.py scans the
+  # working tree and flags cached package metadata (wheel bodies contain
+  # maintainer emails) as site-specific shapes. An in-tree cache caused 17
+  # false positives; the previous hotfix (rm -rf .cache/ before install)
+  # could not work because pip install repopulates the cache afterwards.
+  PIP_CACHE_DIR: "/tmp/pip-cache"
 
-# Cache pip packages between builds
-.cache:
-  before_script:
-    - mkdir -p $PIP_CACHE_DIR
-  cache:
-    key: ${CI_COMMIT_REF_SLUG}
-    paths:
-      - $PIP_CACHE_DIR/
-    policy: pull-push
-
-# Test job - runs pytest matrix
 test:pytest:
-  extends: .cache
   stage: test
   image: python:3.11-slim
   script:
-    - rm -rf .cache/  # Clean pip cache before tests to avoid sterile tree false positives
     - pip install --upgrade pip
     - pip install -e .[dev]
-    - pytest tests/ -v --tb=short
+    - pytest tests/ -v --tb=short --junitxml=junit.xml
   artifacts:
     reports:
       junit: junit.xml
@@ -36,9 +28,7 @@ test:pytest:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Lint job - runs code quality checks
 lint:black:
-  extends: .cache
   stage: test
   image: python:3.11-slim
   script:
@@ -50,7 +40,6 @@ lint:black:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 lint:ruff:
-  extends: .cache
   stage: test
   image: python:3.11-slim
   script:
