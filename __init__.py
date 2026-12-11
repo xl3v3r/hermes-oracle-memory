@@ -41,7 +41,7 @@ except ImportError:  # older Hermes
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.1.305"
+__version__ = "1.1.306"
 
 VECTOR_INDEX_DDL = (
     "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
@@ -4397,6 +4397,30 @@ class OracleMemoryProvider(MemoryProvider):
         password = pwd_val if isinstance(pwd_val, str) else ""
         dsn_val = get_secret("OCI_DB_DSN")
         self._dsn = dsn_val if isinstance(dsn_val, str) else ""
+        
+        # #129: Warn about credential precedence when .env may have stale values
+        # The container runtime env wins because dotenv loads with override=False.
+        # If someone tests ".env credentials" directly, they'll hit ORA-01017.
+        hermes_home_path = _hermes_home_path(kwargs.get("hermes_home"))
+        env_file = hermes_home_path / ".env" if isinstance(hermes_home_path, Path) else Path(str(hermes_home_path)) / ".env"
+        if env_file.exists():
+            # Check if OCI_DB_* keys exist in .env (we can't easily compare values here
+            # without reading the file, but we can warn that divergence is possible)
+            try:
+                with open(env_file, "r") as f:
+                    content = f.read()
+                    has_oci_in_env = any(k in content for k in ["OCI_DB_USER", "OCI_DB_PASSWORD", "OCI_DB_DSN"])
+                    if has_oci_in_env and logger.isEnabledFor(logging.INFO):
+                        logger.info(
+                            "Oracle memory: OCI_DB_* credentials found in %s. Note: container runtime env "
+                            "takes precedence (dotenv override=False). Testing .env credentials directly may "
+                            "fail with ORA-01017 if they diverge. Run scripts/check_credential_divergence.py "
+                            "to diagnose.",
+                            env_file
+                        )
+            except Exception:
+                pass  # Don't fail initialization over a diagnostic check
+        
         if self._dsn:
             # Auto-normalize _high service tier to _low for conservative pool and serial query safety
             self._dsn = _re.sub(r"([a-zA-Z0-9_]+)_high\b", r"\1_low", self._dsn, flags=_re.IGNORECASE)
