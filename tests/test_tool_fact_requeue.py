@@ -29,8 +29,8 @@ of promising a re-queue that never comes.
 
 These tests cover: what each write path stores, that the host is get_host_id()
 and nothing else, the update path (both NULL-embedding routes, the embedding
-route with and without tags, and a tags-only update), what happens when a row's
-existing metadata refuses the stamp, the wording of every line that reports a
+route with and without tags, and a tags-only update), what happens when the
+statement that carries the stamp fails, the wording of every line that reports a
 row left without an embedding, the claim by the same host's next start, the
 non-claim by another host and by a host-less legacy row, and that the new key
 changes nothing for the readers and filters of metadata. Fully mocked; no
@@ -72,12 +72,12 @@ FATE = oracle_plugin._NULL_EMBEDDING_FATE
 # the scan is given, never written out: a sentence that quotes a number the
 # code no longer uses is the half-truth design D is about.
 LIMIT = oracle_plugin._BACKFILL_STARTUP_LIMIT
-# The driver's refusal of the statement that carries the host stamp, as a row
-# whose metadata is not a JSON object (an array, a scalar, a JSON null)
-# refuses JSON_TRANSFORM's SET. The text is a stand-in on purpose: which ORA
-# code Oracle raises there cannot be pinned without a live database, so the
-# provider branches on no code and this test asserts no code either.
-STAMP_REFUSED = "the metadata column is not a JSON object; JSON_TRANSFORM refused the SET"
+# The driver's refusal of the statement that carries the host stamp. The text
+# is a stand-in on purpose: the provider branches on no error code, and the
+# live suite measured that the shape this was first written for -- a metadata
+# column holding an array or a scalar -- is not refused at all on the database
+# the CI smoke job runs. So this stands for any failure of that statement.
+STAMP_REFUSED = "the statement that carries the host stamp failed"
 # A refusal that is not about the metadata at all: it fails the retry too.
 ROW_REFUSED = "ORA-00060: deadlock detected while waiting for resource"
 # The promises master made, in the code and in the two documents. None may
@@ -238,14 +238,14 @@ def _refuse(cur, marker, error):
 
 
 def _refuse_the_stamp(cur, error=STAMP_REFUSED):
-    """Only the statement that stamps the host fails -- what a row whose
-    metadata is not a JSON object does to it."""
+    """Only the statement that carries the host stamp fails; the one without
+    it goes through -- whatever the server's reason was."""
     _refuse(cur, "$.host", error)
 
 
 def _refuse_every_content_update(cur, error=ROW_REFUSED):
     """Every statement that stores the new content without an embedding fails,
-    stamped or not: a refusal the stamp is not to blame for."""
+    stamped or not: a failure the stamp is not to blame for."""
     _refuse(cur, "embedding = NULL", error)
 
 
@@ -459,13 +459,18 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
 
 
 class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
-    """A row whose metadata is not a JSON object -- an array, a scalar or a
-    JSON null, written by something that is not this provider -- can make the
-    JSON_TRANSFORM the stamp rides on refuse the whole UPDATE, and the new
+    """The stamp rides on a JSON_TRANSFORM, and a server may refuse that
+    statement where it would have taken the one without it. Then the new
     content would not land. The content matters more than the claim: both
-    NULL-embedding routes answer a refusal by running the statement this
+    NULL-embedding routes answer a failure by running the statement this
     change replaced (the caller's tags, no host), so the text is stored and
-    the row stays host-less exactly as it was before the stamp existed."""
+    the row stays host-less exactly as it was before the stamp existed.
+
+    No error code is named here, and none is assumed: the driver is made to
+    fail that one statement. Which failures a real server has there is
+    measured by tests/test_provider_live.py -- on the database the CI smoke
+    job runs, a metadata column that is not a JSON object, the shape this
+    retry was first written for, is not refused at all."""
 
     def _update(self, p, cur, args):
         with _identity():
@@ -560,12 +565,15 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
 
     def test_the_warning_names_the_failure_and_not_a_cause_it_cannot_know(self):
         # Every failure of the stamped statement reaches this line, and the
-        # code learns only that it failed: a deadlock on the row is as much a
-        # reason as a metadata column that is not a JSON object. So the line
-        # states what failed and hands the database's own error on, instead of
-        # naming a cause. It is also the only record that this row, which the
-        # caller is told was updated, now carries no host -- so it carries the
-        # fate of a host-less row with it, once, whichever route stored it.
+        # code learns only that it failed: a deadlock on the row, a lock
+        # timeout, a server that refuses the SET. Naming one of them would be
+        # a guess -- the live suite measured that the cause this was first
+        # written for, a metadata column that is not a JSON object, raises
+        # nothing at all. So the line states what failed and hands the
+        # database's own error on. It is also the only record that this row,
+        # which the caller is told was updated, now carries no host -- so it
+        # carries the fate of a host-less row with it, once, whichever route
+        # stored it.
         for cooldown in (True, False):
             with self.subTest(cooldown=cooldown):
                 p, _, cur = _provider()

@@ -6854,29 +6854,30 @@ class OracleMemoryProvider(MemoryProvider):
             """Store the new content with a NULL embedding, stamped when the
             stamped statement goes through.
 
-            The stamp is the one part of this statement the row's own metadata
-            can turn away: JSON_TRANSFORM works on a JSON object, and a
-            metadata column holding an array, a scalar or a JSON null -- which
-            nothing in this provider writes, but a script or an import that
-            writes the table itself can -- can make the whole UPDATE fail,
-            taking the content with it. The content is worth more than the
-            claim, so a statement that fails is sent again as the one this
-            change replaced: the caller's tags, no host. The row is then
+            The stamp rides on JSON_TRANSFORM, which works on a JSON object,
+            and the metadata column of a row this provider did not write can
+            hold an array, a scalar or a JSON null -- a script or an import
+            that writes the table itself can leave one. On the database the CI
+            smoke job runs that costs nothing: the SET is not applied, the
+            UPDATE goes through, and the row is simply left without a host.
+            tests/test_provider_live.py measures it and prints what it found.
+            Nothing here can promise that of every server and every version
+            this provider is pointed at, though, and the content is worth more
+            than the claim, so a statement that fails is sent again as the one
+            this change replaced: the caller's tags, no host. The row is then
             stored host-less, as it was before the stamp existed, and
             _NULL_EMBEDDING_FATE already says what becomes of a host-less row.
 
-            The retry is not conditioned on an error code. Which ORA number
-            Oracle raises for a refused stamp is not something this provider
-            can pin without a live database, and a guess that is wrong would
-            quietly give the guarantee away. So the second statement answers
-            every failure, and what the failure was decides what the caller
-            sees: one that persists -- the row locked, the session gone, the
-            tablespace full -- fails the second statement too and reaches the
-            caller as before, at the cost of one more statement in an already
-            failing call; one that clears between the two statements (a
-            deadlock resolved, a lock released) ends with the new content
-            stored without a host and queued for the backfill, and the warning
-            below is the only record that this row went host-less.
+            The retry is not conditioned on an error code. It answers every
+            failure of the stamped statement, and what the failure was decides
+            what the caller sees: one that persists -- the row locked, the
+            session gone, the tablespace full -- fails the second statement
+            too and reaches the caller as before, at the cost of one more
+            statement in an already failing call; one that clears between the
+            two statements (a deadlock resolved, a lock released) ends with
+            the new content stored without a host and queued for the backfill,
+            and the warning below is the only record that this row went
+            host-less.
             """
             try:
                 cur.execute(null_upd_sql(null_meta_set), null_binds())

@@ -580,31 +580,42 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
-    def test_an_update_of_a_row_whose_metadata_is_not_an_object_still_stores_the_content(self):
+    def test_an_update_of_a_row_whose_metadata_is_not_an_object_leaves_it_host_less(self):
         """#133 on a real database: the case the retry in
-        store_without_embedding exists for. A metadata column holding an array
-        or a scalar -- which nothing in this provider writes, but a script or
-        an import that writes the table itself can -- is handed the same
-        oracle_update on the same NULL-embedding route.
+        store_without_embedding was written for, measured instead of guessed.
 
-        The content lands all the same, the row is left host-less and with its
-        metadata as it was, no start claims it (the second half of
-        _NULL_EMBEDDING_FATE), and the warning is the one record that this
-        row, whose caller was told "updated", carries no host. Which ORA code
-        the stamped statement raised cannot be known without a database: it is
-        read out of that warning here and printed into the job's output, as a
-        warning, because this suite runs under `pytest -q`."""
+        A metadata column holding an array or a scalar -- which nothing in
+        this provider writes, but a script or an import that writes the table
+        itself can -- is handed the same oracle_update on the same
+        NULL-embedding route.
+
+        Oracle does not refuse the statement. JSON_TRANSFORM's SET leaves a
+        document that is not an object alone: the UPDATE goes through, the new
+        content lands, the metadata comes back unchanged, and the row carries
+        no host, so no start claims it -- the second half of
+        _NULL_EMBEDDING_FATE. There is no ORA code to pin and the retry is
+        never reached, so neither is the warning that would record a host-less
+        row. What this run measured, and on which server version, is printed
+        into the job's output as a warning, because the suite runs under
+        `pytest -q`.
+
+        The retry stays unconditional all the same: it answers any failure of
+        the stamped statement, whatever a server does there. This test is what
+        says which failures this database actually has -- none, for this shape
+        of metadata, on the version the smoke job runs."""
         from scripts import _common as common
 
         marker = uuid.uuid4().hex[:12]
         session_id = f"verify-nonobject-{marker}"
         plugin = common.load_plugin()
-        raised = {}
+        measured, version = {}, ""
         with patch.object(plugin, "get_secret", _env_secret):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
+                with provider._pool.acquire() as conn:
+                    version = str(conn.version)
                 for shape, written in (("an array", ["ops", marker]), ("a scalar", f"relay-{marker}")):
                     with self.subTest(metadata=shape):
                         first = f"The harbor relay {marker} keeps {shape} where its metadata belongs."
@@ -615,46 +626,44 @@ class TestProviderLive(unittest.TestCase):
                         self._legacy_row(provider, mid, json.dumps(written))
                         self.assertEqual(self._null_embedding_row(provider, mid)[3], written)
 
-                        # No tags: the retry then carries no metadata clause at
-                        # all, so it asks nothing of a column that is not an
-                        # object. A tags-only clause would meet the same column.
+                        # No tags: the only operation the statement carries is
+                        # the stamp, so what it does to this row is all this
+                        # test sees.
                         with self._cooldown_update(provider, plugin) as (queued, said):
                             reply = json.loads(provider.handle_tool_call(
                                 "oracle_update", {"memory_id": mid, "content": second}))
 
                         stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
-                        # The content is worth more than the claim: it landed.
+                        # The content lands, and is handed to the backfill.
                         self.assertEqual(reply.get("result"), "updated", reply)
                         self.assertEqual(content, second)
                         self.assertEqual((has_vec, model), (0, None))
                         self.assertEqual(queued, [(i, second) for i in provider._lookup_ids(mid)])
-                        # Host-less, metadata untouched, and left for the script.
+                        # The stamp is not applied and the document is not
+                        # rewritten: the row is left exactly as host-less as
+                        # it was, and no start of this host claims it.
                         self.assertIsNone(host)
                         self.assertEqual(metadata, written)
                         self.assertFalse(self._claims(provider, stored), "a host-less row was claimed")
-                        # One line says so, and it is the one this round wrote.
+                        # Not an error: no statement failed, so the retry did
+                        # not run and nothing was logged. A server that does
+                        # refuse the stamp has to be seen, so it fails here.
                         refusals = [line for line in said if line.startswith("oracle_update: ")]
                         self.assertEqual(
-                            len(refusals), 1,
-                            f"the row carries no host and {len(refusals)} lines record it: {said}")
-                        self.assertTrue(
-                            refusals[0].startswith("oracle_update: the stamped statement failed ("), refusals[0])
-                        self.assertTrue(
-                            refusals[0].endswith(
-                                f"); storing the new content without the host stamp -- {plugin._NULL_EMBEDDING_FATE}"),
-                            refusals[0])
-                        codes = sorted(set(re.findall(r"ORA-\d{5}", refusals[0])))
-                        raised[shape] = ", ".join(codes) or refusals[0]
+                            refusals, [],
+                            "the stamped statement was refused on this server; the retry stored the content")
+                        measured[shape] = "not refused (no ORA code), host not set, document unchanged"
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
                     provider.shutdown()
                     self.assertEqual(left, [])
         # Into the job's output: -q prints no stdout of a passing test, and
-        # the ORA code is this test's result, not only its assertion.
+        # what this server does with the stamp is the test's result, not only
+        # its assertion.
         warnings.warn(
-            "#133 live: the statement that stamps metadata.host was refused with "
-            + "; ".join(f"{shape}: {code}" for shape, code in sorted(raised.items())),
+            f"#133 live (Oracle {version}): the statement that stamps metadata.host over "
+            + "; ".join(f"{shape}: {found}" for shape, found in sorted(measured.items())),
             stacklevel=1,
         )
 
