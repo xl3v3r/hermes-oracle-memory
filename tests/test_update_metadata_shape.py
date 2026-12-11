@@ -35,11 +35,13 @@ answer the question leaving the caller where it found it.
 Fully mocked: no database, no real Hermes home, no network.
 """
 
+import decimal
 import json
 import os
 import sys
 import time
 import unittest
+from datetime import date, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -63,6 +65,9 @@ NOT_OBJECTS = (
     ("relay-7", "STRING"),
     (17, "NUMBER"),
     (1.5, "NUMBER"),
+    # What the thin driver hands back for a JSON number, as the live run of
+    # #138 measured: neither an int nor a float.
+    (decimal.Decimal("17"), "NUMBER"),
     (True, "BOOLEAN"),
     (None, "NULL"),  # a JSON null, not an empty column
 )
@@ -332,6 +337,19 @@ class TestTheShapeNames(unittest.TestCase):
         self.assertEqual(name(True), "BOOLEAN")  # before NUMBER: True is an int
         self.assertEqual(name(False), "BOOLEAN")
         self.assertEqual(name(None), "NULL")
+
+    def test_a_number_the_driver_decoded_is_a_number(self):
+        # The live run of #138 measured it: a JSON number comes back from the
+        # thin driver as a Decimal, which is neither an int nor a float, and
+        # a row holding one was reported as updated until this was named.
+        self.assertEqual(oracle_plugin._metadata_shape_name(decimal.Decimal("17")), "NUMBER")
+        self.assertEqual(oracle_plugin._metadata_shape_name(decimal.Decimal("1.5")), "NUMBER")
+
+    def test_the_date_types_of_a_json_document_have_names_too(self):
+        # datetime before date: a datetime is a date.
+        self.assertEqual(
+            oracle_plugin._metadata_shape_name(datetime(2026, 12, 11, 2, 0)), "TIMESTAMP")
+        self.assertEqual(oracle_plugin._metadata_shape_name(date(2026, 12, 11)), "DATE")
 
     def test_text_and_lobs_are_decoded_first(self):
         name = oracle_plugin._metadata_shape_name

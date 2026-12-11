@@ -2061,12 +2061,14 @@ _SKILL_ROW_READONLY = (
 
 
 _METADATA_SHAPE_SQL = "metadata, CASE WHEN metadata IS NULL THEN 1 ELSE 0 END"
-# The JSON types a decoded metadata value can have, bool before int because
-# True is an int. A document that is not one of these is named by nothing and
-# claims nothing (see _metadata_shape_name).
-_JSON_SHAPE_NAMES: tuple[tuple[type, str], ...] = (
+# The JSON types a decoded metadata value can have. bool before NUMBER
+# because True is an int, Decimal inside it because the driver hands a JSON
+# number back as one (the live run of #138 measured that), and datetime
+# before date because a datetime is a date. A value that is none of these is
+# named by nothing and claims nothing (see _metadata_shape_name).
+_JSON_SHAPE_NAMES: tuple[tuple[Any, str], ...] = (
     (bool, "BOOLEAN"), (dict, "OBJECT"), (list, "ARRAY"), (str, "STRING"),
-    (int, "NUMBER"), (float, "NUMBER"),
+    ((int, float, decimal.Decimal), "NUMBER"), (datetime, "TIMESTAMP"), (date, "DATE"),
 )
 
 
