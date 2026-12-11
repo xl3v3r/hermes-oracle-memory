@@ -60,7 +60,7 @@ _DEFAULT_TABLE = "HERMES_AGENT_MEMORY"
 _DEFAULT_BATCH = 500
 _DEFAULT_TOL = 0.01
 _DEFAULT_WORKERS = 3
-_MAX_CONTENT = 4000  # the plugin embeds (content or "")[:4000]
+_MAX_CONTENT = 1200  # matches provider _EMBED_TEXT_CHARS in __init__.py:1153
 _PGA_ERR = "ORA-04036"
 
 
@@ -133,7 +133,7 @@ def assert_no_px(cur: Any) -> None:
 
 
 def content_expr(alias: str) -> str:
-    # exactly what the plugin embeds: (content or "")[:4000]
+    # matches provider _EMBED_TEXT_CHARS in __init__.py:1153
     return f"DBMS_LOB.SUBSTR({alias}.content,{_MAX_CONTENT},1)"
 
 

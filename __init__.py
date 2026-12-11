@@ -41,7 +41,7 @@ except ImportError:  # older Hermes
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.1.305"
+__version__ = "1.1.306"
 
 VECTOR_INDEX_DDL = (
     "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
@@ -1149,8 +1149,10 @@ def _env_number(
 # under the host's external-prefetch budget (agent/memory_manager.py: 8 s).
 _PREFETCH_WAIT_SECS = _env_number("HERMES_ORACLE_PREFETCH_WAIT", 3.0, lo=0.1, hi=7.0)
 _EMBED_DIM = 768
-# How much of a row's text goes to the embedding model.
-_EMBED_TEXT_CHARS = 1200
+# How much of a row's text goes to the embedding model. Configurable via
+# HERMES_ORACLE_EMBED_TEXT_CHARS; defaults to 1200 (conservative for dense text).
+# See __init__.py:1153 and handoff:hermes-oracle-memory:embedding-window-gitlab.
+_EMBED_TEXT_CHARS = int(_env_number("HERMES_ORACLE_EMBED_TEXT_CHARS", 1200, lo=100, hi=8000))
 _EMBED_CACHE_MAX = 256
 _EMBED_BATCH = 32
 # Roughly how many words fit in one embedding window, for the oracle_chunk

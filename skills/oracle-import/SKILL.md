@@ -1,7 +1,7 @@
 ---
 name: oracle-import
 description: Use when importing chat archives into Oracle memory.
-version: 1.1.305
+version: 1.1.306
 author: Hermes Community
 metadata:
   hermes:
