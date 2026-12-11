@@ -60,7 +60,21 @@ _DEFAULT_TABLE = "HERMES_AGENT_MEMORY"
 _DEFAULT_BATCH = 500
 _DEFAULT_TOL = 0.01
 _DEFAULT_WORKERS = 3
-_MAX_CONTENT = int(os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "1200"))  # match plugin embedding window
+def _embed_window_chars() -> int:
+    """The provider's embedding window, read the way the provider reads it:
+    HERMES_ORACLE_EMBED_TEXT_CHARS, an invalid value falls back to the default,
+    and an explicit value is clamped to the provider's bounds (100-8000). The
+    script and the provider must never disagree about how many characters a
+    vector covers."""
+    raw = os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "")
+    try:
+        value = int(raw) if raw.strip() else 1200
+    except ValueError:
+        value = 1200
+    return max(100, min(8000, value))
+
+
+_MAX_CONTENT = _embed_window_chars()  # match plugin embedding window (same env var, same bounds)
 _PGA_ERR = "ORA-04036"
 
 
