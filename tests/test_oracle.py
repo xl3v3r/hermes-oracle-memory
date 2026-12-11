@@ -4,12 +4,13 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 
 def _subprocess_run(cmd, **kwargs):
     return subprocess.run(cmd, check=False, **kwargs)
+
 
 root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
@@ -42,7 +43,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         # Weighted term selection (the first eight words); rrf's stop-word-
         # aware selection is covered in tests/test_fusion.py.
-        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
+        provider._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True), ranking="weighted"
+        )
 
         # No usable term (None, empty, punctuation, short words): no text leg.
         # tests/test_fusion.py covers what the callers do with that.
@@ -53,10 +56,16 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual(provider._contains_query("test query"), "{test} ACCUM {query}")
 
         # Test hyphen
-        self.assertEqual(provider._contains_query("top-secret info"), "{top} ACCUM {secret} ACCUM {info}")
+        self.assertEqual(
+            provider._contains_query("top-secret info"),
+            "{top} ACCUM {secret} ACCUM {info}",
+        )
 
         # Test punctuation
-        self.assertEqual(provider._contains_query("hello, world! how's it going?"), "{hello} ACCUM {world} ACCUM {how} ACCUM {going}")
+        self.assertEqual(
+            provider._contains_query("hello, world! how's it going?"),
+            "{hello} ACCUM {world} ACCUM {how} ACCUM {going}",
+        )
 
         # Test max tokens
         long_query = "one two three four five six seven eight nine ten"
@@ -67,7 +76,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         # Under rrf "not" and "and" are stop words and never reach CONTAINS;
         # this checks the wrapping under the weighted selection.
-        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
+        provider._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True), ranking="weighted"
+        )
 
         # Test queries with reserved words: not, and, or, accum, minus, within
         # Note: 'or' has length 2, so it is filtered out by the len(t) > 2 length check
@@ -87,7 +98,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual(provider._contains_query("or"), "")
 
         # Test phrase containing 'or' alongside longer terms
-        self.assertEqual(provider._contains_query("gold or silver"), "{gold} ACCUM {silver}")
+        self.assertEqual(
+            provider._contains_query("gold or silver"), "{gold} ACCUM {silver}"
+        )
 
         # Test uppercase reserved words are wrapped
         self.assertEqual(
@@ -101,12 +114,16 @@ class TestOraclePlugin(unittest.TestCase):
         mock_get_secret = MagicMock()
         with patch.object(oracle_plugin, "get_secret", mock_get_secret):
             # Should not raise TypeError: expected string or bytes-like object, got 'MagicMock'
-            provider.initialize(MagicMock(), agent_identity=MagicMock(), agent_context=MagicMock())
+            provider.initialize(
+                MagicMock(), agent_identity=MagicMock(), agent_context=MagicMock()
+            )
             self.assertEqual(provider._table, "hermes_agent_memory")
             self.assertEqual(provider._session_id, "")
             self.assertEqual(provider._agent_id, "hermes")
             self.assertEqual(provider._agent_context, "primary")
-            self.assertEqual(provider._init_error, "OCI_DB_PASSWORD or OCI_DB_DSN missing")
+            self.assertEqual(
+                provider._init_error, "OCI_DB_PASSWORD or OCI_DB_DSN missing"
+            )
 
     def test_is_available_handles_magicmock(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -116,8 +133,10 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_unavailable_reason_handles_magicmock(self):
         provider = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", return_value=MagicMock()), \
-             patch.dict(sys.modules, {"oracledb": MagicMock()}):
+        with (
+            patch.object(oracle_plugin, "get_secret", return_value=MagicMock()),
+            patch.dict(sys.modules, {"oracledb": MagicMock()}),
+        ):
             reason = provider.unavailable_reason()
             self.assertIn("missing env", reason)
 
@@ -142,7 +161,9 @@ class TestOraclePlugin(unittest.TestCase):
     def test_is_available_missing_secrets(self):
         provider = oracle_plugin.OracleMemoryProvider()
         with patch.dict(sys.modules, {"oracledb": MagicMock()}):
-            with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, *args: None):
+            with patch.object(
+                oracle_plugin, "get_secret", side_effect=lambda k, *args: None
+            ):
                 self.assertFalse(provider.is_available())
 
     def test_is_available_some_missing_secrets(self):
@@ -153,7 +174,9 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_DSN": "dsn",
         }
         with patch.dict(sys.modules, {"oracledb": MagicMock()}):
-            with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)):
+            with patch.object(
+                oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)
+            ):
                 self.assertFalse(provider.is_available())
 
     def test_is_available_all_present(self):
@@ -164,7 +187,9 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_DSN": "dsn",
         }
         with patch.dict(sys.modules, {"oracledb": MagicMock()}):
-            with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)):
+            with patch.object(
+                oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)
+            ):
                 self.assertTrue(provider.is_available())
 
     def test_embed_openrouter_removed(self):
@@ -220,7 +245,12 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
         mock_cur.fetchall.return_value = [(0, first), (1, second)]
 
-        result = [v for v, _m in provider._embed_many_tagged(["duplicate", "duplicate", "unique"])]
+        result = [
+            v
+            for v, _m in provider._embed_many_tagged(
+                ["duplicate", "duplicate", "unique"]
+            )
+        ]
 
         self.assertEqual(result, [first, first, second])
         self.assertEqual(mock_cur.execute.call_count, 1)
@@ -232,7 +262,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
         # A real model failure surfaces as a server ORA- error.
-        provider._pool.acquire.side_effect = Exception("ORA-40284: model does not exist")
+        provider._pool.acquire.side_effect = Exception(
+            "ORA-40284: model does not exist"
+        )
 
         with self.assertRaises(RuntimeError):
             provider._embed_many_tagged(["first"])
@@ -266,20 +298,29 @@ class TestOraclePlugin(unittest.TestCase):
         bad, good = MagicMock(name="bad"), MagicMock(name="good")
         provider._pool.acquire.side_effect = [bad, good]
         provider._execute_hybrid_search = MagicMock(
-            side_effect=[RuntimeError("In-database ONNX hybrid search failed (ORA-01002: fetch out of sequence)"), []]
+            side_effect=[
+                RuntimeError(
+                    "In-database ONNX hybrid search failed (ORA-01002: fetch out of sequence)"
+                ),
+                [],
+            ]
         )
         provider._apply_weights = MagicMock(side_effect=lambda rows, cur=None: rows)
 
         self.assertEqual(provider._search("q"), [])
         self.assertEqual(provider._execute_hybrid_search.call_count, 2)
-        provider._pool.drop.assert_called_once_with(bad)   # poisoned session never reused
-        good.close.assert_called_once()                    # healthy one returned to pool
+        provider._pool.drop.assert_called_once_with(
+            bad
+        )  # poisoned session never reused
+        good.close.assert_called_once()  # healthy one returned to pool
 
     def test_search_does_not_retry_timeouts(self):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
-        provider._execute_hybrid_search = MagicMock(side_effect=TimeoutError("oracle_search query timed out after 13s"))
+        provider._execute_hybrid_search = MagicMock(
+            side_effect=TimeoutError("oracle_search query timed out after 13s")
+        )
         with self.assertRaises(TimeoutError):
             provider._search("q")
         self.assertEqual(provider._execute_hybrid_search.call_count, 1)
@@ -302,8 +343,14 @@ class TestOraclePlugin(unittest.TestCase):
             self.assertEqual(provider._execute_hybrid_search.call_count, 1, msg)
 
     def test_reinitialize_after_busy_shutdown_rearms_provider(self):
-        secrets = {"OCI_DB_USER": "TESTUSER", "OCI_DB_PASSWORD": "TESTPASSWORD", "OCI_DB_DSN": "db_low"}
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)):
+        secrets = {
+            "OCI_DB_USER": "TESTUSER",
+            "OCI_DB_PASSWORD": "TESTPASSWORD",
+            "OCI_DB_DSN": "db_low",
+        }
+        with patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)
+        ):
             with patch("oracledb.SessionPool") as mock_session_pool:
                 provider = oracle_plugin.OracleMemoryProvider()
                 provider._verify_schema = MagicMock()
@@ -334,7 +381,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
-        provider._execute_hybrid_search = MagicMock(side_effect=[Exception("ORA-01002: fetch out of sequence"), []])
+        provider._execute_hybrid_search = MagicMock(
+            side_effect=[Exception("ORA-01002: fetch out of sequence"), []]
+        )
         self.assertEqual(provider._search("q"), [])
         self.assertEqual(provider._execute_hybrid_search.call_count, 2)
 
@@ -342,7 +391,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
-        provider._embed = MagicMock(side_effect=AssertionError("unexpected client embedding"))
+        provider._embed = MagicMock(
+            side_effect=AssertionError("unexpected client embedding")
+        )
         provider._execute_hybrid_search = MagicMock(return_value=[])
 
         self.assertEqual(provider._search("known query"), [])
@@ -354,7 +405,11 @@ class TestOraclePlugin(unittest.TestCase):
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
-        row = {"memory_id": "m1", "score": 1.0, "content": "a single durable fact about the setup"}
+        row = {
+            "memory_id": "m1",
+            "score": 1.0,
+            "content": "a single durable fact about the setup",
+        }
         provider._execute_hybrid_search = MagicMock(return_value=[dict(row)])
         provider._rerank = MagicMock(side_effect=AssertionError("unexpected rerank"))
 
@@ -376,14 +431,18 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         # The fallback keeps the vector score as it is under weighted; the
         # rrf score of a one-leg row is covered in tests/test_fusion.py.
-        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
+        provider._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True), ranking="weighted"
+        )
 
         mock_cur = MagicMock()
         mock_cur.arraysize = 64
         mock_cur.prefetchrows = 64
 
         # Simulate Oracle Text error on hybrid query, but success on pure vector fallback
-        hybrid_err = Exception("ORA-29902: error in executing ODCIIndexStart() routine (DRG-50901: text query parser syntax error)")
+        hybrid_err = Exception(
+            "ORA-29902: error in executing ODCIIndexStart() routine (DRG-50901: text query parser syntax error)"
+        )
         vector_fallback_rows = [
             ("m1", "s1", "a1", "user", "vector fallback content", "memory", 0.0, 0.2)
         ]
@@ -410,7 +469,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual(results[0]["content"], "vector fallback content")
         self.assertAlmostEqual(results[0]["score"], 0.7 * (1.0 - 0.2), places=4)
 
-    def test_execute_hybrid_search_oracle_text_error_variations_do_not_mark_onnx_failed(self):
+    def test_execute_hybrid_search_oracle_text_error_variations_do_not_mark_onnx_failed(
+        self,
+    ):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
@@ -456,9 +517,21 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
         mock_cur = MagicMock()
-        mock_cur.execute.side_effect = [Exception("ORA-40284: model does not exist"), None]
+        mock_cur.execute.side_effect = [
+            Exception("ORA-40284: model does not exist"),
+            None,
+        ]
         mock_cur.fetchall.return_value = [
-            ("m_text", "s1", "a1", "fact", "found by the text leg alone", "memory", 80.0, None)
+            (
+                "m_text",
+                "s1",
+                "a1",
+                "fact",
+                "found by the text leg alone",
+                "memory",
+                80.0,
+                None,
+            )
         ]
 
         provider._onnx_mark_failed = MagicMock()
@@ -475,7 +548,12 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual([r["memory_id"] for r in results], ["m_text"])
         self.assertEqual(
             results.degraded,
-            {"not_run": "vector", "reason": "embedding_error", "code": "ORA-40284", "answered_by": "text"},
+            {
+                "not_run": "vector",
+                "reason": "embedding_error",
+                "code": "ORA-40284",
+                "answered_by": "text",
+            },
         )
         self.assertEqual(mock_cur.execute.call_count, 2)
         self.assertNotIn("VECTOR_EMBEDDING", mock_cur.execute.call_args_list[1][0][0])
@@ -509,16 +587,24 @@ class TestOraclePlugin(unittest.TestCase):
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
-        self.assertIn("NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", provider._JUNK)
+        self.assertIn(
+            "NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", provider._JUNK
+        )
 
         txt_sql, _ = provider._build_text_search_sql("query", 8, "any")
-        self.assertIn("NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", txt_sql)
+        self.assertIn(
+            "NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", txt_sql
+        )
 
         vec_sql, _ = provider._build_vector_search_sql("query", 8, "any")
-        self.assertIn("NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", vec_sql)
+        self.assertIn(
+            "NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", vec_sql
+        )
 
         hybrid_sql, _ = provider._build_hybrid_search_sql("query", "query", 8, "any")
-        self.assertIn("NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", hybrid_sql)
+        self.assertIn(
+            "NVL(role, 'fact') NOT IN ('turn', 'assistant', 'session')", hybrid_sql
+        )
 
     def test_search_sql_role_and_recency_ordering(self):
         """v1.0.9.6: SQL orders candidates by similarity; role priority is post-fusion.
@@ -541,8 +627,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("ORDER BY distance ASC, created_at DESC", vec_sql_onnx)
         self.assertNotIn("CASE WHEN role", vec_sql_onnx)
 
-
-        hybrid_sql_onnx, _ = provider._build_hybrid_search_sql("query", "query", 8, "any")
+        hybrid_sql_onnx, _ = provider._build_hybrid_search_sql(
+            "query", "query", 8, "any"
+        )
         self.assertIn("ORDER BY distance ASC, created_at DESC", hybrid_sql_onnx)
         self.assertIn("ORDER BY txt_score DESC, created_at DESC", hybrid_sql_onnx)
         self.assertNotIn("CASE WHEN role", hybrid_sql_onnx)
@@ -555,7 +642,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         # The weighted scores and the prefix boost; the rrf fusion of the
         # same shape is covered in tests/test_fusion.py.
-        provider._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), ranking="weighted")
+        provider._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True), ranking="weighted"
+        )
 
         mock_cur = MagicMock()
         mock_cur.arraysize = 64
@@ -563,9 +652,36 @@ class TestOraclePlugin(unittest.TestCase):
 
         mock_cur.fetchall.return_value = [
             ("m_hybrid", "s1", "a1", "fact", "some hybrid content", "memory", 0.0, 0.2),
-            ("m_hybrid", "s1", "a1", "fact", "some hybrid content", "memory", 100.0, None),
-            ("m_text_only", "s1", "a1", "fact", "unrelated content mentioning query", "memory", 100.0, None),
-            ("m_prefix", "s1", "a1", "fact", "# HANDOFF project status", "memory", 0.0, 0.2),
+            (
+                "m_hybrid",
+                "s1",
+                "a1",
+                "fact",
+                "some hybrid content",
+                "memory",
+                100.0,
+                None,
+            ),
+            (
+                "m_text_only",
+                "s1",
+                "a1",
+                "fact",
+                "unrelated content mentioning query",
+                "memory",
+                100.0,
+                None,
+            ),
+            (
+                "m_prefix",
+                "s1",
+                "a1",
+                "fact",
+                "# HANDOFF project status",
+                "memory",
+                0.0,
+                0.2,
+            ),
         ]
 
         results = provider._execute_hybrid_search(
@@ -595,8 +711,26 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         mock_cur.fetchall.return_value = [
-            ("m_other", "s1", "a1", "fact", "other content with HANDOFF inside", "memory", 50.0, None),
-            ("m_prefix", "s1", "a1", "fact", "**HANDOFF**: details here", "memory", 50.0, None),
+            (
+                "m_other",
+                "s1",
+                "a1",
+                "fact",
+                "other content with HANDOFF inside",
+                "memory",
+                50.0,
+                None,
+            ),
+            (
+                "m_prefix",
+                "s1",
+                "a1",
+                "fact",
+                "**HANDOFF**: details here",
+                "memory",
+                50.0,
+                None,
+            ),
         ]
 
         results = provider._search("HANDOFF", top_k=5, mode="text")
@@ -617,8 +751,26 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         mock_cur.fetchall.return_value = [
-            ("m_other", "s1", "a1", "fact", "other content with HANDOFF inside", "memory", 0.0, 0.4),
-            ("m_prefix", "s1", "a1", "fact", "**HANDOFF**: details here", "memory", 0.0, 0.4),
+            (
+                "m_other",
+                "s1",
+                "a1",
+                "fact",
+                "other content with HANDOFF inside",
+                "memory",
+                0.0,
+                0.4,
+            ),
+            (
+                "m_prefix",
+                "s1",
+                "a1",
+                "fact",
+                "**HANDOFF**: details here",
+                "memory",
+                0.0,
+                0.4,
+            ),
         ]
 
         results = provider._search("HANDOFF", top_k=5, mode="vector")
@@ -655,7 +807,10 @@ class TestOraclePlugin(unittest.TestCase):
         cursor.arraysize = 1
         cursor.fetchall.return_value = []
 
-        with patch.dict(sys.modules, {"oracledb": MagicMock(DB_TYPE_CLOB=object(), DB_TYPE_LONG=object())}):
+        with patch.dict(
+            sys.modules,
+            {"oracledb": MagicMock(DB_TYPE_CLOB=object(), DB_TYPE_LONG=object())},
+        ):
             provider._fetch_rows(cursor, "SELECT 1", {"k": 8})
 
         self.assertEqual(cursor.arraysize, oracle_plugin._FETCH_ARRAYSIZE)
@@ -683,7 +838,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIsInstance(rows[0]["content"], str)
         self.assertEqual(rows[1]["content"], "already str")
         self.assertIsNone(rows[2]["content"])
-        self.assertAlmostEqual(rows[0]["score"], 0.7 * (1.0 - 0.25) + 0.3 * 0.1, places=4)
+        self.assertAlmostEqual(
+            rows[0]["score"], 0.7 * (1.0 - 0.25) + 0.3 * 0.1, places=4
+        )
 
     def test_sync_turn_queues_without_waiting_for_previous_write(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -757,8 +914,12 @@ class TestOraclePlugin(unittest.TestCase):
 
         mock_cur.execute.side_effect = Exception("ORA-40284: model does not exist")
 
-        with patch.object(oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"):
-            res = provider.handle_tool_call("oracle_update", {"memory_id": "m1", "content": "updated content"})
+        with patch.object(
+            oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"
+        ):
+            res = provider.handle_tool_call(
+                "oracle_update", {"memory_id": "m1", "content": "updated content"}
+            )
             self.assertIn("In-database ONNX update failed", res)
             self.assertIn("external fallback is disabled", res)
             self.assertTrue(provider._onnx_in_cooldown())
@@ -768,8 +929,12 @@ class TestOraclePlugin(unittest.TestCase):
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
         provider._pool = MagicMock()
-        provider._pool.acquire.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.rowcount = 1
-        provider._embed = MagicMock(side_effect=AssertionError("unexpected client embedding"))
+        provider._pool.acquire.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.rowcount = (
+            1
+        )
+        provider._embed = MagicMock(
+            side_effect=AssertionError("unexpected client embedding")
+        )
 
         result = provider.handle_tool_call(
             "oracle_update", {"memory_id": "m1", "content": "updated content"}
@@ -793,7 +958,9 @@ class TestOraclePlugin(unittest.TestCase):
         vec = array.array("f", [0.1] * 768)
         mock_cur.fetchall.return_value = [(0, vec), (1, vec), (2, vec)]
 
-        result = [v for v, _m in provider._embed_many_tagged(["alpha", "beta", "gamma"])]
+        result = [
+            v for v, _m in provider._embed_many_tagged(["alpha", "beta", "gamma"])
+        ]
 
         self.assertEqual(len(result), 3)
         self.assertTrue(all(v is not None for v in result))
@@ -821,8 +988,11 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         provider._insert(
-            memory_id="m1", session_id="s1", role="fact",
-            content="provenance content", target="memory",
+            memory_id="m1",
+            session_id="s1",
+            role="fact",
+            content="provenance content",
+            target="memory",
         )
         sql, binds = mock_cur.execute.call_args[0]
         self.assertIn("embedding_model", sql)
@@ -837,10 +1007,24 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        provider._insert_many([
-            {"memory_id": "m1", "session_id": "s1", "role": "chunk", "content": "a", "target": "memory"},
-            {"memory_id": "m2", "session_id": "s1", "role": "chunk", "content": "b", "target": "memory"},
-        ])
+        provider._insert_many(
+            [
+                {
+                    "memory_id": "m1",
+                    "session_id": "s1",
+                    "role": "chunk",
+                    "content": "a",
+                    "target": "memory",
+                },
+                {
+                    "memory_id": "m2",
+                    "session_id": "s1",
+                    "role": "chunk",
+                    "content": "b",
+                    "target": "memory",
+                },
+            ]
+        )
         sql, binds_list = mock_cur.executemany.call_args[0]
         self.assertIn("embedding_model", sql)
         for binds in binds_list:
@@ -850,6 +1034,7 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_embed_backfill_update_stamps_provenance(self):
         import array
+
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
@@ -871,6 +1056,7 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_embed_many_tagged_reports_backend(self):
         import array
+
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
@@ -885,10 +1071,13 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual([m for _v, m in result], ["BGE_BASE_EN_V1_5"] * 2)
         # the untagged view stays compatible with search-only callers
         mock_cur.fetchall.return_value = [(0, fake_vec)]
-        self.assertEqual([v for v, _m in provider._embed_many_tagged(["hello"])], [fake_vec])
+        self.assertEqual(
+            [v for v, _m in provider._embed_many_tagged(["hello"])], [fake_vec]
+        )
 
     def test_embed_cache_preserves_provenance(self):
         import array
+
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
@@ -898,7 +1087,7 @@ class TestOraclePlugin(unittest.TestCase):
         fake_vec = array.array("f", [0.1] * 768)
         mock_cur.fetchall.return_value = [(0, fake_vec)]
 
-        res1 = provider._embed_many_tagged(["same text"])
+        _res1 = provider._embed_many_tagged(["same text"])
         res2 = provider._embed_many_tagged(["same text"])
         self.assertEqual(mock_cur.execute.call_count, 1)  # second served from cache
         self.assertEqual(res2[0][1], "BGE_BASE_EN_V1_5")
@@ -953,9 +1142,14 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("oracle_search", schemas)
         self.assertIn("oracle_add", schemas)
         # Search must instruct consulting first before local memory
-        self.assertIn("ALWAYS consult oracle_search FIRST", schemas["oracle_search"]["description"])
+        self.assertIn(
+            "ALWAYS consult oracle_search FIRST",
+            schemas["oracle_search"]["description"],
+        )
         # Add must instruct primary sink and mention unlimited storage / not using local memory
-        self.assertIn("Primary sink for persistent facts", schemas["oracle_add"]["description"])
+        self.assertIn(
+            "Primary sink for persistent facts", schemas["oracle_add"]["description"]
+        )
         self.assertIn("facts", schemas["oracle_add"]["parameters"]["properties"])
 
     def test_oracle_add_single_fact(self):
@@ -964,7 +1158,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._session_id = "sess-1"
         provider._insert = MagicMock()
 
-        res = provider.handle_tool_call("oracle_add", {"content": "User prefers python3"})
+        res = provider.handle_tool_call(
+            "oracle_add", {"content": "User prefers python3"}
+        )
         data = json.loads(res)
         self.assertEqual(data["result"], "Fact stored.")
         self.assertTrue(data["memory_id"].startswith("fact_"))
@@ -980,10 +1176,13 @@ class TestOraclePlugin(unittest.TestCase):
         provider._insert = MagicMock()
         provider._insert_many = MagicMock(return_value=[])
 
-        res = provider.handle_tool_call("oracle_add", {
-            "facts": ["Fact 1: server is Linux", "Fact 2: Python 3.12 active"],
-            "target": "memory",
-        })
+        res = provider.handle_tool_call(
+            "oracle_add",
+            {
+                "facts": ["Fact 1: server is Linux", "Fact 2: Python 3.12 active"],
+                "target": "memory",
+            },
+        )
         data = json.loads(res)
         self.assertIn("Batch facts stored (2)", data["result"])
         self.assertEqual(len(data["memory_ids"]), 2)
@@ -1000,10 +1199,13 @@ class TestOraclePlugin(unittest.TestCase):
         provider._insert = MagicMock()
         provider._insert_many = MagicMock(return_value=[])
 
-        res = provider.handle_tool_call("oracle_add", {
-            "content": ["Fact A", "Fact B", "Fact C"],
-            "target": "user",
-        })
+        res = provider.handle_tool_call(
+            "oracle_add",
+            {
+                "content": ["Fact A", "Fact B", "Fact C"],
+                "target": "user",
+            },
+        )
         data = json.loads(res)
         self.assertEqual(data["count"], 3)
         # 1.1.1.4: one all-or-nothing array insert per batch
@@ -1018,10 +1220,13 @@ class TestOraclePlugin(unittest.TestCase):
         provider._insert = MagicMock()
         provider._insert_many = MagicMock(return_value=[])
 
-        res = provider.handle_tool_call("oracle_add", {
-            "facts": '["Fact X: parsed from JSON string", "Fact Y: JSON string"]',
-            "target": "memory",
-        })
+        res = provider.handle_tool_call(
+            "oracle_add",
+            {
+                "facts": '["Fact X: parsed from JSON string", "Fact Y: JSON string"]',
+                "target": "memory",
+            },
+        )
         data = json.loads(res)
         self.assertEqual(data["count"], 2)
         # 1.1.1.4: one all-or-nothing array insert per batch
@@ -1036,9 +1241,12 @@ class TestOraclePlugin(unittest.TestCase):
         provider._insert = MagicMock()
         provider._insert_many = MagicMock(return_value=[])
 
-        res = provider.handle_tool_call("oracle_add", {
-            "content": '["Fact Alpha", "Fact Beta"]',
-        })
+        res = provider.handle_tool_call(
+            "oracle_add",
+            {
+                "content": '["Fact Alpha", "Fact Beta"]',
+            },
+        )
         data = json.loads(res)
         self.assertEqual(data["count"], 2)
         # 1.1.1.4: one all-or-nothing array insert per batch
@@ -1053,10 +1261,13 @@ class TestOraclePlugin(unittest.TestCase):
         provider._insert = MagicMock()
         provider._insert_many = MagicMock(return_value=[])
 
-        res = provider.handle_tool_call("oracle_add", {
-            "facts": [{"fact": "Dict fact 1"}, {"text": "Dict fact 2"}],
-            "target": "invalid_target",
-        })
+        res = provider.handle_tool_call(
+            "oracle_add",
+            {
+                "facts": [{"fact": "Dict fact 1"}, {"text": "Dict fact 2"}],
+                "target": "invalid_target",
+            },
+        )
         data = json.loads(res)
         self.assertEqual(data["count"], 2)
         # 1.1.1.4: one all-or-nothing array insert per batch
@@ -1072,14 +1283,18 @@ class TestOraclePlugin(unittest.TestCase):
     def test_oracle_add_missing_content(self):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._pool = MagicMock()
-        with patch.object(oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"):
+        with patch.object(
+            oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"
+        ):
             res = provider.handle_tool_call("oracle_add", {})
             self.assertIn("Missing required parameter", res)
 
     def test_oracle_add_whitespace_and_empty_facts(self):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._pool = MagicMock()
-        with patch.object(oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"):
+        with patch.object(
+            oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"
+        ):
             res = provider.handle_tool_call("oracle_add", {"facts": ["  ", ""]})
             self.assertIn("Missing required parameter", res)
             res2 = provider.handle_tool_call("oracle_add", {"facts": []})
@@ -1100,9 +1315,13 @@ class TestOraclePlugin(unittest.TestCase):
         schemas = {s["name"]: s for s in oracle_plugin.TOOL_SCHEMAS}
         self.assertIn("oracle_update", schemas)
         self.assertIn("oracle_delete", schemas)
-        self.assertIn("Never use the local memory tool", schemas["oracle_update"]["description"])
+        self.assertIn(
+            "Never use the local memory tool", schemas["oracle_update"]["description"]
+        )
         self.assertIn("chk_* or fact_*", schemas["oracle_update"]["description"])
-        self.assertIn("Never use the local memory tool", schemas["oracle_delete"]["description"])
+        self.assertIn(
+            "Never use the local memory tool", schemas["oracle_delete"]["description"]
+        )
         self.assertIn("chk_* or fact_*", schemas["oracle_delete"]["description"])
 
     def test_dsn_high_to_low_normalization_and_pool_limits(self):
@@ -1111,7 +1330,9 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_PASSWORD": "TESTPASSWORD",
             "OCI_DB_DSN": "db_high",
         }
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)):
+        with patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)
+        ):
             with patch("oracledb.SessionPool") as mock_session_pool:
                 provider = oracle_plugin.OracleMemoryProvider()
                 provider._verify_schema = MagicMock()
@@ -1132,8 +1353,10 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_PASSWORD": "TESTPASSWORD",
             "OCI_DB_DSN": "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=myadb_high.adb.oraclecloud.com)))",
         }
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)):
-            with patch("oracledb.SessionPool") as mock_session_pool:
+        with patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)
+        ):
+            with patch("oracledb.SessionPool") as _mock_session_pool:
                 provider = oracle_plugin.OracleMemoryProvider()
                 provider._verify_schema = MagicMock()
                 provider._ensure_schema = MagicMock()
@@ -1148,8 +1371,10 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_PASSWORD": "TESTPASSWORD",
             "OCI_DB_DSN": "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=MYADB_HIGH.adb.oraclecloud.com)))",
         }
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)):
-            with patch("oracledb.SessionPool") as mock_session_pool:
+        with patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)
+        ):
+            with patch("oracledb.SessionPool") as _mock_session_pool:
                 provider = oracle_plugin.OracleMemoryProvider()
                 provider._verify_schema = MagicMock()
                 provider._ensure_schema = MagicMock()
@@ -1169,10 +1394,10 @@ class TestOraclePlugin(unittest.TestCase):
         vec_sql_onnx, _ = provider._build_vector_search_sql("query", 8, "any")
         self.assertIn("/*+ NO_PARALLEL */", vec_sql_onnx)
 
-
-        hybrid_sql_onnx, _ = provider._build_hybrid_search_sql("query", "query", 8, "any")
+        hybrid_sql_onnx, _ = provider._build_hybrid_search_sql(
+            "query", "query", 8, "any"
+        )
         self.assertIn("/*+ NO_PARALLEL */", hybrid_sql_onnx)
-
 
     def test_dml_queries_contain_no_parallel_hints(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1184,8 +1409,11 @@ class TestOraclePlugin(unittest.TestCase):
 
         # Test insert
         provider._insert(
-            memory_id="m1", session_id="s1", role="fact",
-            content="fact text", target="memory",
+            memory_id="m1",
+            session_id="s1",
+            role="fact",
+            content="fact text",
+            target="memory",
         )
         sql, _ = mock_cur.execute.call_args[0]
         self.assertIn("/*+ NO_PARALLEL */", sql)
@@ -1196,7 +1424,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("/*+ NO_PARALLEL */", sql)
 
         # Test update
-        provider.handle_tool_call("oracle_update", {"memory_id": "m1", "content": "updated"})
+        provider.handle_tool_call(
+            "oracle_update", {"memory_id": "m1", "content": "updated"}
+        )
         sql, _ = mock_cur.execute.call_args[0]
         self.assertIn("/*+ NO_PARALLEL */", sql)
 
@@ -1208,8 +1438,14 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_DSN": "testdsn_low",
             "HERMES_ORACLE_TABLE": "TEST_TABLE",
         }
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)), \
-             patch("oracledb.SessionPool") as mock_pool_cls:
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda k, d=None: secrets.get(k, d),
+            ),
+            patch("oracledb.SessionPool") as mock_pool_cls,
+        ):
             mock_pool = MagicMock()
             mock_pool_cls.return_value = mock_pool
             mock_conn, mock_cur = self._mocked_conn()
@@ -1239,8 +1475,19 @@ class TestOraclePlugin(unittest.TestCase):
             "OCI_DB_PASSWORD": secret_pwd,
             "OCI_DB_DSN": "testdsn_low",
         }
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)), \
-             patch("oracledb.SessionPool", side_effect=Exception(f"Connection failed to db with password {secret_pwd} ORA-01017")):
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda k, d=None: secrets.get(k, d),
+            ),
+            patch(
+                "oracledb.SessionPool",
+                side_effect=Exception(
+                    f"Connection failed to db with password {secret_pwd} ORA-01017"
+                ),
+            ),
+        ):
             provider.initialize(session_id="test_sess")
             self.assertNotIn(secret_pwd, provider._init_error)
             self.assertIn("******", provider._init_error)
@@ -1259,8 +1506,10 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("/*+ NO_PARALLEL */", sql)
 
         # Test _insert_many during an ONNX cooldown (NULL embedding, backfilled later)
-        with patch.object(provider, "_onnx_in_cooldown", return_value=True), \
-                patch.object(provider, "_queue_embed_backfill") as queued:
+        with (
+            patch.object(provider, "_onnx_in_cooldown", return_value=True),
+            patch.object(provider, "_queue_embed_backfill") as queued,
+        ):
             provider._insert_many([{"memory_id": "m2", "content": "text 2"}])
         sql, binds_list = mock_cur.executemany.call_args[0]
         self.assertIn("/*+ NO_PARALLEL */", sql)
@@ -1286,7 +1535,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
         provider._verify_schema = MagicMock()
 
-        with patch.dict(os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}):
+        with patch.dict(
+            os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}
+        ):
             provider._ensure_schema()
             self.assertEqual(provider._verify_schema.call_count, 1)
             # execute should not be called for DDL statements
@@ -1300,17 +1551,24 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         # Missing both memory_id and session_id
-        with patch.object(oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"):
+        with patch.object(
+            oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"
+        ):
             res_err = provider.handle_tool_call("oracle_delete", {})
             self.assertIn("memory_id or session_id required", res_err)
 
         # Purge by session_id
-        res_ok = json.loads(provider.handle_tool_call("oracle_delete", {"session_id": "thread-456"}))
+        res_ok = json.loads(
+            provider.handle_tool_call("oracle_delete", {"session_id": "thread-456"})
+        )
         self.assertEqual(res_ok["result"], "thread_deleted")
         self.assertEqual(res_ok["session_id"], "thread-456")
         self.assertEqual(res_ok["deleted_count"], 5)
         sql, binds = mock_cur.execute.call_args[0]
-        self.assertIn("DELETE /*+ NO_PARALLEL */ FROM HERMES_AGENT_MEMORY WHERE session_id = :sid", sql)
+        self.assertIn(
+            "DELETE /*+ NO_PARALLEL */ FROM HERMES_AGENT_MEMORY WHERE session_id = :sid",
+            sql,
+        )
         self.assertEqual(binds, {"sid": "thread-456"})
 
     def test_oracle_search_scoped_filters(self):
@@ -1318,21 +1576,27 @@ class TestOraclePlugin(unittest.TestCase):
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
-        txt_sql, txt_binds = provider._build_text_search_sql("query", 8, "any", session_id="s1", agent_id="a1")
+        txt_sql, txt_binds = provider._build_text_search_sql(
+            "query", 8, "any", session_id="s1", agent_id="a1"
+        )
         self.assertIn("AND session_id = :sid", txt_sql)
         self.assertIn("AND agent_id = :aid", txt_sql)
         self.assertIn(provider._JUNK.strip(), txt_sql)
         self.assertEqual(txt_binds["sid"], "s1")
         self.assertEqual(txt_binds["aid"], "a1")
 
-        vec_sql, vec_binds = provider._build_vector_search_sql("query", 8, "any", session_id="s1", agent_id="a1")
+        vec_sql, vec_binds = provider._build_vector_search_sql(
+            "query", 8, "any", session_id="s1", agent_id="a1"
+        )
         self.assertIn("AND session_id = :sid", vec_sql)
         self.assertIn("AND agent_id = :aid", vec_sql)
         self.assertIn(provider._JUNK.strip(), vec_sql)
         self.assertEqual(vec_binds["sid"], "s1")
         self.assertEqual(vec_binds["aid"], "a1")
 
-        hybrid_sql, hybrid_binds = provider._build_hybrid_search_sql("query", "query", 8, "any", session_id="s1", agent_id="a1")
+        hybrid_sql, hybrid_binds = provider._build_hybrid_search_sql(
+            "query", "query", 8, "any", session_id="s1", agent_id="a1"
+        )
         self.assertIn("AND session_id = :sid", hybrid_sql)
         self.assertIn("AND agent_id = :aid", hybrid_sql)
         self.assertIn(provider._JUNK.strip(), hybrid_sql)
@@ -1340,13 +1604,26 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual(hybrid_binds["aid"], "a1")
 
         # Test handle_tool_call passing scoping filters to _search
-        provider._search = MagicMock(return_value=[{"memory_id": "m1", "content": "res", "score": 0.9}])
+        provider._search = MagicMock(
+            return_value=[{"memory_id": "m1", "content": "res", "score": 0.9}]
+        )
         mock_conn, mock_cur = self._mocked_conn()
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
-        res = provider.handle_tool_call("oracle_search", {"query": "test", "session_id": "s1", "agent_id": "a1"})
+        res = provider.handle_tool_call(
+            "oracle_search", {"query": "test", "session_id": "s1", "agent_id": "a1"}
+        )
         self.assertIn("m1", res)
-        provider._search.assert_called_with("test", top_k=8, mode="hybrid", target="any", session_id="s1", agent_id="a1", tags=None, tag_match="all")
+        provider._search.assert_called_with(
+            "test",
+            top_k=8,
+            mode="hybrid",
+            target="any",
+            session_id="s1",
+            agent_id="a1",
+            tags=None,
+            tag_match="all",
+        )
 
     def test_handle_tool_call_non_dict_args(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1354,7 +1631,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
         # Passing None as args should be handled defensively and not raise TypeError
-        with patch.object(oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"):
+        with patch.object(
+            oracle_plugin, "tool_error", side_effect=lambda msg: f"Error: {msg}"
+        ):
             res = provider.handle_tool_call("oracle_delete", None)
             self.assertIn("memory_id or session_id required", res)
 
@@ -1368,7 +1647,9 @@ class TestOraclePlugin(unittest.TestCase):
         long_text = "x" * 2500
         truncated = oracle_plugin._safe_embed_text(long_text)
         self.assertEqual(len(truncated), 1200)
-        self.assertEqual(oracle_plugin.OracleMemoryProvider._safe_embed_text(long_text), truncated)
+        self.assertEqual(
+            oracle_plugin.OracleMemoryProvider._safe_embed_text(long_text), truncated
+        )
 
     def test_execute_hybrid_search_onnx_cooldown_falls_back_to_text_search(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1380,7 +1661,16 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.arraysize = 64
         mock_cur.prefetchrows = 64
         mock_cur.fetchall.return_value = [
-            ("m_cool", "s1", "a1", "user", "cooldown text fallback content", "memory", 5.0, None)
+            (
+                "m_cool",
+                "s1",
+                "a1",
+                "user",
+                "cooldown text fallback content",
+                "memory",
+                5.0,
+                None,
+            )
         ]
 
         results = provider._execute_hybrid_search(
@@ -1407,7 +1697,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
         provider._queue_embed_backfill = MagicMock()
 
-        shape_err = Exception("ORA-54401: ONNX runtime error: Non-zero status code returned while running Add node. 512 by 755")
+        shape_err = Exception(
+            "ORA-54401: ONNX runtime error: Non-zero status code returned while running Add node. 512 by 755"
+        )
         # Attempt 1: ORA-54401, Attempt 2 (conservative retry): ORA-54401, Attempt 3: null fallback
         mock_cur.execute.side_effect = [shape_err, shape_err, None]
 
@@ -1425,7 +1717,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("NULL", fallback_sql)
         self.assertNotIn("VECTOR_EMBEDDING", fallback_sql)
         self.assertEqual(fallback_binds[0], "m_shape")
-        provider._queue_embed_backfill.assert_called_once_with("m_shape", "very long prompt " * 100)
+        provider._queue_embed_backfill.assert_called_once_with(
+            "m_shape", "very long prompt " * 100
+        )
 
     def test_ora_54401_insert_retries_with_conservative_clamp_and_succeeds(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1465,7 +1759,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
         provider._queue_embed_backfill = MagicMock()
 
-        snap_err = Exception("ORA-51815: Vector index evaluation failed: transient snapshot conflict")
+        snap_err = Exception(
+            "ORA-51815: Vector index evaluation failed: transient snapshot conflict"
+        )
         mock_cur.execute.side_effect = [snap_err, None]
 
         provider._insert(
@@ -1507,7 +1803,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertEqual(mock_cur.execute.call_count, 4)
         fallback_sql, fallback_binds = mock_cur.execute.call_args_list[3][0]
         self.assertIn("NULL", fallback_sql)
-        provider._queue_embed_backfill.assert_called_once_with("m_snap_fail", "snapshot fail test")
+        provider._queue_embed_backfill.assert_called_once_with(
+            "m_snap_fail", "snapshot fail test"
+        )
 
     def test_ora_54401_insert_many_falls_back_to_null_embedding(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1523,8 +1821,18 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.executemany.side_effect = [shape_err, shape_err, None]
 
         rows = [
-            {"memory_id": "m1", "session_id": "s1", "role": "user", "content": "row1 " * 80},
-            {"memory_id": "m2", "session_id": "s1", "role": "user", "content": "row2 " * 80},
+            {
+                "memory_id": "m1",
+                "session_id": "s1",
+                "role": "user",
+                "content": "row1 " * 80,
+            },
+            {
+                "memory_id": "m2",
+                "session_id": "s1",
+                "role": "user",
+                "content": "row2 " * 80,
+            },
         ]
         provider._insert_many(rows)
 
@@ -1553,8 +1861,18 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.executemany.side_effect = [shape_err, None]
 
         rows = [
-            {"memory_id": "m1", "session_id": "s1", "role": "user", "content": "row1 " * 80},
-            {"memory_id": "m2", "session_id": "s1", "role": "user", "content": "row2 " * 80},
+            {
+                "memory_id": "m1",
+                "session_id": "s1",
+                "role": "user",
+                "content": "row1 " * 80,
+            },
+            {
+                "memory_id": "m2",
+                "session_id": "s1",
+                "role": "user",
+                "content": "row2 " * 80,
+            },
         ]
         provider._insert_many(rows)
 
@@ -1591,7 +1909,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("VECTOR_EMBEDDING", retry_sql)
         provider._queue_embed_backfill.assert_not_called()
 
-    def test_ora_51815_insert_many_falls_back_to_null_embedding_on_exhausted_retries(self):
+    def test_ora_51815_insert_many_falls_back_to_null_embedding_on_exhausted_retries(
+        self,
+    ):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
@@ -1627,11 +1947,15 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        snap_err = Exception("ORA-51815: Vector index evaluation failed: transient snapshot conflict")
+        snap_err = Exception(
+            "ORA-51815: Vector index evaluation failed: transient snapshot conflict"
+        )
         mock_cur.execute.side_effect = [snap_err, None]
         mock_cur.rowcount = 1
 
-        res = provider.handle_tool_call("oracle_update", {"memory_id": "m1", "content": "updated content"})
+        res = provider.handle_tool_call(
+            "oracle_update", {"memory_id": "m1", "content": "updated content"}
+        )
         data = json.loads(res)
         self.assertEqual(data.get("result"), "updated")
         self.assertEqual(mock_cur.execute.call_count, 2)
@@ -1651,7 +1975,9 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.rowcount = 1
 
         long_content = "X" * 1500
-        res = provider.handle_tool_call("oracle_update", {"memory_id": "m1", "content": long_content})
+        res = provider.handle_tool_call(
+            "oracle_update", {"memory_id": "m1", "content": long_content}
+        )
         data = json.loads(res)
         self.assertEqual(data.get("result"), "updated")
         self.assertEqual(mock_cur.execute.call_count, 2)
@@ -1673,7 +1999,9 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.execute.side_effect = [seq_err, seq_err, None]
         mock_cur.rowcount = 1
 
-        res = provider.handle_tool_call("oracle_update", {"memory_id": "m1", "content": "overflow content"})
+        res = provider.handle_tool_call(
+            "oracle_update", {"memory_id": "m1", "content": "overflow content"}
+        )
         data = json.loads(res)
         self.assertEqual(data.get("result"), "updated")
         self.assertEqual(mock_cur.execute.call_count, 3)
@@ -1687,22 +2015,32 @@ class TestOraclePlugin(unittest.TestCase):
         # Transient server conditions must degrade (not hard-fail).
         for code in ("ORA-01013", "ORA-04031", "ORA-10859", "ORA-12801", "ORA-12826"):
             self.assertTrue(
-                oracle_plugin.OracleMemoryProvider._is_onnx_transient(f"{code}: server transient"),
+                oracle_plugin.OracleMemoryProvider._is_onnx_transient(
+                    f"{code}: server transient"
+                ),
                 f"{code} should be transient",
             )
             # Tolerate leading whitespace as observed in real error strings.
             self.assertTrue(
-                oracle_plugin.OracleMemoryProvider._is_onnx_transient(f"  {code}: server transient")
+                oracle_plugin.OracleMemoryProvider._is_onnx_transient(
+                    f"  {code}: server transient"
+                )
             )
         # Real data bugs MUST hard-fail — deliberately excluded.
         for code in ("ORA-00001", "ORA-00018", "ORA-01400", "ORA-01722", "ORA-02290"):
             self.assertFalse(
-                oracle_plugin.OracleMemoryProvider._is_onnx_transient(f"{code}: data bug"),
+                oracle_plugin.OracleMemoryProvider._is_onnx_transient(
+                    f"{code}: data bug"
+                ),
                 f"{code} must NOT be treated as transient",
             )
         # The dedicated retry codes are not in the allowlist (handled elsewhere).
-        self.assertFalse(oracle_plugin.OracleMemoryProvider._is_onnx_transient("ORA-51815: ..."))
-        self.assertFalse(oracle_plugin.OracleMemoryProvider._is_onnx_transient("ORA-54401: ..."))
+        self.assertFalse(
+            oracle_plugin.OracleMemoryProvider._is_onnx_transient("ORA-51815: ...")
+        )
+        self.assertFalse(
+            oracle_plugin.OracleMemoryProvider._is_onnx_transient("ORA-54401: ...")
+        )
 
     def test_oracle_update_transient_falls_back_to_null_and_queues_backfill(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -1721,7 +2059,8 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur.rowcount = 1
 
         res = provider.handle_tool_call(
-            "oracle_update", {"memory_id": "m1", "content": "content during a transient kill"}
+            "oracle_update",
+            {"memory_id": "m1", "content": "content during a transient kill"},
         )
         data = json.loads(res)
         self.assertEqual(data.get("result"), "updated")
@@ -1843,7 +2182,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
         mock_cur = MagicMock()
-        mock_cur.execute.side_effect = Exception("ORA-54401: ONNX runtime error: 512 by 755")
+        mock_cur.execute.side_effect = Exception(
+            "ORA-54401: ONNX runtime error: 512 by 755"
+        )
         provider._onnx_mark_failed = MagicMock()
 
         with self.assertRaises(RuntimeError):
@@ -1867,7 +2208,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        mock_cur.execute.side_effect = Exception("ORA-54401: ONNX runtime error: 512 by 755")
+        mock_cur.execute.side_effect = Exception(
+            "ORA-54401: ONNX runtime error: 512 by 755"
+        )
         provider._onnx_mark_failed = MagicMock()
 
         with self.assertRaises(RuntimeError):
@@ -1883,7 +2226,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
         mock_cur = MagicMock()
-        snap_err = Exception("ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.")
+        snap_err = Exception(
+            "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old."
+        )
         success_rows = [{"memory_id": "m1", "score": 0.85, "content": "valid memory"}]
         provider._fetch_rows = MagicMock(side_effect=[snap_err, success_rows])
 
@@ -1902,16 +2247,24 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertFalse(provider._onnx_in_cooldown())
 
     @patch("time.sleep")
-    def test_ora_51815_hybrid_search_degrades_to_text_on_exhausted_retries(self, mock_sleep):
+    def test_ora_51815_hybrid_search_degrades_to_text_on_exhausted_retries(
+        self, mock_sleep
+    ):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
 
         mock_cur = MagicMock()
-        snap_err = Exception("ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.")
-        text_rows = [{"memory_id": "m_text", "score": 0.75, "content": "text fallback memory"}]
+        snap_err = Exception(
+            "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old."
+        )
+        text_rows = [
+            {"memory_id": "m_text", "score": 0.75, "content": "text fallback memory"}
+        ]
         # 3 failures for hybrid search, then 1 success for degraded text search
-        provider._fetch_rows = MagicMock(side_effect=[snap_err, snap_err, snap_err, text_rows])
+        provider._fetch_rows = MagicMock(
+            side_effect=[snap_err, snap_err, snap_err, text_rows]
+        )
 
         rows = provider._execute_hybrid_search(
             mock_cur,
@@ -1937,7 +2290,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        snap_err = Exception("ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.")
+        snap_err = Exception(
+            "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old."
+        )
         success_rows = [{"memory_id": "m1", "score": 0.9, "content": "vector result"}]
         provider._fetch_rows = MagicMock(side_effect=[snap_err, success_rows])
 
@@ -1957,7 +2312,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        snap_err = Exception("ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.")
+        snap_err = Exception(
+            "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old."
+        )
         provider._fetch_rows = MagicMock(side_effect=[snap_err, snap_err, snap_err])
 
         with self.assertRaises(RuntimeError) as ctx:
@@ -1970,10 +2327,14 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("CREATE VECTOR INDEX", ddl)
         self.assertIn("ORGANIZATION INMEMORY NEIGHBOR GRAPH", ddl)
         formatted = ddl.format(index_name="TEST_IDX", table_name="TEST_TBL")
-        self.assertEqual(formatted, "CREATE VECTOR INDEX TEST_IDX ON TEST_TBL (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH")
+        self.assertEqual(
+            formatted,
+            "CREATE VECTOR INDEX TEST_IDX ON TEST_TBL (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH",
+        )
 
     def test_rebuild_index_script(self):
         from scripts.rebuild_index import rebuild_vector_index
+
         mock_cur = MagicMock()
         mock_cur.fetchone.return_value = ("TEST_TBL_VEC_IDX", "VALID", "VECTOR")
         mock_conn = MagicMock()
@@ -1981,9 +2342,13 @@ class TestOraclePlugin(unittest.TestCase):
         mock_pool = MagicMock()
         mock_pool.acquire.return_value.__enter__.return_value = mock_conn
 
-        mock_conn.cursor.return_value = mock_conn.cursor.return_value  # used as a context manager
-        with patch("scripts.rebuild_index.connect", return_value=mock_conn) as connect, \
-                patch.dict(os.environ, {"HERMES_ORACLE_TABLE": "FROM_ENV"}):
+        mock_conn.cursor.return_value = (
+            mock_conn.cursor.return_value
+        )  # used as a context manager
+        with (
+            patch("scripts.rebuild_index.connect", return_value=mock_conn) as connect,
+            patch.dict(os.environ, {"HERMES_ORACLE_TABLE": "FROM_ENV"}),
+        ):
             res = rebuild_vector_index(table_name="TEST_TBL", gather_stats=True)
             connect.assert_called_once()
             mock_conn.close.assert_called_once()
@@ -1995,24 +2360,39 @@ class TestOraclePlugin(unittest.TestCase):
             self.assertTrue(any("DROP INDEX" in call for call in exec_calls))
             self.assertTrue(any("CREATE VECTOR INDEX" in call for call in exec_calls))
             self.assertTrue(any("GATHER_TABLE_STATS" in call for call in exec_calls))
-            self.assertIn(oracle_plugin.VECTOR_INDEX_DDL.format(index_name="TEST_TBL_VEC_IDX", table_name="TEST_TBL"),
-                          exec_calls)
+            self.assertIn(
+                oracle_plugin.VECTOR_INDEX_DDL.format(
+                    index_name="TEST_TBL_VEC_IDX", table_name="TEST_TBL"
+                ),
+                exec_calls,
+            )
 
     def test_rebuild_index_table_comes_from_the_setting_when_not_given(self):
         from scripts.rebuild_index import rebuild_vector_index
+
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
         cur.fetchone.return_value = ("X", "VALID", "VECTOR")
-        with patch("scripts.rebuild_index.connect", return_value=conn), \
-                patch.dict(os.environ, {"HERMES_ORACLE_TABLE": "my_table"}):
+        with (
+            patch("scripts.rebuild_index.connect", return_value=conn),
+            patch.dict(os.environ, {"HERMES_ORACLE_TABLE": "my_table"}),
+        ):
             res = rebuild_vector_index(gather_stats=False)
         self.assertEqual((res["table"], res["index"]), ("MY_TABLE", "MY_TABLE_VEC_IDX"))
 
     def test_rebuild_index_refuses_names_that_are_not_identifiers(self):
         from scripts.rebuild_index import rebuild_vector_index
-        with patch("scripts.rebuild_index.connect", side_effect=AssertionError("must not connect")):
-            for kw in ({"table_name": "T; DROP TABLE X"}, {"table_name": "T", "index_name": "I ON T(x) --"},
-                       {"table_name": ""}, {"table_name": "1T"}):
+
+        with patch(
+            "scripts.rebuild_index.connect",
+            side_effect=AssertionError("must not connect"),
+        ):
+            for kw in (
+                {"table_name": "T; DROP TABLE X"},
+                {"table_name": "T", "index_name": "I ON T(x) --"},
+                {"table_name": ""},
+                {"table_name": "1T"},
+            ):
                 if kw.get("table_name") == "":
                     continue  # empty means "use the setting"
                 with self.assertRaises(ValueError, msg=str(kw)):
@@ -2035,7 +2415,10 @@ class TestOraclePlugin(unittest.TestCase):
     def test_search_timeout_constants(self):
         # 1.1.1.3 default (13 s was below the observed recall p99); tests run without .env
         self.assertEqual(oracle_plugin._DEFAULT_SEARCH_TIMEOUT_MS, 30000)
-        self.assertEqual(oracle_plugin._SEARCH_TIMEOUT_MS, int(oracle_plugin._SEARCH_TIMEOUT_SECS * 1000))
+        self.assertEqual(
+            oracle_plugin._SEARCH_TIMEOUT_MS,
+            int(oracle_plugin._SEARCH_TIMEOUT_SECS * 1000),
+        )
 
     def test_oracle_search_timeout_clean_fallback(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -2044,12 +2427,21 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         # Simulate timeout in _search
-        provider._search = MagicMock(side_effect=TimeoutError("oracle_search query timed out after 13s: DPI-1067: call timeout of 13000 ms exceeded"))
-        res = provider.handle_tool_call("oracle_search", {"query": "hanging query", "top_k": 8})
+        provider._search = MagicMock(
+            side_effect=TimeoutError(
+                "oracle_search query timed out after 13s: DPI-1067: call timeout of 13000 ms exceeded"
+            )
+        )
+        res = provider.handle_tool_call(
+            "oracle_search", {"query": "hanging query", "top_k": 8}
+        )
         payload = json.loads(res)
         self.assertEqual(payload["count"], 0)
         self.assertTrue(payload["timed_out"])
-        self.assertIn(f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s", payload["result"])
+        self.assertIn(
+            f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s",
+            payload["result"],
+        )
 
     def test_oracle_search_db_timeout_error_string_clean_fallback(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -2058,12 +2450,21 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool.acquire.return_value = mock_conn
 
         # Simulate DPI-1067 / ORA-01013 exception
-        provider._search = MagicMock(side_effect=Exception("ORA-01013: user requested cancel of current operation"))
-        res = provider.handle_tool_call("oracle_search", {"query": "hanging query", "top_k": 8})
+        provider._search = MagicMock(
+            side_effect=Exception(
+                "ORA-01013: user requested cancel of current operation"
+            )
+        )
+        res = provider.handle_tool_call(
+            "oracle_search", {"query": "hanging query", "top_k": 8}
+        )
         payload = json.loads(res)
         self.assertEqual(payload["count"], 0)
         self.assertTrue(payload["timed_out"])
-        self.assertIn(f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s", payload["result"])
+        self.assertIn(
+            f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s",
+            payload["result"],
+        )
 
     def test_timeout_in_hybrid_search_does_not_mark_onnx_failed(self):
         provider = oracle_plugin.OracleMemoryProvider()
@@ -2074,7 +2475,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        mock_cur.execute.side_effect = Exception("DPI-1067: call timeout of 13000 ms exceeded")
+        mock_cur.execute.side_effect = Exception(
+            "DPI-1067: call timeout of 13000 ms exceeded"
+        )
         provider._onnx_mark_failed = MagicMock()
 
         with self.assertRaises(TimeoutError):
@@ -2098,7 +2501,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        mock_cur.execute.side_effect = Exception("DPI-1067: call timeout of 13000 ms exceeded")
+        mock_cur.execute.side_effect = Exception(
+            "DPI-1067: call timeout of 13000 ms exceeded"
+        )
         provider._onnx_mark_failed = MagicMock()
 
         with self.assertRaises(TimeoutError):
@@ -2117,7 +2522,9 @@ class TestOraclePlugin(unittest.TestCase):
         provider._pool = MagicMock()
         provider._pool.acquire.return_value = mock_conn
 
-        mock_cur.fetchall.side_effect = Exception("DPI-1067: call timeout of 13000 ms exceeded")
+        mock_cur.fetchall.side_effect = Exception(
+            "DPI-1067: call timeout of 13000 ms exceeded"
+        )
 
         with self.assertRaises(TimeoutError) as ctx:
             provider._execute_hybrid_search(
@@ -2127,23 +2534,34 @@ class TestOraclePlugin(unittest.TestCase):
                 fetch_k=10,
                 tgt="any",
             )
-        self.assertIn(f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s", str(ctx.exception))
+        self.assertIn(
+            f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s",
+            str(ctx.exception),
+        )
 
     def test_dpi_1040_pool_timeout_clean_fallback(self):
         provider = oracle_plugin.OracleMemoryProvider()
         provider._pool = MagicMock()
         provider._table = "HERMES_AGENT_MEMORY"
         provider._onnx_model = "BGE_BASE_EN_V1_5"
-        provider._pool.acquire.side_effect = Exception("DPI-1040: connection pool wait timeout of 5000 ms exceeded")
+        provider._pool.acquire.side_effect = Exception(
+            "DPI-1040: connection pool wait timeout of 5000 ms exceeded"
+        )
 
-        res = provider.handle_tool_call("oracle_search", {"query": "starved pool query", "top_k": 5})
+        res = provider.handle_tool_call(
+            "oracle_search", {"query": "starved pool query", "top_k": 5}
+        )
         payload = json.loads(res)
         self.assertEqual(payload["count"], 0)
         self.assertTrue(payload["timed_out"])
-        self.assertIn(f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s", payload["result"])
+        self.assertIn(
+            f"timed out after {oracle_plugin._SEARCH_TIMEOUT_SECS:.0f}s",
+            payload["result"],
+        )
 
     def test_all_test_scripts_directory_structure(self):
         from pathlib import Path
+
         repo_dir = Path(__file__).resolve().parent.parent
         tests_dir = repo_dir / "tests"
         self.assertTrue(tests_dir.is_dir())
@@ -2195,8 +2613,20 @@ class TestOraclePlugin(unittest.TestCase):
         old_dt = now - timedelta(days=180)
 
         rows = [
-            {"memory_id": "m_old", "role": "fact", "content": "A detailed durable memory fact about infrastructure setup", "score": 0.8, "created_at": old_dt},
-            {"memory_id": "m_recent", "role": "fact", "content": "A detailed durable memory fact about infrastructure setup", "score": 0.8, "created_at": recent_dt},
+            {
+                "memory_id": "m_old",
+                "role": "fact",
+                "content": "A detailed durable memory fact about infrastructure setup",
+                "score": 0.8,
+                "created_at": old_dt,
+            },
+            {
+                "memory_id": "m_recent",
+                "role": "fact",
+                "content": "A detailed durable memory fact about infrastructure setup",
+                "score": 0.8,
+                "created_at": recent_dt,
+            },
         ]
         weighted = provider._apply_weights(rows)
         # Recent fact should outrank old fact
@@ -2211,9 +2641,24 @@ class TestOraclePlugin(unittest.TestCase):
     def test_apply_weights_role_multiplier(self):
         provider = oracle_plugin.OracleMemoryProvider()
         rows = [
-            {"memory_id": "m_turn", "role": "turn", "content": "Long enough turn content text to avoid short penalty", "score": 0.8},
-            {"memory_id": "m_fact", "role": "fact", "content": "Long enough fact content text to avoid short penalty", "score": 0.8},
-            {"memory_id": "m_user", "role": "user", "content": "Long enough user content text to avoid short penalty", "score": 0.8},
+            {
+                "memory_id": "m_turn",
+                "role": "turn",
+                "content": "Long enough turn content text to avoid short penalty",
+                "score": 0.8,
+            },
+            {
+                "memory_id": "m_fact",
+                "role": "fact",
+                "content": "Long enough fact content text to avoid short penalty",
+                "score": 0.8,
+            },
+            {
+                "memory_id": "m_user",
+                "role": "user",
+                "content": "Long enough user content text to avoid short penalty",
+                "score": 0.8,
+            },
         ]
         weighted = provider._apply_weights(rows)
         # fact (1.0) > user (0.9) > turn (0.75)
@@ -2227,8 +2672,18 @@ class TestOraclePlugin(unittest.TestCase):
     def test_apply_weights_telemetry_penalty(self):
         provider = oracle_plugin.OracleMemoryProvider()
         rows = [
-            {"memory_id": "m_tel", "role": "fact", "content": "[skill_usage] used oracle-import for data", "score": 0.9},
-            {"memory_id": "m_normal", "role": "fact", "content": "Normal fact about python and oracle db", "score": 0.7},
+            {
+                "memory_id": "m_tel",
+                "role": "fact",
+                "content": "[skill_usage] used oracle-import for data",
+                "score": 0.9,
+            },
+            {
+                "memory_id": "m_normal",
+                "role": "fact",
+                "content": "Normal fact about python and oracle db",
+                "score": 0.7,
+            },
         ]
         weighted = provider._apply_weights(rows)
         self.assertEqual(weighted[0]["memory_id"], "m_normal")
@@ -2239,7 +2694,12 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         rows = [
             {"memory_id": "m_short", "role": "fact", "content": "short", "score": 0.8},
-            {"memory_id": "m_long", "role": "fact", "content": "This content is definitely longer than 25 characters", "score": 0.8},
+            {
+                "memory_id": "m_long",
+                "role": "fact",
+                "content": "This content is definitely longer than 25 characters",
+                "score": 0.8,
+            },
         ]
         weighted = provider._apply_weights(rows)
         self.assertEqual(weighted[0]["memory_id"], "m_long")
@@ -2253,8 +2713,20 @@ class TestOraclePlugin(unittest.TestCase):
         mock_cur = MagicMock()
         now = datetime.now(timezone.utc)
         rows = [
-            {"memory_id": "m_old", "role": "fact", "content": "Detailed long content text for older memory", "score": 0.8, "created_at": now - timedelta(days=150)},
-            {"memory_id": "m_new", "role": "fact", "content": "Detailed long content text for newer memory", "score": 0.8, "created_at": now - timedelta(days=2)},
+            {
+                "memory_id": "m_old",
+                "role": "fact",
+                "content": "Detailed long content text for older memory",
+                "score": 0.8,
+                "created_at": now - timedelta(days=150),
+            },
+            {
+                "memory_id": "m_new",
+                "role": "fact",
+                "content": "Detailed long content text for newer memory",
+                "score": 0.8,
+                "created_at": now - timedelta(days=2),
+            },
         ]
         weighted = provider._apply_weights(rows, cur=mock_cur)
         self.assertEqual(weighted[0]["memory_id"], "m_new")
@@ -2265,7 +2737,13 @@ class TestOraclePlugin(unittest.TestCase):
         provider._table = "HERMES_AGENT_MEMORY"
         mock_cur = MagicMock()
         rows = [
-            {"memory_id": "m1", "role": "fact", "content": "Normal memory content", "score": 0.8, "created_at": None},
+            {
+                "memory_id": "m1",
+                "role": "fact",
+                "content": "Normal memory content",
+                "score": 0.8,
+                "created_at": None,
+            },
         ]
         result = provider._apply_weights(rows, cur=mock_cur)
         self.assertEqual(result, rows)
@@ -2275,9 +2753,24 @@ class TestOraclePlugin(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         # Row with None score, string score, non-dict item, tuple rows input
         rows = (
-            {"memory_id": "m_none", "role": "fact", "content": "Fact with None score text longer than 25 chars", "score": None},
-            {"memory_id": "m_str", "role": "fact", "content": "Fact with str score text longer than 25 chars", "score": "0.75"},
-            {"memory_id": "m_bad", "role": "fact", "content": "Fact with bad score text longer than 25 chars", "score": "not_a_number"},
+            {
+                "memory_id": "m_none",
+                "role": "fact",
+                "content": "Fact with None score text longer than 25 chars",
+                "score": None,
+            },
+            {
+                "memory_id": "m_str",
+                "role": "fact",
+                "content": "Fact with str score text longer than 25 chars",
+                "score": "0.75",
+            },
+            {
+                "memory_id": "m_bad",
+                "role": "fact",
+                "content": "Fact with bad score text longer than 25 chars",
+                "score": "not_a_number",
+            },
             "non_dict_noise",
             None,
         )
@@ -2300,8 +2793,20 @@ class TestOraclePlugin(unittest.TestCase):
         recent_ts = (now - timedelta(days=2)).timestamp()
 
         rows = [
-            {"memory_id": "m_date", "role": "fact", "content": "Long enough content to not trigger short penalty", "score": 1.0, "created_at": old_date},
-            {"memory_id": "m_ts", "role": "fact", "content": "Long enough content to not trigger short penalty", "score": 1.0, "created_at": recent_ts},
+            {
+                "memory_id": "m_date",
+                "role": "fact",
+                "content": "Long enough content to not trigger short penalty",
+                "score": 1.0,
+                "created_at": old_date,
+            },
+            {
+                "memory_id": "m_ts",
+                "role": "fact",
+                "content": "Long enough content to not trigger short penalty",
+                "score": 1.0,
+                "created_at": recent_ts,
+            },
         ]
         weighted = provider._apply_weights(rows)
         self.assertEqual(weighted[0]["memory_id"], "m_ts")
@@ -2341,12 +2846,15 @@ class TestOraclePlugin(unittest.TestCase):
         for name, (sql, _binds) in builders.items():
             with self.subTest(builder=name):
                 self.assertNotIn(
-                    "CASE WHEN role", sql,
+                    "CASE WHEN role",
+                    sql,
                     f"{name} builder must not rank by role before the top-k cut",
                 )
                 order_pos = sql.rindex("ORDER BY")
                 fetch_pos = sql.rindex("FETCH FIRST")
-                self.assertLess(order_pos, fetch_pos, f"{name} ORDER BY must precede FETCH FIRST")
+                self.assertLess(
+                    order_pos, fetch_pos, f"{name} ORDER BY must precede FETCH FIRST"
+                )
                 self.assertRegex(
                     sql[order_pos:fetch_pos],
                     r"ORDER BY (distance ASC|txt_score DESC)",
@@ -2356,13 +2864,29 @@ class TestOraclePlugin(unittest.TestCase):
     def test_skill_rows_weighted_below_facts_but_never_starved(self):
         provider = oracle_plugin.OracleMemoryProvider()
         self.assertIn("skill", oracle_plugin._WEIGHT_ROLE)
-        self.assertLess(oracle_plugin._WEIGHT_ROLE["skill"], oracle_plugin._WEIGHT_ROLE["fact"])
-        self.assertGreater(oracle_plugin._WEIGHT_ROLE["skill"], oracle_plugin._WEIGHT_ROLE["turn"])
+        self.assertLess(
+            oracle_plugin._WEIGHT_ROLE["skill"], oracle_plugin._WEIGHT_ROLE["fact"]
+        )
+        self.assertGreater(
+            oracle_plugin._WEIGHT_ROLE["skill"], oracle_plugin._WEIGHT_ROLE["turn"]
+        )
 
         now = datetime.now(timezone.utc)
         rows = [
-            {"memory_id": "m_fact", "role": "fact", "content": "A reasonably long factual memory row used for scoring", "score": 0.40, "created_at": now},
-            {"memory_id": "m_skill", "role": "skill", "content": "A reasonably long skill chunk row used for scoring", "score": 0.60, "created_at": now},
+            {
+                "memory_id": "m_fact",
+                "role": "fact",
+                "content": "A reasonably long factual memory row used for scoring",
+                "score": 0.40,
+                "created_at": now,
+            },
+            {
+                "memory_id": "m_skill",
+                "role": "skill",
+                "content": "A reasonably long skill chunk row used for scoring",
+                "score": 0.60,
+                "created_at": now,
+            },
         ]
         weighted = provider._apply_weights(rows)
         # a clearly closer skill chunk outranks a weaker fact
@@ -2370,8 +2894,20 @@ class TestOraclePlugin(unittest.TestCase):
 
         # at equal relevance the fact still wins (fresh rows: _apply_weights sorts in place)
         tied = [
-            {"memory_id": "m_fact", "role": "fact", "content": "A reasonably long factual memory row used for scoring", "score": 0.60, "created_at": now},
-            {"memory_id": "m_skill", "role": "skill", "content": "A reasonably long skill chunk row used for scoring", "score": 0.60, "created_at": now},
+            {
+                "memory_id": "m_fact",
+                "role": "fact",
+                "content": "A reasonably long factual memory row used for scoring",
+                "score": 0.60,
+                "created_at": now,
+            },
+            {
+                "memory_id": "m_skill",
+                "role": "skill",
+                "content": "A reasonably long skill chunk row used for scoring",
+                "score": 0.60,
+                "created_at": now,
+            },
         ]
         weighted = provider._apply_weights(tied)
         self.assertEqual(weighted[0]["memory_id"], "m_fact")
@@ -2379,11 +2915,39 @@ class TestOraclePlugin(unittest.TestCase):
     def test_diversify_rows_caps_chunks_per_skill(self):
         provider = oracle_plugin.OracleMemoryProvider()
         rows = [
-            {"memory_id": "s1", "role": "skill", "content": "[skill_ingest] [skill:sample-skill] chunk 0", "score": 0.9, "conv_ref": "sample-skill"},
-            {"memory_id": "s2", "role": "skill", "content": "[skill_ingest] [skill:sample-skill] chunk 1", "score": 0.8, "conv_ref": "sample-skill"},
-            {"memory_id": "s3", "role": "skill", "content": "[skill_ingest] [skill:sample-skill] chunk 2", "score": 0.7, "conv_ref": "sample-skill"},
-            {"memory_id": "f1", "role": "fact", "content": "A durable fact about the host", "score": 0.6},
-            {"memory_id": "f2", "role": "fact", "content": "Another durable fact about the host", "score": 0.5},
+            {
+                "memory_id": "s1",
+                "role": "skill",
+                "content": "[skill_ingest] [skill:sample-skill] chunk 0",
+                "score": 0.9,
+                "conv_ref": "sample-skill",
+            },
+            {
+                "memory_id": "s2",
+                "role": "skill",
+                "content": "[skill_ingest] [skill:sample-skill] chunk 1",
+                "score": 0.8,
+                "conv_ref": "sample-skill",
+            },
+            {
+                "memory_id": "s3",
+                "role": "skill",
+                "content": "[skill_ingest] [skill:sample-skill] chunk 2",
+                "score": 0.7,
+                "conv_ref": "sample-skill",
+            },
+            {
+                "memory_id": "f1",
+                "role": "fact",
+                "content": "A durable fact about the host",
+                "score": 0.6,
+            },
+            {
+                "memory_id": "f2",
+                "role": "fact",
+                "content": "Another durable fact about the host",
+                "score": 0.5,
+            },
         ]
         kept = provider._diversify_rows(rows)
         # third chunk of the same skill dropped; facts are never capped
@@ -2392,7 +2956,12 @@ class TestOraclePlugin(unittest.TestCase):
     def test_diversify_rows_falls_back_to_skill_tag(self):
         provider = oracle_plugin.OracleMemoryProvider()
         rows = [
-            {"memory_id": f"c{i}", "role": "skill", "content": f"[skill_ingest] [skill:alpha] chunk {i}", "score": 1.0 - i / 10.0}
+            {
+                "memory_id": f"c{i}",
+                "role": "skill",
+                "content": f"[skill_ingest] [skill:alpha] chunk {i}",
+                "score": 1.0 - i / 10.0,
+            }
             for i in range(4)
         ]
         # conv_ref is absent from search projections, so the [skill:<name>] tag identifies the source
@@ -2405,8 +2974,16 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertGreaterEqual(oracle_plugin._MAX_CHUNKS_PER_SOURCE, 1)
 
     def test_source_key_parsing(self):
-        self.assertEqual(oracle_plugin._source_key({"conv_ref": "sample-skill", "content": "x"}), "sample-skill")
-        self.assertEqual(oracle_plugin._source_key({"content": "[skill_ingest] [skill:alpha] chunk 1"}), "alpha")
+        self.assertEqual(
+            oracle_plugin._source_key({"conv_ref": "sample-skill", "content": "x"}),
+            "sample-skill",
+        )
+        self.assertEqual(
+            oracle_plugin._source_key(
+                {"content": "[skill_ingest] [skill:alpha] chunk 1"}
+            ),
+            "alpha",
+        )
         self.assertEqual(oracle_plugin._source_key({"content": "plain fact text"}), "")
         self.assertEqual(oracle_plugin._source_key("not-a-row"), "")
 
@@ -2420,6 +2997,7 @@ class TestOraclePlugin(unittest.TestCase):
 
     def test_metadata_version_consistency(self):
         from pathlib import Path
+
         repo_dir = Path(__file__).resolve().parent.parent
 
         # 1. __init__.py
@@ -2444,7 +3022,9 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn('version = "1.1.402"', pyproject)
 
         # 5. skills/oracle-import/SKILL.md
-        skill_md = (repo_dir / "skills" / "oracle-import" / "SKILL.md").read_text(encoding="utf-8")
+        skill_md = (repo_dir / "skills" / "oracle-import" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("version: 1.1.402", skill_md)
 
         # 6. README.md & INSTALL.md
@@ -2457,14 +3037,29 @@ class TestOraclePlugin(unittest.TestCase):
         self.assertIn("v1.1.402", install_md)
 
         # 6b. The second bundled skill carries the version too
-        corpus_md = (repo_dir / "skills" / "oracle-skill-corpus" / "SKILL.md").read_text(encoding="utf-8")
+        corpus_md = (
+            repo_dir / "skills" / "oracle-skill-corpus" / "SKILL.md"
+        ).read_text(encoding="utf-8")
         self.assertIn("version: 1.1.402", corpus_md)
         changelog = (repo_dir / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## [1.1.402]", changelog)
 
         # 7. Release notes policy (only current version maintained)
         self.assertTrue((repo_dir / "RELEASE_NOTES_1.1.402.md").is_file())
-        for old_name in ["RELEASE_NOTES_1.1.400.md", "RELEASE_NOTES_1.1.302.md", "RELEASE_NOTES_1.1.3.md", "RELEASE_NOTES_1.1.2.md", "RELEASE_NOTES_1.1.1.4.md", "RELEASE_NOTES_1.1.1.3.md", "RELEASE_NOTES_1.1.1.3.md", "RELEASE_NOTES_1.1.1.md", "RELEASE_NOTES_1.1.0.1.md", "RELEASE_NOTES_1.0.9.6.md", "RELEASE_NOTES_1.0.9.5.md", "RELEASE_NOTES_1.0.9.4.2.md"]:
+        for old_name in [
+            "RELEASE_NOTES_1.1.400.md",
+            "RELEASE_NOTES_1.1.302.md",
+            "RELEASE_NOTES_1.1.3.md",
+            "RELEASE_NOTES_1.1.2.md",
+            "RELEASE_NOTES_1.1.1.4.md",
+            "RELEASE_NOTES_1.1.1.3.md",
+            "RELEASE_NOTES_1.1.1.3.md",
+            "RELEASE_NOTES_1.1.1.md",
+            "RELEASE_NOTES_1.1.0.1.md",
+            "RELEASE_NOTES_1.0.9.6.md",
+            "RELEASE_NOTES_1.0.9.5.md",
+            "RELEASE_NOTES_1.0.9.4.2.md",
+        ]:
             # read-only: a test must never delete files from the checkout
             self.assertFalse((repo_dir / old_name).exists(), old_name)
 
@@ -2473,8 +3068,10 @@ class TestOraclePlugin(unittest.TestCase):
         # master on, which is no drift. git resolves both (packed refs, linked
         # worktrees), and only a tag off master's line fails (#51).
         self.assertNotEqual(
-            tests.conftest.release_tag_state(repo_dir, "v1.1.402"), "diverged",
-            "tag v1.1.402 is not on the local master's line")
+            tests.conftest.release_tag_state(repo_dir, "v1.1.402"),
+            "diverged",
+            "tag v1.1.402 is not on the local master's line",
+        )
 
         # 9. Plugin install-metadata revision matches the published tag.
         # Hermes records a fresh install's revision as the 40-char commit SHA, and
@@ -2486,20 +3083,22 @@ class TestOraclePlugin(unittest.TestCase):
             if "oracle" in meta_data:
                 rev = meta_data["oracle"].get("revision")
                 self.assertIsInstance(rev, str)
-                self.assertTrue(
-                    rev,
-                    "install-metadata revision must not be empty")
+                self.assertTrue(rev, "install-metadata revision must not be empty")
                 expected = {"v1.1.402"}
                 installed = Path.home() / ".hermes" / "plugins" / "oracle"
                 if (installed / ".git").is_dir():
                     head = _subprocess_run(
                         ["git", "-C", str(installed), "rev-parse", "HEAD"],
-                        capture_output=True, text=True).stdout.strip()
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
                     if head and len(head) == 40:
                         expected.add(head)
                 tag_git = _subprocess_run(
                     ["git", "-C", str(repo_dir), "rev-parse", "v1.1.401^{commit}"],
-                    capture_output=True, text=True).stdout.strip()
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
                 if tag_git and len(tag_git) == 40:
                     expected.add(tag_git)
                 self.assertIn(rev, expected)
@@ -2518,7 +3117,9 @@ class TestOraclePlugin(unittest.TestCase):
 
         target = os.environ.get("HERMES_ORACLE_DRIFT_DIR", "").strip()
         if not target:
-            self.skipTest("set HERMES_ORACLE_DRIFT_DIR=<installed plugin dir> to run the read-only drift check")
+            self.skipTest(
+                "set HERMES_ORACLE_DRIFT_DIR=<installed plugin dir> to run the read-only drift check"
+            )
         repo_dir = Path(__file__).resolve().parent.parent
         plugin_dir = Path(target).expanduser()
         if not plugin_dir.is_dir():
@@ -2527,38 +3128,73 @@ class TestOraclePlugin(unittest.TestCase):
             self.skipTest("checkout and installed plugin are the same directory")
 
         ignored = {
-            ".git", ".venv", "__pycache__", ".pytest_cache", "build", "dist", "uv.lock",
-            "backups", "backfills", ".entire", ".claude", ".agents", ".jules",
+            ".git",
+            ".venv",
+            "__pycache__",
+            ".pytest_cache",
+            "build",
+            "dist",
+            "uv.lock",
+            "backups",
+            "backfills",
+            ".entire",
+            ".claude",
+            ".agents",
+            ".jules",
         }
 
         def files(base: Path) -> set:
             out = set()
             for root, dirs, names in os.walk(base):
-                dirs[:] = [d for d in dirs if d not in ignored and not d.endswith(".egg-info")]
+                dirs[:] = [
+                    d for d in dirs if d not in ignored and not d.endswith(".egg-info")
+                ]
                 for n in names:
-                    if n.endswith((".pyc", ".lock", ".bak")) or ".bak-" in n or n == "CLAUDE.md":
+                    if (
+                        n.endswith((".pyc", ".lock", ".bak"))
+                        or ".bak-" in n
+                        or n == "CLAUDE.md"
+                    ):
                         continue
                     out.add((Path(root) / n).relative_to(base))
             return out
 
         repo_files, inst_files = files(repo_dir), files(plugin_dir)
-        self.assertEqual(sorted(map(str, repo_files - inst_files)), [], "files missing from installed plugin")
-        self.assertEqual(sorted(map(str, inst_files - repo_files)), [], "extra files in installed plugin")
-        drift = [str(r) for r in sorted(repo_files)
-                 if not filecmp.cmp(str(repo_dir / r), str(plugin_dir / r), shallow=False)]
-        self.assertEqual(drift, [], "content drift between checkout and installed plugin")
+        self.assertEqual(
+            sorted(map(str, repo_files - inst_files)),
+            [],
+            "files missing from installed plugin",
+        )
+        self.assertEqual(
+            sorted(map(str, inst_files - repo_files)),
+            [],
+            "extra files in installed plugin",
+        )
+        drift = [
+            str(r)
+            for r in sorted(repo_files)
+            if not filecmp.cmp(str(repo_dir / r), str(plugin_dir / r), shallow=False)
+        ]
+        self.assertEqual(
+            drift, [], "content drift between checkout and installed plugin"
+        )
 
     def test_suite_never_writes_outside_checkout(self):
         """Guard: no test may copy into, delete from, or link the installed plugin
         (backed at run time by the link guard in tests/conftest.py)."""
         from pathlib import Path
+
         tests_dir = Path(__file__).resolve().parent
         bad = []
         for f in tests_dir.glob("test_*.py"):
             if f.name not in _LINK_SCAN_EXEMPT:
                 bad.extend(_link_violations(f.name, f.read_text(encoding="utf-8")))
         own = Path(__file__).read_text(encoding="utf-8")
-        body = own[own.index("def test_zero_drift_with_installed_plugin"):own.index("def test_suite_never_writes_outside_checkout")]
+        body = own[
+            own.index("def test_zero_drift_with_installed_plugin") : own.index(
+                "def test_suite_never_writes_outside_checkout"
+            )
+        ]
         for pat in ("copy2(", "unlink(", "symlink_to(", "rmtree("):
             if pat in body:
                 bad.append(f"drift test uses {pat}")
@@ -2601,7 +3237,11 @@ def _link_violations(name: str, src: str) -> list:
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "_link_in_tmp":
                 body = list(node.body)
-                if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+                if (
+                    body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(getattr(body[0], "value", None), ast.Constant)
+                ):
                     body = body[1:]
                 code = "\n".join(ast.unparse(stmt) for stmt in body)
                 if "gettempdir()" not in code or ".relative_to(tmp)" not in code:
@@ -2617,5 +3257,3 @@ def _link_violations(name: str, src: str) -> list:
 
 if __name__ == "__main__":
     unittest.main()
-
-

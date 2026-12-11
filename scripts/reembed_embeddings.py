@@ -35,6 +35,7 @@ on purpose (no search reads them) are left as they are by nulls and reembed.
 Each worker owns a disjoint MEMORY_ID range, pages by keyset and commits per
 batch, so the job is interruptible and resumable via --checkpoint --resume.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -60,6 +61,8 @@ _DEFAULT_TABLE = "HERMES_AGENT_MEMORY"
 _DEFAULT_BATCH = 500
 _DEFAULT_TOL = 0.01
 _DEFAULT_WORKERS = 3
+
+
 def _embed_window_chars() -> int:
     """The provider's embedding window, read the way the provider reads it:
     HERMES_ORACLE_EMBED_TEXT_CHARS, an invalid value falls back to the default,
@@ -74,7 +77,9 @@ def _embed_window_chars() -> int:
     return max(100, min(8000, value))
 
 
-_MAX_CONTENT = _embed_window_chars()  # match plugin embedding window (same env var, same bounds)
+_MAX_CONTENT = (
+    _embed_window_chars()
+)  # match plugin embedding window (same env var, same bounds)
 _PGA_ERR = "ORA-04036"
 
 
@@ -151,7 +156,9 @@ def content_expr(alias: str) -> str:
     return f"DBMS_LOB.SUBSTR({alias}.content,{_MAX_CONTENT},1)"
 
 
-def partition_bounds(table: str, workers: int, nulls_only: bool = False) -> list[str | None]:
+def partition_bounds(
+    table: str, workers: int, nulls_only: bool = False
+) -> list[str | None]:
     """workers+1 MEMORY_ID boundaries splitting the table into equal ranges."""
     if workers <= 1:
         return [None, None]
@@ -160,7 +167,8 @@ def partition_bounds(table: str, workers: int, nulls_only: bool = False) -> list
     guard_serial(cur)
     where = (
         f"WHERE (embedding IS NULL OR embedding_model IS NULL) AND NOT {common.unembedded_by_design_sql()}"
-        if nulls_only else "WHERE embedding IS NOT NULL"
+        if nulls_only
+        else "WHERE embedding IS NOT NULL"
     )
     cur.execute(
         f"""SELECT MAX(memory_id) FROM (
@@ -196,15 +204,24 @@ class Counters:
     def snapshot(self) -> dict[str, int]:
         with self.lock:
             return {
-                "scanned": self.scanned, "matched": self.matched,
-                "mismatched": self.mismatched, "written": self.written,
+                "scanned": self.scanned,
+                "matched": self.matched,
+                "mismatched": self.mismatched,
+                "written": self.written,
                 "failed": self.failed,
             }
 
 
 def run_worker(
-    idx: int, lo: str | None, hi: str, args: argparse.Namespace, model: str,
-    table: str, counters: Counters, state: dict[str, Any], stop: threading.Event,
+    idx: int,
+    lo: str | None,
+    hi: str,
+    args: argparse.Namespace,
+    model: str,
+    table: str,
+    counters: Counters,
+    state: dict[str, Any],
+    stop: threading.Event,
 ) -> None:
     conn = connect()
     cur = conn.cursor()
@@ -221,7 +238,9 @@ def run_worker(
         while not stop.is_set():
             if args.mode == "nulls":
                 clauses = [
-                    "(m.embedding IS NULL OR m.embedding_model IS NULL)", "m.content IS NOT NULL", keep_unembedded,
+                    "(m.embedding IS NULL OR m.embedding_model IS NULL)",
+                    "m.content IS NOT NULL",
+                    keep_unembedded,
                 ]
             else:
                 clauses = ["m.embedding IS NOT NULL", "m.content IS NOT NULL"]
@@ -313,8 +332,13 @@ def run_worker(
                     except Exception:
                         pass
                     wait = min(30 * strikes, 180)
-                    logger.warning("worker %d: ORA-04036, backing off %ds (strike %d/%d)",
-                                   idx, wait, strikes, args.pga_max_retries)
+                    logger.warning(
+                        "worker %d: ORA-04036, backing off %ds (strike %d/%d)",
+                        idx,
+                        wait,
+                        strikes,
+                        args.pga_max_retries,
+                    )
                     stop.wait(wait)
                     continue
                 raise
@@ -359,10 +383,16 @@ def run(args: argparse.Namespace) -> int:
 
     if args.mode == "nulls":
         if args.batch_size > 25:
-            logger.info("mode=nulls: capping batch size from %d to 25 to stay strictly below Auto DOP threshold (~10s)", args.batch_size)
+            logger.info(
+                "mode=nulls: capping batch size from %d to 25 to stay strictly below Auto DOP threshold (~10s)",
+                args.batch_size,
+            )
             args.batch_size = 25
         if args.workers != 1:
-            logger.info("mode=nulls: enforcing workers=1 for strictly serial execution to prevent Auto-DOP hangs (was %d)", args.workers)
+            logger.info(
+                "mode=nulls: enforcing workers=1 for strictly serial execution to prevent Auto-DOP hangs (was %d)",
+                args.workers,
+            )
             args.workers = 1
     bounds = partition_bounds(table, args.workers, nulls_only=(args.mode == "nulls"))
     # The partition is a snapshot; rows inserted while the job runs would sort
@@ -370,8 +400,14 @@ def run(args: argparse.Namespace) -> int:
     # sentinel that sorts above every MEMORY_ID form in use.
     if bounds:
         bounds[-1] = args.hi_sentinel
-    logger.info("table=%s mode=%s model=%s workers=%d total_rows=%d",
-                table, args.mode, model, args.workers, args.total_rows)
+    logger.info(
+        "table=%s mode=%s model=%s workers=%d total_rows=%d",
+        table,
+        args.mode,
+        model,
+        args.workers,
+        args.total_rows,
+    )
 
     counters = Counters()
     stop = threading.Event()
@@ -381,11 +417,24 @@ def run(args: argparse.Namespace) -> int:
         st = dict((saved.get("workers") or {}).get(str(i), {}))
         st.setdefault("last_memory_id", None)
         states.append(st)
-        threads.append(threading.Thread(
-            target=run_worker,
-            args=(i, bounds[i], bounds[i + 1], args, model, table, counters, st, stop),
-            name=f"reembed-{i}", daemon=True,
-        ))
+        threads.append(
+            threading.Thread(
+                target=run_worker,
+                args=(
+                    i,
+                    bounds[i],
+                    bounds[i + 1],
+                    args,
+                    model,
+                    table,
+                    counters,
+                    st,
+                    stop,
+                ),
+                name=f"reembed-{i}",
+                daemon=True,
+            )
+        )
 
     t_start = time.time()
     for t in threads:
@@ -395,9 +444,15 @@ def run(args: argparse.Namespace) -> int:
         if not checkpoint:
             return
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        checkpoint.write_text(json.dumps(
-            {"mode": args.mode,
-             "workers": {str(i): st for i, st in enumerate(states)}}), encoding="utf-8")
+        checkpoint.write_text(
+            json.dumps(
+                {
+                    "mode": args.mode,
+                    "workers": {str(i): st for i, st in enumerate(states)},
+                }
+            ),
+            encoding="utf-8",
+        )
 
     while any(t.is_alive() for t in threads):
         time.sleep(30)
@@ -406,8 +461,13 @@ def run(args: argparse.Namespace) -> int:
         rate = snap["scanned"] / el if el else 0
         logger.info(
             "scanned=%d matched=%d mismatched=%d written=%d failed=%d  %.1f rows/s  %s",
-            snap["scanned"], snap["matched"], snap["mismatched"], snap["written"],
-            snap["failed"], rate, eta_text(args.total_rows, snap["scanned"], rate),
+            snap["scanned"],
+            snap["matched"],
+            snap["mismatched"],
+            snap["written"],
+            snap["failed"],
+            rate,
+            eta_text(args.total_rows, snap["scanned"], rate),
         )
         write_checkpoint()
         if args.limit and snap["scanned"] >= args.limit:
@@ -431,24 +491,60 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Re-embed/verify Oracle 26ai memory embeddings using only the in-database ONNX model."
     )
-    p.add_argument("--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE))
-    p.add_argument("--mode", choices=("verify", "stale", "reembed", "nulls"), default="verify")
-    p.add_argument("--onnx-model", default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL))
+    p.add_argument(
+        "--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE)
+    )
+    p.add_argument(
+        "--mode", choices=("verify", "stale", "reembed", "nulls"), default="verify"
+    )
+    p.add_argument(
+        "--onnx-model",
+        default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL),
+    )
     p.add_argument("--batch-size", type=int, default=_DEFAULT_BATCH)
-    p.add_argument("--workers", type=int, default=_DEFAULT_WORKERS,
-                   help="concurrent sessions; 4 is the measured ceiling, 8 hits ORA-04036")
-    p.add_argument("--tolerance", type=float, default=_DEFAULT_TOL,
-                   help="cosine distance above which a stored vector counts as stale")
-    p.add_argument("--limit", type=int, default=None, help="stop after roughly this many rows")
-    p.add_argument("--total-rows", type=int, default=0,
-                   help="rows the run will scan, for the ETA in the progress line only (default: no ETA)")
-    p.add_argument("--hi-sentinel", default="zzzzzzzzzzzzzzzzzzzz",
-                   help="upper bound for the final worker so rows inserted mid-run are covered")
-    p.add_argument("--pga-max-retries", type=int, default=5,
-                   help="ORA-04036 backoffs before a worker gives up on its range")
-    p.add_argument("--checkpoint", default=None, help="path to a resume checkpoint JSON")
-    p.add_argument("--resume", action="store_true", help="resume each worker from its checkpoint")
-    p.add_argument("--env-file", default=None, help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)")
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=_DEFAULT_WORKERS,
+        help="concurrent sessions; 4 is the measured ceiling, 8 hits ORA-04036",
+    )
+    p.add_argument(
+        "--tolerance",
+        type=float,
+        default=_DEFAULT_TOL,
+        help="cosine distance above which a stored vector counts as stale",
+    )
+    p.add_argument(
+        "--limit", type=int, default=None, help="stop after roughly this many rows"
+    )
+    p.add_argument(
+        "--total-rows",
+        type=int,
+        default=0,
+        help="rows the run will scan, for the ETA in the progress line only (default: no ETA)",
+    )
+    p.add_argument(
+        "--hi-sentinel",
+        default="zzzzzzzzzzzzzzzzzzzz",
+        help="upper bound for the final worker so rows inserted mid-run are covered",
+    )
+    p.add_argument(
+        "--pga-max-retries",
+        type=int,
+        default=5,
+        help="ORA-04036 backoffs before a worker gives up on its range",
+    )
+    p.add_argument(
+        "--checkpoint", default=None, help="path to a resume checkpoint JSON"
+    )
+    p.add_argument(
+        "--resume", action="store_true", help="resume each worker from its checkpoint"
+    )
+    p.add_argument(
+        "--env-file",
+        default=None,
+        help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)",
+    )
     args = p.parse_args()
     sys.exit(run(args))
 

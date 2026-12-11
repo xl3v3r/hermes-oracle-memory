@@ -43,8 +43,18 @@ SECRET_ERROR = (
     "dsn=dbhost.example.invalid:1522/private_service_low user=APP_OWNER"
 )
 SECRETS = (
-    SECRET_CONTENT, "vault", "Marlow", SECRET_ID, "feedface", SECRET_SESSION, "DPY-6005",
-    "CONNECTION_ID", "dbhost", "example.invalid", "private_service_low", "APP_OWNER",
+    SECRET_CONTENT,
+    "vault",
+    "Marlow",
+    SECRET_ID,
+    "feedface",
+    SECRET_SESSION,
+    "DPY-6005",
+    "CONNECTION_ID",
+    "dbhost",
+    "example.invalid",
+    "private_service_low",
+    "APP_OWNER",
 )
 
 
@@ -59,7 +69,9 @@ def _counts(note):
 def _tuning(*capture):
     # sync_skills_tool: the operator's tool is offered, so all eight answer.
     return dict(
-        oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture), sync_skills_tool=True,
+        oracle_plugin._read_tuning(use_module_values=True),
+        capture=frozenset(capture),
+        sync_skills_tool=True,
     )
 
 
@@ -106,7 +118,13 @@ def _json_tool_error(msg, *args, **kwargs):
 
 
 def _canned(name):
-    return json.dumps({"result": f"canned reply of {name}", "count": 2, "results": [{"memory_id": "m1"}]})
+    return json.dumps(
+        {
+            "result": f"canned reply of {name}",
+            "count": 2,
+            "results": [{"memory_id": "m1"}],
+        }
+    )
 
 
 class TestAbsentAtZero(unittest.TestCase):
@@ -132,7 +150,9 @@ class TestAbsentAtZero(unittest.TestCase):
             ("oracle_chunk", {"content": "a b c", "max_words": 0}),
             ("oracle_update", {}),
         ):
-            with patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error):
+            with patch.object(
+                oracle_plugin, "tool_error", side_effect=_json_tool_error
+            ):
                 direct = getattr(p, p._TOOL_HANDLERS[name])(dict(args))
                 out = p.handle_tool_call(name, dict(args))
             self.assertEqual(out, direct, name)
@@ -145,18 +165,30 @@ class TestAbsentAtZero(unittest.TestCase):
             json.dumps({"error": "Oracle memory not initialized: logon denied"}),
         )
         p = _pooled()
-        with patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error), \
-                patch.object(p, "_tool_get", side_effect=RuntimeError("ORA-03113: end-of-file")), \
-                self.assertLogs(oracle_plugin.logger, level="ERROR"):
-            self.assertEqual(p.handle_tool_call("oracle_nope", {}), '{"error": "Unknown tool: oracle_nope"}')
-            self.assertEqual(p.handle_tool_call("oracle_get", {}), '{"error": "ORA-03113: end-of-file"}')
+        with (
+            patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error),
+            patch.object(
+                p, "_tool_get", side_effect=RuntimeError("ORA-03113: end-of-file")
+            ),
+            self.assertLogs(oracle_plugin.logger, level="ERROR"),
+        ):
+            self.assertEqual(
+                p.handle_tool_call("oracle_nope", {}),
+                '{"error": "Unknown tool: oracle_nope"}',
+            )
+            self.assertEqual(
+                p.handle_tool_call("oracle_get", {}),
+                '{"error": "ORA-03113: end-of-file"}',
+            )
 
     def test_a_healthy_provider_next_to_a_lossy_one_stays_silent(self):
         # The counts are a provider's own: another provider's loss is not this one's.
         _lose(_pooled("sess-2"), background=3)
         p = _pooled()
         with patch.object(p, "_tool_get", return_value=_canned("oracle_get")):
-            self.assertEqual(p.handle_tool_call("oracle_get", {}), _canned("oracle_get"))
+            self.assertEqual(
+                p.handle_tool_call("oracle_get", {}), _canned("oracle_get")
+            )
 
 
 class TestPresentWhileACountIsAboveZero(unittest.TestCase):
@@ -184,7 +216,9 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
                 name,
             )
             self.assertEqual(got, json.loads(canned), name)  # same keys, same values
-            self.assertTrue(out.startswith(canned[:-1]), name)  # same bytes, the key appended
+            self.assertTrue(
+                out.startswith(canned[:-1]), name
+            )  # same bytes, the key appended
             self.assertEqual(list(json.loads(out))[-1], KEY, name)
 
     def test_after_a_dropped_turn_an_error_reply_carries_it(self):
@@ -194,7 +228,9 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
         p = _failed_start()
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             p.sync_turn(USER, "noted", session_id="s1")
-        got = json.loads(p.handle_tool_call("oracle_search", {"query": "deploy window"}))
+        got = json.loads(
+            p.handle_tool_call("oracle_search", {"query": "deploy window"})
+        )
         self.assertEqual(got["error"], "Oracle memory not initialized: logon denied")
         self.assertEqual(_counts(got[KEY]), ("1", "0", "0"))
         self.assertEqual(sorted(got), ["error", KEY])
@@ -202,12 +238,19 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
     def test_after_a_failed_write_a_success_reply_carries_it(self):
         p = _pooled()
         item = {
-            "memory_id": "turn_1", "session_id": "s1", "role": "turn", "content": USER,
-            "target": "memory", "metadata": {"kind": "turn"}, "embed": False,
+            "memory_id": "turn_1",
+            "session_id": "s1",
+            "role": "turn",
+            "content": USER,
+            "target": "memory",
+            "metadata": {"kind": "turn"},
+            "embed": False,
         }
-        with patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._write_item_with_retry(item)
         got = json.loads(p.handle_tool_call("oracle_search", {"query": "relay"}))
         self.assertEqual(got["result"], "No relevant memories found.")
@@ -217,10 +260,16 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
     def test_tool_error_replies_carry_it(self):
         # A refusal, an unknown tool, a bad argument and a handler that raised.
         p = _lose(_pooled(), lifecycle=4)
-        with patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error), \
-                patch.object(p, "_tool_get", side_effect=RuntimeError("ORA-03113: end-of-file")), \
-                patch.object(p, "_caller_refusal", side_effect=["", "", "refused: other caller"]), \
-                self.assertLogs(oracle_plugin.logger, level="ERROR"):
+        with (
+            patch.object(oracle_plugin, "tool_error", side_effect=_json_tool_error),
+            patch.object(
+                p, "_tool_get", side_effect=RuntimeError("ORA-03113: end-of-file")
+            ),
+            patch.object(
+                p, "_caller_refusal", side_effect=["", "", "refused: other caller"]
+            ),
+            self.assertLogs(oracle_plugin.logger, level="ERROR"),
+        ):
             replies = [
                 p.handle_tool_call("oracle_nope", {}),
                 p.handle_tool_call("oracle_get", {}),
@@ -232,10 +281,15 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
             got = json.loads(out)
             self.assertEqual(_counts(got[KEY]), ("0", "4", "0"))
             errors.append(got["error"])
-        self.assertEqual(errors, [
-            "Unknown tool: oracle_nope", "ORA-03113: end-of-file",
-            "memory_id and content (or tags) required", "refused: other caller",
-        ])
+        self.assertEqual(
+            errors,
+            [
+                "Unknown tool: oracle_nope",
+                "ORA-03113: end-of-file",
+                "memory_id and content (or tags) required",
+                "refused: other caller",
+            ],
+        )
 
     def test_the_note_follows_the_provider_s_running_totals(self):
         p = _pooled()
@@ -258,15 +312,22 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
         # dropped skill event.
         p = _pooled(SECRET_SESSION)
         item = {
-            "memory_id": SECRET_ID, "session_id": SECRET_SESSION, "role": "fact", "content": SECRET_CONTENT,
-            "target": "memory", "metadata": {"kind": "turn", "host": "dbhost"}, "embed": False,
+            "memory_id": SECRET_ID,
+            "session_id": SECRET_SESSION,
+            "role": "fact",
+            "content": SECRET_CONTENT,
+            "target": "memory",
+            "metadata": {"kind": "turn", "host": "dbhost"},
+            "embed": False,
         }
         sync = MagicMock()
         sync.resolve_skill_roots.side_effect = RuntimeError(SECRET_ERROR)
-        with patch.object(p, "_insert", side_effect=RuntimeError(SECRET_ERROR)), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                patch.object(oracle_plugin, "_sync_skills_module", return_value=sync), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert", side_effect=RuntimeError(SECRET_ERROR)),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            patch.object(oracle_plugin, "_sync_skills_module", return_value=sync),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._write_item_with_retry(item)
             p.on_memory_write("add", "memory", SECRET_CONTENT)
             p._write_stop.set()
@@ -308,7 +369,9 @@ class TestReplyShapes(unittest.TestCase):
             return p.handle_tool_call("oracle_get", {})
 
     def test_existing_bytes_are_kept(self):
-        canned = json.dumps({"result": "né — 東京", "score": 0.1, "big": 10 ** 20}, ensure_ascii=False)
+        canned = json.dumps(
+            {"result": "né — 東京", "score": 0.1, "big": 10**20}, ensure_ascii=False
+        )
         out = self._wrapped(canned)
         self.assertTrue(out.startswith(canned[:-1]))
         got = json.loads(out)
@@ -325,7 +388,15 @@ class TestReplyShapes(unittest.TestCase):
         # No tool answers this way in Hermes (tool_error is a JSON object
         # there); the test stub's error text does. A caller that parses the
         # reply must get what the handler wrote.
-        for canned in ("plain text", "error: Unknown tool: x", "[1, 2]", '"text"', "12", "", "{broken"):
+        for canned in (
+            "plain text",
+            "error: Unknown tool: x",
+            "[1, 2]",
+            '"text"',
+            "12",
+            "",
+            "{broken",
+        ):
             self.assertEqual(self._wrapped(canned), canned)
         stub = oracle_plugin.tool_error("refused")
         self.assertIs(self._wrapped(stub), stub)

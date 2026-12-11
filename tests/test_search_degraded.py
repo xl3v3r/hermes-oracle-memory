@@ -25,7 +25,12 @@ import __init__ as oracle_plugin  # noqa: E402
 PGA = "ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT"
 QUERY = "printer ticket 90417"
 NO_TERM = "?! .."
-EMBEDDING_ERROR = {"not_run": "vector", "reason": "embedding_error", "code": "ORA-04036", "answered_by": "text"}
+EMBEDDING_ERROR = {
+    "not_run": "vector",
+    "reason": "embedding_error",
+    "code": "ORA-04036",
+    "answered_by": "text",
+}
 COOLDOWN = {"not_run": "vector", "reason": "cooldown", "answered_by": "text"}
 PLAIN_EMPTY = {"result": "No relevant memories found.", "count": 0}
 
@@ -46,12 +51,20 @@ def _provider(**tuning):
     return p, conn, cur
 
 
-def _text_row(mid="m1", content="printer ticket 90417 was closed after the firmware rollback", score=80.0):
+def _text_row(
+    mid="m1",
+    content="printer ticket 90417 was closed after the firmware rollback",
+    score=80.0,
+):
     """A row as the text leg returns it: a text score, no distance."""
     return (mid, "s1", "a1", "fact", content, "memory", score, None, None, None)
 
 
-def _vector_row(mid="v1", content="the print queue stalled until the spooler was restarted", dist=0.2):
+def _vector_row(
+    mid="v1",
+    content="the print queue stalled until the spooler was restarted",
+    dist=0.2,
+):
     return (mid, "s1", "a1", "fact", content, "memory", 0, dist, None, None)
 
 
@@ -106,7 +119,11 @@ class TestEmbeddingFailure(unittest.TestCase):
 
     def test_the_flag_carries_the_code_and_never_the_error_text(self):
         p, _, cur = _provider()
-        _refuse_embedding(cur, PGA + " (session of APP_USER on db-host.example, dsn tcps://db-host.example:1522/svc)")
+        _refuse_embedding(
+            cur,
+            PGA
+            + " (session of APP_USER on db-host.example, dsn tcps://db-host.example:1522/svc)",
+        )
         raw = _search(p)
         self.assertEqual(json.loads(raw)["degraded"], EMBEDDING_ERROR)
         # Through the helper, so the port 1522 is asserted absent as a whole
@@ -154,7 +171,10 @@ class TestEmbeddingFailure(unittest.TestCase):
             conn.__enter__.return_value = conn
         bad_cur = bad.cursor.return_value.__enter__.return_value
         good_cur = good.cursor.return_value.__enter__.return_value
-        bad_cur.execute.side_effect = [RuntimeError(PGA), RuntimeError("ORA-03113: end-of-file on communication channel")]
+        bad_cur.execute.side_effect = [
+            RuntimeError(PGA),
+            RuntimeError("ORA-03113: end-of-file on communication channel"),
+        ]
         good_cur.fetchall.return_value = [_text_row()]
         p._pool.acquire.side_effect = [bad, good]
         reply = json.loads(_search(p))
@@ -166,7 +186,10 @@ class TestEmbeddingFailure(unittest.TestCase):
 
     def test_a_timeout_of_the_text_leg_is_a_timeout(self):
         p, _, cur = _provider()
-        cur.execute.side_effect = [RuntimeError(PGA), RuntimeError("DPY-4024: call timeout of 30000 ms exceeded")]
+        cur.execute.side_effect = [
+            RuntimeError(PGA),
+            RuntimeError("DPY-4024: call timeout of 30000 ms exceeded"),
+        ]
         reply = json.loads(_search(p))
         self.assertTrue(reply["timed_out"])
         self.assertEqual(reply["count"], 0)
@@ -175,7 +198,9 @@ class TestEmbeddingFailure(unittest.TestCase):
         # ORA-54401 is an embedding-side error that never started the
         # cooldown; it still does not, and the text leg answers.
         p, _, cur = _provider()
-        sent = _refuse_embedding(cur, "ORA-54401: ONNX runtime error: input exceeds 512 tokens")
+        sent = _refuse_embedding(
+            cur, "ORA-54401: ONNX runtime error: input exceeds 512 tokens"
+        )
         reply = json.loads(_search(p))
         self.assertEqual(reply["count"], 1)
         self.assertEqual(reply["degraded"], dict(EMBEDDING_ERROR, code="ORA-54401"))
@@ -186,15 +211,24 @@ class TestEmbeddingFailure(unittest.TestCase):
         # One statement and one scoring for every text-only answer.
         for ranking, want in (("weighted", 0.24), ("rrf", 0.5)):
             failing, _, cur = _provider(ranking=ranking)
-            _refuse_embedding(cur, rows=[_text_row(content="unrelated words for the text leg to return")])
+            _refuse_embedding(
+                cur,
+                rows=[_text_row(content="unrelated words for the text leg to return")],
+            )
             got = failing._execute_hybrid_search(cur, QUERY, "{printer}", 50)
             cooling, _, cur2 = _provider(ranking=ranking)
             cooling._onnx_failed_at = time.monotonic()
-            cur2.fetchall.return_value = [_text_row(content="unrelated words for the text leg to return")]
+            cur2.fetchall.return_value = [
+                _text_row(content="unrelated words for the text leg to return")
+            ]
             ref = cooling._execute_hybrid_search(cur2, QUERY, "{printer}", 50)
-            self.assertEqual([(r["memory_id"], r["score"]) for r in got], [("m1", want)], ranking)
+            self.assertEqual(
+                [(r["memory_id"], r["score"]) for r in got], [("m1", want)], ranking
+            )
             self.assertEqual(list(got), list(ref), ranking)
-            self.assertEqual(cur.execute.call_args[0][0], cur2.execute.call_args[0][0], ranking)
+            self.assertEqual(
+                cur.execute.call_args[0][0], cur2.execute.call_args[0][0], ranking
+            )
 
 
 class TestOtherErrorsBehaveAsBefore(unittest.TestCase):
@@ -205,19 +239,25 @@ class TestOtherErrorsBehaveAsBefore(unittest.TestCase):
             conn.__enter__.return_value = conn
         bad_cur = bad.cursor.return_value.__enter__.return_value
         good_cur = good.cursor.return_value.__enter__.return_value
-        bad_cur.execute.side_effect = RuntimeError("ORA-03113: end-of-file on communication channel")
+        bad_cur.execute.side_effect = RuntimeError(
+            "ORA-03113: end-of-file on communication channel"
+        )
         good_cur.fetchall.return_value = [_vector_row()]
         p._pool.acquire.side_effect = [bad, good]
         reply = json.loads(_search(p))
         self.assertEqual([r["memory_id"] for r in reply["results"]], ["v1"])
         self.assertNotIn("degraded", reply)
-        self.assertEqual(bad_cur.execute.call_count, 1)  # no text leg on the broken session
+        self.assertEqual(
+            bad_cur.execute.call_count, 1
+        )  # no text leg on the broken session
         p._pool.drop.assert_called_once_with(bad)
         self.assertFalse(p._onnx_in_cooldown())
 
     def test_a_timeout_is_a_timeout_and_runs_no_text_leg(self):
         p, _, cur = _provider()
-        cur.execute.side_effect = RuntimeError("DPY-4024: call timeout of 30000 ms exceeded")
+        cur.execute.side_effect = RuntimeError(
+            "DPY-4024: call timeout of 30000 ms exceeded"
+        )
         with self.assertRaises(TimeoutError):
             p._execute_hybrid_search(cur, QUERY, "{printer}", 10)
         self.assertEqual(cur.execute.call_count, 1)
@@ -225,7 +265,10 @@ class TestOtherErrorsBehaveAsBefore(unittest.TestCase):
 
     def test_a_text_index_error_falls_back_to_the_vector_leg_unflagged(self):
         p, _, cur = _provider()
-        cur.execute.side_effect = [RuntimeError("DRG-50901: text query parser syntax error"), None]
+        cur.execute.side_effect = [
+            RuntimeError("DRG-50901: text query parser syntax error"),
+            None,
+        ]
         cur.fetchall.return_value = [_vector_row()]
         reply = json.loads(_search(p))
         self.assertEqual([r["memory_id"] for r in reply["results"]], ["v1"])
@@ -238,13 +281,15 @@ class TestOtherErrorsBehaveAsBefore(unittest.TestCase):
     def test_errors_that_are_not_about_the_embedding_run_no_text_leg(self):
         for error in (
             "ORA-00942: table or view does not exist",  # the statement, not the model
-            "'NoneType' object is not iterable",        # driver-level: handled as a broken session
+            "'NoneType' object is not iterable",  # driver-level: handled as a broken session
         ):
             p, _, cur = _provider()
             cur.execute.side_effect = RuntimeError(error)
             with self.assertRaises(RuntimeError) as cm:
                 p._execute_hybrid_search(cur, QUERY, "{printer}", 10)
-            self.assertIn("In-database ONNX hybrid search failed", str(cm.exception), error)
+            self.assertIn(
+                "In-database ONNX hybrid search failed", str(cm.exception), error
+            )
             self.assertEqual(cur.execute.call_count, 1, error)
             self.assertFalse(p._onnx_in_cooldown(), error)
 
@@ -292,13 +337,21 @@ class TestDegradedFlag(unittest.TestCase):
 
     def test_the_ora_51815_degradation_is_flagged(self):
         p, _, cur = _provider()
-        sent = _refuse_embedding(cur, "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.")
+        sent = _refuse_embedding(
+            cur,
+            "ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.",
+        )
         with patch.object(oracle_plugin.time, "sleep"):
             reply = json.loads(_search(p))
         self.assertEqual([r["memory_id"] for r in reply["results"]], ["m1"])
         self.assertEqual(
             reply["degraded"],
-            {"not_run": "vector", "reason": "index_snapshot", "code": "ORA-51815", "answered_by": "text"},
+            {
+                "not_run": "vector",
+                "reason": "index_snapshot",
+                "code": "ORA-51815",
+                "answered_by": "text",
+            },
         )
         self.assertEqual(len(sent), oracle_plugin._51815_RETRIES + 1)
         self.assertFalse(p._onnx_in_cooldown())
@@ -316,7 +369,9 @@ class TestDegradedFlag(unittest.TestCase):
 
     def test_the_flag_survives_weighting_and_the_top_k_cut(self):
         p, _, cur = _provider()
-        _refuse_embedding(cur, rows=[_text_row(f"m{i}", score=90.0 - i) for i in range(6)])
+        _refuse_embedding(
+            cur, rows=[_text_row(f"m{i}", score=90.0 - i) for i in range(6)]
+        )
         rows = p._search(QUERY, top_k=3, rerank=True)
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows.degraded, EMBEDDING_ERROR)
@@ -327,19 +382,31 @@ class TestDegradedFlag(unittest.TestCase):
         p, _, cur = _provider()
         p._onnx_failed_at = time.monotonic()
         cur.fetchall.return_value = []
-        reply = json.loads(p.handle_tool_call("oracle_load_skill", {"action": "search", "query": QUERY}))
+        reply = json.loads(
+            p.handle_tool_call(
+                "oracle_load_skill", {"action": "search", "query": QUERY}
+            )
+        )
         self.assertEqual(reply["count"], 0)
         self.assertEqual(reply["degraded"], COOLDOWN)
         healthy, _, cur2 = _provider()
         cur2.fetchall.return_value = []
-        reply = json.loads(healthy.handle_tool_call("oracle_load_skill", {"action": "search", "query": QUERY}))
+        reply = json.loads(
+            healthy.handle_tool_call(
+                "oracle_load_skill", {"action": "search", "query": QUERY}
+            )
+        )
         self.assertEqual(sorted(reply), ["count", "skills"])
 
 
 class TestRecall(unittest.TestCase):
     @staticmethod
     def _recall_warnings(logs):
-        return [r for r in logs.records if r.levelname == "WARNING" and "recall" in r.getMessage()]
+        return [
+            r
+            for r in logs.records
+            if r.levelname == "WARNING" and "recall" in r.getMessage()
+        ]
 
     def test_recall_falls_back_to_the_text_leg_and_logs_one_warning(self):
         p, _, cur = _provider()
@@ -349,7 +416,9 @@ class TestRecall(unittest.TestCase):
             body = p.prefetch(QUERY)
         self.assertIn("printer ticket 90417 was closed", body)
         self.assertEqual(p.recall_status().count, 1)
-        self.assertEqual(len(sent), 2)  # one search for the turn: fused, then the text leg
+        self.assertEqual(
+            len(sent), 2
+        )  # one search for the turn: fused, then the text leg
         warnings = self._recall_warnings(logs)
         self.assertEqual(len(warnings), 1, [r.getMessage() for r in logs.records])
         self.assertIn("ORA-04036", warnings[0].getMessage())
@@ -391,9 +460,11 @@ class TestVectorModeDuringTheCooldown(unittest.TestCase):
         with self.assertRaises(oracle_plugin._PolicyError) as cm:
             p._search(QUERY, mode="vector", top_k=5)
         self.assertIn("in cooldown", str(cm.exception))
-        self.assertEqual(p._pool.acquire.call_count, 1)  # not retried as a session error
+        self.assertEqual(
+            p._pool.acquire.call_count, 1
+        )  # not retried as a session error
         p._pool.drop.assert_not_called()
-        conn.close.assert_called_once()                  # the healthy session returns to the pool
+        conn.close.assert_called_once()  # the healthy session returns to the pool
         cur.execute.assert_not_called()
 
     def test_the_tool_reports_the_refusal(self):
@@ -414,38 +485,55 @@ class TestWritePath(unittest.TestCase):
 
     def test_ora_04036_is_in_the_transient_class(self):
         self.assertTrue(oracle_plugin.OracleMemoryProvider._is_onnx_transient(PGA))
-        self.assertTrue(oracle_plugin.OracleMemoryProvider._is_onnx_transient("  " + PGA))
+        self.assertTrue(
+            oracle_plugin.OracleMemoryProvider._is_onnx_transient("  " + PGA)
+        )
 
-    def test_oracle_add_stores_the_row_with_a_null_embedding_and_queues_the_backfill(self):
+    def test_oracle_add_stores_the_row_with_a_null_embedding_and_queues_the_backfill(
+        self,
+    ):
         for error in self.ERRORS:
             p, conn, cur = _provider(add_similar_min=0)
             p._queue_embed_backfill = MagicMock()
             sent = _refuse_embedding(cur, error)
-            reply = json.loads(p.handle_tool_call("oracle_add", {"content": "The export runs nightly at 02:00"}))
+            reply = json.loads(
+                p.handle_tool_call(
+                    "oracle_add", {"content": "The export runs nightly at 02:00"}
+                )
+            )
             self.assertEqual(reply["result"], "Fact stored.", error)
             self.assertEqual(len(sent), 2, error)
             self.assertIn("VECTOR_EMBEDDING", sent[0], error)
             self.assertIn("INSERT", sent[1], error)
             self.assertNotIn("VECTOR_EMBEDDING", sent[1], error)
             conn.commit.assert_called_once()
-            p._queue_embed_backfill.assert_called_once_with(reply["memory_id"], "The export runs nightly at 02:00")
+            p._queue_embed_backfill.assert_called_once_with(
+                reply["memory_id"], "The export runs nightly at 02:00"
+            )
             self.assertFalse(p._onnx_in_cooldown(), error)
 
-    def test_oracle_update_stores_the_text_with_a_null_embedding_and_queues_the_backfill(self):
+    def test_oracle_update_stores_the_text_with_a_null_embedding_and_queues_the_backfill(
+        self,
+    ):
         for error in self.ERRORS:
             p, conn, cur = _provider()
             p._queue_embed_backfill = MagicMock()
             cur.rowcount = 1
             sent = _refuse_embedding(cur, error)
-            reply = json.loads(p.handle_tool_call(
-                "oracle_update", {"memory_id": "fact_1", "content": "The export now runs at 03:00"}
-            ))
+            reply = json.loads(
+                p.handle_tool_call(
+                    "oracle_update",
+                    {"memory_id": "fact_1", "content": "The export now runs at 03:00"},
+                )
+            )
             self.assertEqual(reply, {"result": "updated", "memory_id": "fact_1"}, error)
             self.assertEqual(len(sent), 2, error)
             self.assertIn("VECTOR_EMBEDDING", sent[0], error)
             self.assertIn("embedding = NULL", sent[1], error)
             conn.commit.assert_called_once()
-            p._queue_embed_backfill.assert_called_once_with("fact_1", "The export now runs at 03:00")
+            p._queue_embed_backfill.assert_called_once_with(
+                "fact_1", "The export now runs at 03:00"
+            )
             self.assertFalse(p._onnx_in_cooldown(), error)
 
 

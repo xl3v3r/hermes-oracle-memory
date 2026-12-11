@@ -3,6 +3,7 @@ git, and a master that moved on after the release is no failure. No DB.
 
 Every repository here is built in the temp dir.
 """
+
 import os
 import shutil
 import subprocess
@@ -17,16 +18,32 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import tests.conftest as conftest  # noqa: E402
 
 TAG = "v0.0.51"
-_IDENTITY = ("-c", "user.name=test", "-c", "user.email=test", "-c", "commit.gpgsign=false",
-             "-c", "tag.gpgsign=false", "-c", "protocol.file.allow=always")
+_IDENTITY = (
+    "-c",
+    "user.name=test",
+    "-c",
+    "user.email=test",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "tag.gpgsign=false",
+    "-c",
+    "protocol.file.allow=always",
+)
 
 
 def _git(repo, *args):
     # The caller's git configuration plays no part either.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    proc = subprocess.run(["git", *_IDENTITY, "-C", str(repo), *args], env=env,
-                          capture_output=True, text=True, timeout=120, check=False)
+    proc = subprocess.run(
+        ["git", *_IDENTITY, "-C", str(repo), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 
@@ -60,7 +77,10 @@ class TestReleaseTagState(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = _released(td)
             _commit(repo, "later-merge")
-            tag_file, master_file = repo / ".git/refs/tags" / TAG, repo / ".git/refs/heads/master"
+            tag_file, master_file = (
+                repo / ".git/refs/tags" / TAG,
+                repo / ".git/refs/heads/master",
+            )
             self.assertNotEqual(tag_file.read_text(), master_file.read_text())
             self.assertEqual(conftest.release_tag_state(repo, TAG), "branch-ahead")
 
@@ -101,20 +121,45 @@ class TestReleaseTagState(unittest.TestCase):
     def test_nothing_to_compare(self):
         with tempfile.TemporaryDirectory() as td:
             repo = _released(td)
-            self.assertEqual(conftest.release_tag_state(repo, "v0.0.52"), "unknown")       # no such tag
-            self.assertEqual(conftest.release_tag_state(repo, TAG, "main"), "unknown")     # no such branch
+            self.assertEqual(
+                conftest.release_tag_state(repo, "v0.0.52"), "unknown"
+            )  # no such tag
+            self.assertEqual(
+                conftest.release_tag_state(repo, TAG, "main"), "unknown"
+            )  # no such branch
             _git(repo, "checkout", "-q", "--detach")
-            _git(repo, "branch", "-D", "master")                                           # a detached CI head
+            _git(repo, "branch", "-D", "master")  # a detached CI head
             self.assertEqual(conftest.release_tag_state(repo, TAG), "unknown")
-            self.assertEqual(conftest.release_tag_state(Path(td) / "missing", TAG), "unknown")
+            self.assertEqual(
+                conftest.release_tag_state(Path(td) / "missing", TAG), "unknown"
+            )
 
     def test_shallow_clone_cannot_tell_which_came_first(self):
         with tempfile.TemporaryDirectory() as td:
             repo = _released(td)
             _commit(repo, "later-merge")
             shallow = Path(td) / "shallow"
-            _git(td, "clone", "-q", "--depth", "1", "--no-tags", "--branch", "master", repo.as_uri(), str(shallow))
-            _git(shallow, "fetch", "-q", "--depth", "1", "origin", f"refs/tags/{TAG}:refs/tags/{TAG}")
+            _git(
+                td,
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-tags",
+                "--branch",
+                "master",
+                repo.as_uri(),
+                str(shallow),
+            )
+            _git(
+                shallow,
+                "fetch",
+                "-q",
+                "--depth",
+                "1",
+                "origin",
+                f"refs/tags/{TAG}:refs/tags/{TAG}",
+            )
             self.assertEqual(conftest.release_tag_state(shallow, TAG), "unknown")
 
     def test_git_location_variables_of_the_caller_are_ignored(self):

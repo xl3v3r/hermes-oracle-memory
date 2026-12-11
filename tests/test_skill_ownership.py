@@ -51,7 +51,9 @@ def _write_skill(base: Path, dirname: str, name: str, body: str = "Body") -> Pat
     d = base / dirname
     d.mkdir(parents=True)
     f = d / "SKILL.md"
-    f.write_text(f"---\nname: {name}\ndescription: d\n---\n\n{body}\n", encoding="utf-8")
+    f.write_text(
+        f"---\nname: {name}\ndescription: d\n---\n\n{body}\n", encoding="utf-8"
+    )
     return f
 
 
@@ -60,7 +62,9 @@ class TestDeleteNeverTouchesSkillRows(unittest.TestCase):
         p, _, cur = _provider()
         for mid in ("skill:hostb:foo:c0", "skill:foo", "SKILL:foo:c3"):
             out = p.handle_tool_call("oracle_delete", {"memory_id": mid})
-            self.assertEqual(out, oracle_plugin.tool_error(oracle_plugin._SKILL_ROW_READONLY))
+            self.assertEqual(
+                out, oracle_plugin.tool_error(oracle_plugin._SKILL_ROW_READONLY)
+            )
         cur.execute.assert_not_called()
 
     def test_delete_sql_excludes_skill_role(self):
@@ -75,15 +79,21 @@ class TestDeleteNeverTouchesSkillRows(unittest.TestCase):
         p, _, cur = _provider(rowcount=0)
         with patch.object(p, "_is_skill_row", return_value=True):
             out = p.handle_tool_call("oracle_delete", {"memory_id": "odd-skill-row"})
-        self.assertEqual(out, oracle_plugin.tool_error(oracle_plugin._SKILL_ROW_READONLY))
+        self.assertEqual(
+            out, oracle_plugin.tool_error(oracle_plugin._SKILL_ROW_READONLY)
+        )
 
 
 class TestLifecycleIdentity(unittest.TestCase):
     def _run(self, p, action, name, home):
-        with patch("pathlib.Path.home", return_value=home), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}), \
-                patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]):
+        with (
+            patch("pathlib.Path.home", return_value=home),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}),
+            patch.object(
+                p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]
+            ),
+        ):
             p.on_skill_lifecycle(action, name)
 
     def test_frontmatter_name_is_the_identity(self):
@@ -94,11 +104,19 @@ class TestLifecycleIdentity(unittest.TestCase):
             with patch.object(p, "_insert_many", return_value=[]) as ins:
                 self._run(p, "edited", "dir-name", Path(td))
         rows = ins.call_args[0][0]
-        self.assertTrue(all(r["memory_id"].startswith("skill:hosta:front-name:c") for r in rows))
+        self.assertTrue(
+            all(r["memory_id"].startswith("skill:hosta:front-name:c") for r in rows)
+        )
         hash_sel = cur.execute.call_args_list[0]
         self.assertEqual(hash_sel[0][1], ("skill:hosta:front-name:c0",))
-        delete = [c for c in cur.execute.call_args_list if str(c[0][0]).lstrip().upper().startswith("DELETE")]
-        self.assertEqual(delete[0][0][1]["pfx"], ss.like_escape("skill:hosta:front-name:c") + "%")
+        delete = [
+            c
+            for c in cur.execute.call_args_list
+            if str(c[0][0]).lstrip().upper().startswith("DELETE")
+        ]
+        self.assertEqual(
+            delete[0][0][1]["pfx"], ss.like_escape("skill:hosta:front-name:c") + "%"
+        )
 
     def test_invalid_frontmatter_name_not_stored(self):
         p, conn, cur = _provider()
@@ -112,7 +130,9 @@ class TestLifecycleIdentity(unittest.TestCase):
     def test_invalid_event_names_ignored_on_caller_thread(self):
         p, conn, cur = _provider()
         started = []
-        with patch.object(p, "_start_sync_thread", side_effect=lambda t: (started.append(t), True)[1]):
+        with patch.object(
+            p, "_start_sync_thread", side_effect=lambda t: (started.append(t), True)[1]
+        ):
             for bad in ("../etc", "a*", "x/y", "[ab]", "", "a:b"):
                 p.on_skill_lifecycle("edited", bad)
                 p.on_skill_lifecycle("archived", bad)
@@ -121,19 +141,26 @@ class TestLifecycleIdentity(unittest.TestCase):
     def test_copy_live_in_another_profile_is_not_replaced(self):
         p, conn, cur = _provider()
         with tempfile.TemporaryDirectory() as td:
-            other = _write_skill(Path(td) / "other-profile" / "skills", "shared", "shared", "Other")
+            other = _write_skill(
+                Path(td) / "other-profile" / "skills", "shared", "shared", "Other"
+            )
             _write_skill(Path(td) / ".hermes" / "skills", "shared", "shared", "Mine")
             cur.fetchone.return_value = ("old-hash", str(other))
             with patch.object(p, "_insert_many", return_value=[]) as ins:
                 self._run(p, "edited", "shared", Path(td))
         ins.assert_not_called()
-        self.assertFalse(any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur)))
+        self.assertFalse(
+            any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur))
+        )
 
     def test_copy_whose_file_is_gone_is_replaced(self):
         p, conn, cur = _provider()
         with tempfile.TemporaryDirectory() as td:
             _write_skill(Path(td) / ".hermes" / "skills", "moved", "moved")
-            cur.fetchone.return_value = ("old-hash", str(Path(td) / "gone" / "moved" / "SKILL.md"))
+            cur.fetchone.return_value = (
+                "old-hash",
+                str(Path(td) / "gone" / "moved" / "SKILL.md"),
+            )
             with patch.object(p, "_insert_many", return_value=[]) as ins:
                 self._run(p, "edited", "moved", Path(td))
         ins.assert_called_once()
@@ -145,21 +172,33 @@ class TestLifecycleIdentity(unittest.TestCase):
             (Path(td) / ".hermes" / "skills").mkdir(parents=True)
             cur.fetchall.return_value = [("skill:hosta:arch:c0", "arch", str(other))]
             self._run(p, "archived", "arch", Path(td))
-        self.assertFalse(any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur)))
+        self.assertFalse(
+            any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur))
+        )
 
     def test_archive_finds_copy_by_stored_path(self):
         p, conn, cur = _provider()
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / ".hermes" / "skills").mkdir(parents=True)
             gone = Path(td) / ".hermes" / "skills" / "dir-name" / "SKILL.md"
-            cur.fetchall.return_value = [("skill:hosta:front-name:c0", "front-name", str(gone))]
+            cur.fetchall.return_value = [
+                ("skill:hosta:front-name:c0", "front-name", str(gone))
+            ]
             self._run(p, "archived", "dir-name", Path(td))
         sel = cur.execute.call_args_list[0][0]
         self.assertEqual(sel[1]["c0"], "skill:hosta:dir-name:c0")
         self.assertEqual(sel[1]["own"], ss.like_escape("skill:hosta:") + "%")
-        self.assertTrue(sel[1]["tail"].endswith(ss.like_escape(f"{os.sep}dir-name{os.sep}SKILL.md")))
-        deletes = [c[0][1] for c in cur.execute.call_args_list if str(c[0][0]).lstrip().upper().startswith("DELETE")]
-        self.assertEqual(deletes, [{"pfx": ss.like_escape("skill:hosta:front-name:c") + "%"}])
+        self.assertTrue(
+            sel[1]["tail"].endswith(ss.like_escape(f"{os.sep}dir-name{os.sep}SKILL.md"))
+        )
+        deletes = [
+            c[0][1]
+            for c in cur.execute.call_args_list
+            if str(c[0][0]).lstrip().upper().startswith("DELETE")
+        ]
+        self.assertEqual(
+            deletes, [{"pfx": ss.like_escape("skill:hosta:front-name:c") + "%"}]
+        )
 
 
 class TestArchiveAndPathsRound2(unittest.TestCase):
@@ -172,21 +211,29 @@ class TestArchiveAndPathsRound2(unittest.TestCase):
             live = _write_skill(Path(td) / ".hermes" / "skills", "baz", "foo")
             cur.fetchall.return_value = [("skill:hosta:foo:c0", "foo", str(live))]
             self._run(p, "archived", "foo", Path(td))
-        self.assertFalse(any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur)))
+        self.assertFalse(
+            any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur))
+        )
 
     def test_archive_keeps_live_deeply_nested_copy(self):
         p, conn, cur = _provider()
         with tempfile.TemporaryDirectory() as td:
-            live = _write_skill(Path(td) / ".hermes" / "skills" / "cat" / "sub", "deep", "deep2")
+            live = _write_skill(
+                Path(td) / ".hermes" / "skills" / "cat" / "sub", "deep", "deep2"
+            )
             cur.fetchall.return_value = [("skill:hosta:deep2:c0", "deep2", str(live))]
             self._run(p, "archived", "other", Path(td))
-        self.assertFalse(any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur)))
+        self.assertFalse(
+            any(s.lstrip().upper().startswith("DELETE") for s in _sqls(cur))
+        )
 
     def test_deeply_nested_skill_found_for_ingest(self):
         p, conn, cur = _provider()
         cur.fetchone.return_value = None
         with tempfile.TemporaryDirectory() as td:
-            _write_skill(Path(td) / ".hermes" / "skills" / "a" / "b", "nested", "nested")
+            _write_skill(
+                Path(td) / ".hermes" / "skills" / "a" / "b", "nested", "nested"
+            )
             (Path(td) / ".hermes" / "skills" / ".archive" / "x").mkdir(parents=True)
             with patch.object(p, "_insert_many", return_value=[]) as ins:
                 self._run(p, "edited", "nested", Path(td))
@@ -201,15 +248,24 @@ class TestArchiveAndPathsRound2(unittest.TestCase):
             _link_in_tmp(root / "linked", target.parent)
             info = ss.parse_skill_file(root / "linked" / "SKILL.md")
             assert info is not None
-            self.assertEqual(str(info.path), str(root / "linked" / "SKILL.md"))  # in-root path kept
+            self.assertEqual(
+                str(info.path), str(root / "linked" / "SKILL.md")
+            )  # in-root path kept
             # Hermes archives the link itself; the target stays.
             (root / ".archive").mkdir()
             (root / "linked").rename(root / ".archive" / "linked")
-            for stored in (str(root / "linked" / "SKILL.md"), str(target.resolve())):  # new row, pre-1.1.1.4 row
+            for stored in (
+                str(root / "linked" / "SKILL.md"),
+                str(target.resolve()),
+            ):  # new row, pre-1.1.1.4 row
                 cur.reset_mock()
-                cur.fetchall.return_value = [("skill:hosta:linked:c0", "linked", stored)]
+                cur.fetchall.return_value = [
+                    ("skill:hosta:linked:c0", "linked", stored)
+                ]
                 self._run(p, "archived", "linked", Path(td))
-                deletes = [s for s in _sqls(cur) if s.lstrip().upper().startswith("DELETE")]
+                deletes = [
+                    s for s in _sqls(cur) if s.lstrip().upper().startswith("DELETE")
+                ]
                 self.assertEqual(len(deletes), 1, stored)
 
     def test_ingest_rewrites_meta_only_or_moved_copy(self):
@@ -221,7 +277,10 @@ class TestArchiveAndPathsRound2(unittest.TestCase):
             for row, expect in (
                 ((h, str(f), 2), False),  # current: same hash, path, full
                 ((h, str(f), None), True),  # meta-only copy
-                ((h, str(Path(td) / "gone" / "mv" / "SKILL.md"), 2), True),  # recorded path is gone
+                (
+                    (h, str(Path(td) / "gone" / "mv" / "SKILL.md"), 2),
+                    True,
+                ),  # recorded path is gone
             ):
                 p, conn, cur = _provider()
                 cur.fetchone.return_value = row
@@ -237,12 +296,19 @@ class TestBulkSyncProfileGuard(unittest.TestCase):
         conn, cur = MagicMock(), MagicMock()
         provider._pool.acquire.return_value.__enter__.return_value = conn
         conn.cursor.return_value.__enter__.return_value = cur
-        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            tempfile.TemporaryDirectory() as other,
+        ):
             _write_skill(Path(td), "demo", "demo", "Mine")
             theirs = _write_skill(Path(other), "demo", "demo", "Theirs")
             path = {"<THEIRS>": str(theirs)}.get(stored_path, stored_path)
-            cur.fetchall.return_value = [("skill:hosta:demo:c0", "demo", "old-hash", path, "hosta", 2)]
-            res = ss.sync_skills_library(provider=provider, mode="meta", dirs=[td], host_tag="hosta", force=force)
+            cur.fetchall.return_value = [
+                ("skill:hosta:demo:c0", "demo", "old-hash", path, "hosta", 2)
+            ]
+            res = ss.sync_skills_library(
+                provider=provider, mode="meta", dirs=[td], host_tag="hosta", force=force
+            )
         return res, provider
 
     def test_copy_live_in_another_profile_is_not_replaced(self):
@@ -272,10 +338,18 @@ class TestPathHelpers(unittest.TestCase):
             self.assertFalse(ss.copy_is_current("x", str(link), "h", link, [root]))
             self.assertTrue(ss.copy_is_current("h", None, "h", link, [root]))
             # pre-1.1.1.4 row with the resolved target outside the roots: rewritten once
-            self.assertFalse(ss.copy_is_current("h", str(real.resolve()), "h", link, [root]))
+            self.assertFalse(
+                ss.copy_is_current("h", str(real.resolve()), "h", link, [root])
+            )
             # the target inside the roots (shared root reached through a link): current
-            self.assertTrue(ss.copy_is_current("h", str(real.resolve()), "h", link, [root, out]))
-            self.assertFalse(ss.copy_is_current("h", str(Path(td) / "gone" / "SKILL.md"), "h", link, [root]))
+            self.assertTrue(
+                ss.copy_is_current("h", str(real.resolve()), "h", link, [root, out])
+            )
+            self.assertFalse(
+                ss.copy_is_current(
+                    "h", str(Path(td) / "gone" / "SKILL.md"), "h", link, [root]
+                )
+            )
 
     def test_listing_matches_legacy_resolved_paths(self):
         with tempfile.TemporaryDirectory() as td:
@@ -301,11 +375,17 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
             entered.set()
             gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(a, "_skill_ingest_once", side_effect=ingest_a), \
-                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r, h, s=(): calls.append(("b", n))):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(a, "_skill_ingest_once", side_effect=ingest_a),
+            patch.object(
+                b,
+                "_skill_ingest_once",
+                side_effect=lambda n, r, h, s=(): calls.append(("b", n)),
+            ),
+        ):
             a.on_skill_lifecycle("edited", "same")
             self.assertTrue(entered.wait(5))
             b.on_skill_lifecycle("edited", "same")  # coalesced, not a second writer
@@ -313,7 +393,9 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
             gate.set()
             for t in list(a._sync_threads):
                 t.join(5)
-            for t in list(b._sync_threads):  # the coalesced event runs on b's own thread
+            for t in list(
+                b._sync_threads
+            ):  # the coalesced event runs on b's own thread
                 t.join(5)
         self.assertEqual(calls, [("a", "same"), ("b", "same")])
         self.assertNotIn(a._lifecycle_key("same"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
@@ -322,13 +404,21 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
         p, _, _ = _provider()
         p._pool_fingerprint = "fp1"
         held = []
-        with patch.object(p, "_start_sync_thread", side_effect=lambda t: (held.append(t), True)[1]), \
-                patch.object(p, "_skill_ingest_once"):
+        with (
+            patch.object(
+                p, "_start_sync_thread", side_effect=lambda t: (held.append(t), True)[1]
+            ),
+            patch.object(p, "_skill_ingest_once"),
+        ):
             p.on_skill_lifecycle("edited", "fp-skill")
             p._pool_fingerprint = "fp2"  # re-initialised before the writer ran
             held[0].run()
-        self.assertNotIn(("fp1", p._table, "fp-skill"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
-        self.assertNotIn(("fp2", p._table, "fp-skill"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
+        self.assertNotIn(
+            ("fp1", p._table, "fp-skill"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
+        self.assertNotIn(
+            ("fp2", p._table, "fp-skill"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
 
     def test_event_for_live_provider_survives_other_shutdown(self):
         a, _, _ = _provider()
@@ -340,11 +430,17 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
             entered.set()
             gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(a, "_skill_ingest_once", side_effect=ingest_a), \
-                patch.object(b, "_skill_ingest_once", side_effect=lambda n, r, h, s=(): calls.append(("b", n))):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(a, "_skill_ingest_once", side_effect=ingest_a),
+            patch.object(
+                b,
+                "_skill_ingest_once",
+                side_effect=lambda n, r, h, s=(): calls.append(("b", n)),
+            ),
+        ):
             a.on_skill_lifecycle("edited", "handoff")
             self.assertTrue(entered.wait(5))
             b.on_skill_lifecycle("edited", "handoff")
@@ -354,9 +450,13 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
                 t.join(5)
             for t in list(b._sync_threads):
                 t.join(5)
-            self.assertEqual(len(b._sync_threads), 1)  # tracked by b, so b.shutdown() joins it
+            self.assertEqual(
+                len(b._sync_threads), 1
+            )  # tracked by b, so b.shutdown() joins it
         self.assertEqual(calls, [("b", "handoff")])
-        self.assertNotIn(b._lifecycle_key("handoff"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
+        self.assertNotIn(
+            b._lifecycle_key("handoff"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
 
     def test_pending_event_of_stopping_provider_is_reported_not_silently_dropped(self):
         # #40: when the provider stops while a coalesced event waits and no
@@ -372,11 +472,13 @@ class TestWritersCoalescedPerProcess(unittest.TestCase):
             entered.set()
             gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(a, "_skill_ingest_once", side_effect=ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(a, "_skill_ingest_once", side_effect=ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             a.on_skill_lifecycle("edited", "drop")
             self.assertTrue(entered.wait(5))
             a.on_skill_lifecycle("edited", "drop")
@@ -403,7 +505,9 @@ class TestBackfillNeverWritesOutdatedVectors(unittest.TestCase):
     def test_update_guarded_by_null_embedding_and_same_content(self):
         p, conn, cur = _provider()
         p._embed_pending.extend([("m1", "text one"), ("m2", "text two")])
-        with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]):
+        with patch.object(
+            p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]
+        ):
             p._embed_worker_loop()  # inline: returns once the queue is empty
         # Per-row writes (#41): one guarded UPDATE + one commit per row.
         self.assertEqual(cur.execute.call_count, 2)
@@ -424,7 +528,9 @@ class TestBackfillNeverWritesOutdatedVectors(unittest.TestCase):
         big = "é" * 3000  # 6,000 UTF-8 bytes: over the plain-string limit
         p._embed_pending.extend([("m1", "short"), ("m2", big)])
         conn.createlob.side_effect = lambda typ, text: ("CLOB", text)
-        with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]):
+        with patch.object(
+            p, "_embed_many_tagged", return_value=[([0.1], "M"), ([0.2], "M")]
+        ):
             p._embed_worker_loop()
         # Per-row writes (#41): short text plain-bound, long text a temporary CLOB.
         self.assertEqual(cur.execute.call_count, 2)
@@ -480,27 +586,41 @@ class TestBulkSyncTrustsOnlyOwnOrSharedCopies(unittest.TestCase):
             assert skill is not None
             h = skill.hash or skill.content_hash
             subst = {"<H>": h, "<P>": str(skill.path)}
-            cur.fetchall.return_value = [tuple(subst.get(v, v) if isinstance(v, str) else v for v in r) for r in rows]
-            res = ss.sync_skills_library(provider=provider, mode=mode, dirs=[td], host_tag="hosta")
+            cur.fetchall.return_value = [
+                tuple(subst.get(v, v) if isinstance(v, str) else v for v in r)
+                for r in rows
+            ]
+            res = ss.sync_skills_library(
+                provider=provider, mode=mode, dirs=[td], host_tag="hosta"
+            )
         return res, provider
 
     def test_other_hosts_identical_copy_does_not_skip(self):
-        res, prov = self._sync([("skill:hostb:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", "hostb", None)])
+        res, prov = self._sync(
+            [("skill:hostb:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", "hostb", None)]
+        )
         self.assertEqual(res["indexed"], 1)
         self.assertEqual(prov._insert_many.call_count, 1)
 
     def test_shared_corpus_identical_copy_skips(self):
-        res, prov = self._sync([("skill:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", None, None)])
+        res, prov = self._sync(
+            [("skill:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", None, None)]
+        )
         self.assertEqual(res["skipped"], 1)
         prov._insert_many.assert_not_called()
 
     def test_full_sync_replaces_own_meta_only_copy(self):
-        res, prov = self._sync([("skill:hosta:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", "hosta", None)], mode="full")
+        res, prov = self._sync(
+            [("skill:hosta:demo:c0", "demo", "<H>", "/x/demo/SKILL.md", "hosta", None)],
+            mode="full",
+        )
         self.assertEqual(res["mode"], "full")  # the keyword mode is honoured
         self.assertEqual(res["updated"], 1)
         rows = prov._insert_many.call_args[0][0]
         self.assertIn("total_chunks", rows[0]["metadata"])
-        res, prov = self._sync([("skill:hosta:demo:c0", "demo", "<H>", "<P>", "hosta", 3)], mode="full")
+        res, prov = self._sync(
+            [("skill:hosta:demo:c0", "demo", "<H>", "<P>", "hosta", 3)], mode="full"
+        )
         self.assertEqual(res["skipped"], 1)
 
 

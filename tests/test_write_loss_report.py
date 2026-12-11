@@ -32,13 +32,17 @@ import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 USER = "please remember that the deploy window is Tuesday"
-MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+MESSAGES = [
+    {"role": "user", "content": "a message long enough to be kept as session notes"}
+]
 SUMMARY = "oracle write loss"
 ZERO = {"background": 0, "lifecycle": 0}
 
 
 def _tuning(*capture):
-    return dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture))
+    return dict(
+        oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture)
+    )
 
 
 def _failed_start(*capture):
@@ -81,7 +85,9 @@ def _settle(p):
     deadline = time.monotonic() + 10
     while p._write_queue.unfinished_tasks and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert not p._write_queue.unfinished_tasks, "the background writer did not finish its queue"
+    assert (
+        not p._write_queue.unfinished_tasks
+    ), "the background writer did not finish its queue"
     _drain(p)
 
 
@@ -143,8 +149,10 @@ class TestCaptureWithoutPool(unittest.TestCase):
         dead._write_stop.set()
         live = _pooled()
         oracle_plugin._register_live_provider(live)
-        with patch.object(live, "_insert") as ins, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(live, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             dead.sync_turn(USER, "noted", session_id="s1")
             _drain(live)
         ins.assert_called_once()
@@ -168,8 +176,14 @@ class TestCaptureWithoutPool(unittest.TestCase):
         # The same hook swallowed its own errors at DEBUG: a note that is not
         # built or not queued is lost like any other row.
         p = _pooled()
-        with patch.object(p, "_queue_background_insert", side_effect=RuntimeError("can't start new thread\nmore")), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(
+                p,
+                "_queue_background_insert",
+                side_effect=RuntimeError("can't start new thread\nmore"),
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
         drops = [m for m in _messages(cm) if "oracle background insert dropped" in m]
         self.assertEqual(len(drops), 1)
@@ -207,13 +221,16 @@ class TestCaptureWithoutPool(unittest.TestCase):
 
     def test_healthy_provider_queues_both_rows_without_a_word(self):
         p = _pooled()
-        with patch.object(p, "_insert") as ins, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn(USER, "noted", session_id="s1")
             p.on_session_end(MESSAGES)
             _drain(p)
         self.assertEqual(
-            [c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["turn", "session_end"]
+            [c.kwargs["metadata"]["kind"] for c in ins.call_args_list],
+            ["turn", "session_end"],
         )
         h = p.health()
         self.assertEqual(h["write_drops"], ZERO)
@@ -231,11 +248,15 @@ class TestMemoryMirrorLoss(unittest.TestCase):
 
         def fail(**kw):
             threads.append(threading.get_ident())
-            raise RuntimeError("DPY-4005: timed out waiting for the connection pool\nHelp: see the manual")
+            raise RuntimeError(
+                "DPY-4005: timed out waiting for the connection pool\nHelp: see the manual"
+            )
 
-        with patch.object(p, "_insert", side_effect=fail), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_insert", side_effect=fail),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_memory_write("add", "memory", "user prefers metric units")
             _settle(p)
         msgs = _messages(cm)
@@ -259,11 +280,22 @@ class TestMemoryMirrorLoss(unittest.TestCase):
 
     def test_failed_delete_of_the_previous_mirror_is_reported_and_counted(self):
         p = _pooled()
-        with patch.object(p, "_insert") as ins, \
-                patch.object(p, "_delete_memory_mirror", side_effect=RuntimeError("ORA-03113: end-of-file")) as dele, \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            p.on_memory_write("replace", "user", "likes green tea", {"previous_content": "likes black tea"})
+        with (
+            patch.object(p, "_insert") as ins,
+            patch.object(
+                p,
+                "_delete_memory_mirror",
+                side_effect=RuntimeError("ORA-03113: end-of-file"),
+            ) as dele,
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
+            p.on_memory_write(
+                "replace",
+                "user",
+                "likes green tea",
+                {"previous_content": "likes black tea"},
+            )
             _settle(p)
         # Each attempt sends the new entry and the DELETE in one transaction
         # (#87); none is committed, so the previous mirror is the only row.
@@ -282,9 +314,11 @@ class TestMemoryMirrorLoss(unittest.TestCase):
 
     def test_every_failed_mirror_write_warns_and_is_counted(self):
         p = _pooled()
-        with patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_memory_write("add", "memory", "first entry")
             p.on_memory_write("add", "memory", "second entry")
             _settle(p)
@@ -293,11 +327,17 @@ class TestMemoryMirrorLoss(unittest.TestCase):
 
     def test_without_a_pool_the_mirror_is_reported_and_counted_as_a_drop(self):
         p = _failed_start()
-        with patch.object(p, "_insert") as ins, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_memory_write("add", "user", "user prefers metric units")
-            p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
-            p.on_memory_write("remove", "memory", "", {"previous_content": "gone entry"})
+            p.on_memory_write(
+                "replace", "memory", "new entry", {"previous_content": "old entry"}
+            )
+            p.on_memory_write(
+                "remove", "memory", "", {"previous_content": "gone entry"}
+            )
         ins.assert_not_called()
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 3)
@@ -328,18 +368,26 @@ class TestMemoryMirrorLoss(unittest.TestCase):
         with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             p.on_memory_write("read", "memory", "an entry")  # not a mirrored action
             p.on_memory_write("add", "memory", "")  # nothing to store
-            p.on_memory_write("remove", "memory", "", {"old_text": "gone"})  # no previous entry named
+            p.on_memory_write(
+                "remove", "memory", "", {"old_text": "gone"}
+            )  # no previous entry named
             p.on_memory_write("replace", "memory", "", {})
         self.assertEqual(p.health()["write_drops"], ZERO)
 
     def test_healthy_mirror_logs_and_counts_nothing(self):
         p = _pooled()
-        with patch.object(p, "_insert") as ins, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.on_memory_write("add", "user", "likes tea")
-            p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
+            p.on_memory_write(
+                "replace", "memory", "new entry", {"previous_content": "old entry"}
+            )
             p.on_memory_write("remove", "user", "", {"previous_content": "gone"})
-            p.on_memory_write("remove", "memory", "", {"old_text": "gone"})  # old mirror kept, by design
+            p.on_memory_write(
+                "remove", "memory", "", {"old_text": "gone"}
+            )  # old mirror kept, by design
             _settle(p)
         self.assertEqual(ins.call_count, 2)
         h = p.health()
@@ -361,32 +409,45 @@ class TestSkillEventLoss(unittest.TestCase):
 
     def _unresolvable(self):
         sync = MagicMock()
-        sync.resolve_skill_roots.side_effect = RuntimeError("no skill home\nsecond line")
+        sync.resolve_skill_roots.side_effect = RuntimeError(
+            "no skill home\nsecond line"
+        )
         return patch.object(oracle_plugin, "_sync_skills_module", return_value=sync)
 
     def test_unresolved_skill_roots_is_a_warning_naming_skill_and_action(self):
         p = _pooled()
-        with self._unresolvable(), \
-                patch.object(p, "_schedule_skill_lifecycle") as sched, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            self._unresolvable(),
+            patch.object(p, "_schedule_skill_lifecycle") as sched,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._on_skill_lifecycle_impl("edited", "demo-skill")
             p._on_skill_lifecycle_impl(action="archived", skill_name="demo-skill")
         sched.assert_not_called()
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 2)  # every event, never once-then-quiet
-        self.assertIn("on_skill_lifecycle: dropping edited event for skill 'demo-skill'", msgs[0])
-        self.assertIn("on_skill_lifecycle: dropping archived event for skill 'demo-skill'", msgs[1])
+        self.assertIn(
+            "on_skill_lifecycle: dropping edited event for skill 'demo-skill'", msgs[0]
+        )
+        self.assertIn(
+            "on_skill_lifecycle: dropping archived event for skill 'demo-skill'",
+            msgs[1],
+        )
         for m in msgs:
             self.assertIn("cannot resolve skill roots", m)
             self.assertIn("no skill home", m)
             self.assertNotIn("second line", m)
         self.assertEqual(p.health()["write_drops"], {"background": 0, "lifecycle": 2})
 
-    def test_unresolved_skill_roots_through_the_hook_is_counted_on_the_writing_provider(self):
+    def test_unresolved_skill_roots_through_the_hook_is_counted_on_the_writing_provider(
+        self,
+    ):
         p = _pooled()
         oracle_plugin._register_live_provider(p)
-        with self._unresolvable(), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            self._unresolvable(),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_skill_lifecycle("created", "demo-skill")
         self.assertIn("'demo-skill'", _messages(cm)[0])
         self.assertIn("created", _messages(cm)[0])
@@ -394,15 +455,19 @@ class TestSkillEventLoss(unittest.TestCase):
 
     def test_usage_row_that_fails_to_build_is_a_warning_naming_skill_and_action(self):
         p = _pooled("skill_usage")
-        with patch.object(p, "_queue_background_insert") as queued, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_queue_background_insert") as queued,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._on_skill_lifecycle_impl(
                 action="loaded", skill_name="probe", session_id="s1", ts=_BadTimestamp()
             )
         queued.assert_not_called()
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1)
-        self.assertIn("on_skill_lifecycle: dropping loaded event for skill 'probe'", msgs[0])
+        self.assertIn(
+            "on_skill_lifecycle: dropping loaded event for skill 'probe'", msgs[0]
+        )
         self.assertIn("usage row not built", msgs[0])
         self.assertIn("timestamp cannot be read", msgs[0])
         self.assertNotIn("second line", msgs[0])
@@ -410,14 +475,18 @@ class TestSkillEventLoss(unittest.TestCase):
 
     def test_healthy_events_log_and_count_nothing(self):
         p = _pooled("skill_usage")
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(p, "_schedule_skill_lifecycle") as sched, \
-                patch.object(p, "_insert") as ins, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(p, "_schedule_skill_lifecycle") as sched,
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._on_skill_lifecycle_impl("edited", "demo-skill")
-            p._on_skill_lifecycle_impl(action="loaded", skill_name="probe", session_id="s1")
+            p._on_skill_lifecycle_impl(
+                action="loaded", skill_name="probe", session_id="s1"
+            )
             _drain(p)
         sched.assert_called_once()
         self.assertEqual(sched.call_args[0][:2], ("demo-skill", "ingest"))
@@ -448,8 +517,10 @@ class TestLossSummary(unittest.TestCase):
 
     def test_session_end_states_the_counts_by_kind_once(self):
         p = self._lossy()
-        with patch.object(p, "_queue_background_insert"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_queue_background_insert"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
         self.assertEqual(len(_messages(cm)), 1)
         msg = _summaries(cm)[0]
@@ -471,8 +542,10 @@ class TestLossSummary(unittest.TestCase):
     def test_nothing_is_logged_when_every_count_is_zero(self):
         p = _pooled()
         p._write_worker = p._embed_worker = p._prefetch_thread = None
-        with patch.object(p, "_queue_background_insert"), \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_queue_background_insert"),
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.on_session_end(MESSAGES)
             p.shutdown()
         fresh = oracle_plugin.OracleMemoryProvider()
@@ -482,8 +555,10 @@ class TestLossSummary(unittest.TestCase):
 
     def test_not_logged_twice_for_the_same_counts_when_both_hooks_run(self):
         p = self._lossy()
-        with patch.object(p, "_queue_background_insert"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_queue_background_insert"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
             p.on_session_end(MESSAGES)
             p.shutdown()
@@ -492,8 +567,10 @@ class TestLossSummary(unittest.TestCase):
 
     def test_logged_again_when_a_count_moved_since_the_last_summary(self):
         p = self._lossy()
-        with patch.object(p, "_queue_background_insert"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_queue_background_insert"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
             p._record_drop("lifecycle")
             p.shutdown()
@@ -515,16 +592,20 @@ class TestLossSummary(unittest.TestCase):
         # The summary follows the drain: a row that fails while the writer is
         # being stopped is in the counts it states.
         p = _pooled()
-        with patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_insert", side_effect=RuntimeError("DPY-4005: timed out")),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.sync_turn(USER, "noted", session_id="s1")
             p.shutdown()
         got = _summaries(cm)
         self.assertEqual(len(got), 1)
         self.assertIn("1 write(s) dropped or failed", got[0])
         self.assertIn("write_failures=1", got[0])
-        self.assertEqual(_messages(cm).index(got[0]), len(_messages(cm)) - 1)  # after the row's own line
+        self.assertEqual(
+            _messages(cm).index(got[0]), len(_messages(cm)) - 1
+        )  # after the row's own line
 
     def test_start_up_failure_end_to_end(self):
         # A session on a provider whose start-up failed: two turns, the
@@ -536,7 +617,9 @@ class TestLossSummary(unittest.TestCase):
             p.on_session_end(MESSAGES)
             p.shutdown()
         msgs = _messages(cm)
-        self.assertEqual(len([m for m in msgs if "oracle background insert dropped" in m]), 3)
+        self.assertEqual(
+            len([m for m in msgs if "oracle background insert dropped" in m]), 3
+        )
         self.assertEqual(len(_summaries(cm)), 1)
         self.assertIn("3 write(s) dropped or failed", _summaries(cm)[0])
         self.assertIn("write_drops: background=3 lifecycle=0", _summaries(cm)[0])
@@ -582,7 +665,11 @@ class TestWriterThatCannotStart(unittest.TestCase):
             oracle_plugin._LIVE_PROVIDERS.clear()
 
     def _no_thread(self):
-        return patch.object(oracle_plugin, "_spawn_thread", side_effect=RuntimeError("can't start new thread\nmore"))
+        return patch.object(
+            oracle_plugin,
+            "_spawn_thread",
+            side_effect=RuntimeError("can't start new thread\nmore"),
+        )
 
     def _assert_one_line_and_no_count(self, p, cm, kind, prefix, session):
         msgs = _messages(cm)
@@ -595,44 +682,74 @@ class TestWriterThatCannotStart(unittest.TestCase):
 
     def test_turn_stays_queued_and_is_not_counted(self):
         p = _pooled()
-        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            self._no_thread(),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             try:
                 p.sync_turn(USER, "noted", session_id="s1")
             except RuntimeError as e:
-                self.fail(f"sync_turn raised into its caller with the row queued: {e!r}")
+                self.fail(
+                    f"sync_turn raised into its caller with the row queued: {e!r}"
+                )
         self._assert_one_line_and_no_count(p, cm, "turn", "turn", "s1")
         self.assertNotIn("deploy window", _messages(cm)[0])  # never the row content
         # A later turn starts the writer: both rows are stored, the count stays at zero.
-        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn(USER, "noted again", session_id="s1")
             _settle(p)
-        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["turn", "turn"])
+        self.assertEqual(
+            [c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["turn", "turn"]
+        )
         self.assertEqual(p.health()["write_drops"], ZERO)
 
     def test_session_note_stays_queued_and_is_not_counted(self):
         p = _pooled()
-        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            self._no_thread(),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
         self._assert_one_line_and_no_count(p, cm, "session_end", "sess", "sess-1")
         self.assertNotIn("not built", _messages(cm)[0])
         self.assertEqual(_summaries(cm), [])  # no loss, so no summary
-        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn(USER, "noted", session_id="s1")
             _settle(p)
             p._log_loss_summary("shutdown")
-        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["session_end", "turn"])
+        self.assertEqual(
+            [c.kwargs["metadata"]["kind"] for c in ins.call_args_list],
+            ["session_end", "turn"],
+        )
         self.assertEqual(p.health()["write_drops"], ZERO)
 
     def test_skill_use_row_stays_queued_and_is_not_counted(self):
         p = _pooled("turn", "skill_usage")
-        with self._no_thread(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            p._on_skill_lifecycle_impl(action="used", skill_name="probe", session_id="s1")
+        with (
+            self._no_thread(),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
+            p._on_skill_lifecycle_impl(
+                action="used", skill_name="probe", session_id="s1"
+            )
         self._assert_one_line_and_no_count(p, cm, "skill_usage", "skill", "s1")
         self.assertNotIn("on_skill_lifecycle: dropping", _messages(cm)[0])
-        with patch.object(p, "_insert") as ins, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn(USER, "noted", session_id="s1")
             _settle(p)
-        self.assertEqual([c.kwargs["metadata"]["kind"] for c in ins.call_args_list], ["skill_usage", "turn"])
+        self.assertEqual(
+            [c.kwargs["metadata"]["kind"] for c in ins.call_args_list],
+            ["skill_usage", "turn"],
+        )
         self.assertEqual(p.health()["write_drops"], ZERO)
 
     def test_the_line_names_the_row_by_what_it_has(self):
@@ -646,14 +763,26 @@ class TestWriterThatCannotStart(unittest.TestCase):
             (None, "", "s1", "kind=? memory_id=m_1 session=s1"),
         )
         for metadata, role, session_id, tail in rows:
-            with self.subTest(tail), self._no_thread(), \
-                    self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                p._queue_background_insert(memory_id="m_1", session_id=session_id, role=role, content="x",
-                                           target="memory", metadata=metadata,  # type: ignore[arg-type]
-                                           embed=False)
+            with (
+                self.subTest(tail),
+                self._no_thread(),
+                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+            ):
+                p._queue_background_insert(
+                    memory_id="m_1",
+                    session_id=session_id,
+                    role=role,
+                    content="x",
+                    target="memory",
+                    metadata=metadata,  # type: ignore[arg-type]
+                    embed=False,
+                )
             self.assertEqual(
                 _messages(cm),
-                ["oracle background insert: writer not started (can't start new thread); the row stays queued; " + tail],
+                [
+                    "oracle background insert: writer not started (can't start new thread); the row stays queued; "
+                    + tail
+                ],
             )
         self.assertEqual(p.health()["write_drops"], ZERO)
 
@@ -661,10 +790,20 @@ class TestWriterThatCannotStart(unittest.TestCase):
         # The other half of the old "except": nothing was queued, so the
         # note is lost and the report says so.
         p = _pooled()
-        with patch.object(oracle_plugin, "_is_internal_gateway_turn", side_effect=RuntimeError("boom")), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(
+                oracle_plugin,
+                "_is_internal_gateway_turn",
+                side_effect=RuntimeError("boom"),
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.on_session_end(MESSAGES)
-        drops = [m for m in _messages(cm) if m.startswith("oracle background insert dropped: session note not built")]
+        drops = [
+            m
+            for m in _messages(cm)
+            if m.startswith("oracle background insert dropped: session note not built")
+        ]
         self.assertEqual(len(drops), 1, _messages(cm))
         self.assertTrue(p._write_queue.empty())
         self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
@@ -673,7 +812,11 @@ class TestWriterThatCannotStart(unittest.TestCase):
     def test_the_readme_names_the_line_and_says_it_is_not_counted(self):
         with open(os.path.join(root_dir, "README.md"), encoding="utf-8") as fh:
             section = fh.read().split("### Write failures\n", 1)[1].split("\n#", 1)[0]
-        lines = [line for line in section.splitlines() if "`oracle background insert: writer not started`" in line]
+        lines = [
+            line
+            for line in section.splitlines()
+            if "`oracle background insert: writer not started`" in line
+        ]
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("not counted", lines[0])
 

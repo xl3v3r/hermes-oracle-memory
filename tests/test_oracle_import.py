@@ -10,7 +10,7 @@ root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 from scripts import import_conversations_ordered as importer
 
@@ -26,12 +26,16 @@ class TestOracleChunkAndImport(unittest.TestCase):
         self.assertEqual(res, "error")  # tool_error returns "error" via conftest mock
 
     def test_oracle_chunk_with_content(self):
-        res = self.provider.handle_tool_call("oracle_chunk", {"content": "Hello world text to chunk"})
+        res = self.provider.handle_tool_call(
+            "oracle_chunk", {"content": "Hello world text to chunk"}
+        )
         parsed = json.loads(res)
         self.assertEqual(parsed["result"], "chunked")
         self.assertEqual(parsed["count"], 2)
         self.assertEqual(parsed["memory_ids"], ["chk_1", "chk_2"])
-        self.provider._chunk_and_store.assert_called_once_with("Hello world text to chunk", 80, 10)
+        self.provider._chunk_and_store.assert_called_once_with(
+            "Hello world text to chunk", 80, 10
+        )
 
     def test_oracle_chunk_with_file_path_text(self):
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".txt") as tf:
@@ -39,7 +43,9 @@ class TestOracleChunkAndImport(unittest.TestCase):
             tf_path = tf.name
 
         try:
-            res = self.provider.handle_tool_call("oracle_chunk", {"file_path": tf_path, "max_words": 100})
+            res = self.provider.handle_tool_call(
+                "oracle_chunk", {"file_path": tf_path, "max_words": 100}
+            )
             parsed = json.loads(res)
             self.assertEqual(parsed["result"], "chunked")
             self.provider._chunk_and_store.assert_called_once_with(
@@ -64,10 +70,16 @@ class TestOracleChunkAndImport(unittest.TestCase):
             parsed = json.loads(res)
             self.assertEqual(parsed["result"], "chunked")
             expected_turns = [
-                {"sender": "human", "text": "How do I configure Oracle?", "conv_ref": ""},
+                {
+                    "sender": "human",
+                    "text": "How do I configure Oracle?",
+                    "conv_ref": "",
+                },
                 {"sender": "gpt", "text": "Use oracledb with wallet.", "conv_ref": ""},
             ]
-            self.provider._chunk_and_store.assert_called_once_with("", 80, 10, turns=expected_turns)
+            self.provider._chunk_and_store.assert_called_once_with(
+                "", 80, 10, turns=expected_turns
+            )
         finally:
             os.unlink(tf_path)
 
@@ -95,7 +107,9 @@ class TestOracleChunkAndImport(unittest.TestCase):
                     "conv_ref": "",
                 }
             ]
-            self.provider._chunk_and_store.assert_called_once_with("", 80, 10, turns=expected_turns)
+            self.provider._chunk_and_store.assert_called_once_with(
+                "", 80, 10, turns=expected_turns
+            )
         finally:
             os.unlink(tf_path)
 
@@ -120,7 +134,9 @@ class TestOracleChunkAndImport(unittest.TestCase):
                 {"sender": "user", "text": "Turn 1", "conv_ref": ""},
                 {"sender": "assistant", "text": "Turn 2", "conv_ref": ""},
             ]
-            self.provider._chunk_and_store.assert_called_once_with("", 80, 10, turns=expected_turns)
+            self.provider._chunk_and_store.assert_called_once_with(
+                "", 80, 10, turns=expected_turns
+            )
         finally:
             os.unlink(tf_path)
 
@@ -183,7 +199,9 @@ class TestOracleChunkAndImport(unittest.TestCase):
         mock_cur.setinputsizes.assert_called_once()
 
     def test_oracle_chunk_nonexistent_file(self):
-        res = self.provider.handle_tool_call("oracle_chunk", {"file_path": "/nonexistent/path/doc.txt"})
+        res = self.provider.handle_tool_call(
+            "oracle_chunk", {"file_path": "/nonexistent/path/doc.txt"}
+        )
         self.assertEqual(res, "error")
 
     def test_oracle_chunk_uninitialized_pool(self):
@@ -197,7 +215,9 @@ class TestOracleChunkAndImport(unittest.TestCase):
         oracle_plugin.register(mock_ctx)
         mock_ctx.register_memory_provider.assert_called_once()
         self.assertEqual(mock_ctx.register_skill.call_count, 3)
-        registered_skills = {call[0][0]: call[0][1] for call in mock_ctx.register_skill.call_args_list}
+        registered_skills = {
+            call[0][0]: call[0][1] for call in mock_ctx.register_skill.call_args_list
+        }
         self.assertIn("oracle-import", registered_skills)
         self.assertTrue(registered_skills["oracle-import"].exists())
         self.assertIn("oracle-skill-corpus", registered_skills)
@@ -221,7 +241,12 @@ CLAUDE_EXPORT = [
         "summary": "Why the harbor relay dropped connections",
         "uuid": "c-1",
         "chat_messages": [
-            {"sender": "human", "text": "Why did the relay drop?", "created_at": "2026-01-02T10:00:00Z", "uuid": "m-1"},
+            {
+                "sender": "human",
+                "text": "Why did the relay drop?",
+                "created_at": "2026-01-02T10:00:00Z",
+                "uuid": "m-1",
+            },
             {
                 "sender": "assistant",
                 "text": "",
@@ -251,10 +276,15 @@ class TestConversationImporter(unittest.TestCase):
 
     def test_there_is_one_importer(self):
         repo = Path(root_dir)
-        found = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("import_conversations*.py")
-                       if ".git/" not in p.as_posix())
+        found = sorted(
+            p.relative_to(repo).as_posix()
+            for p in repo.rglob("import_conversations*.py")
+            if ".git/" not in p.as_posix()
+        )
         self.assertEqual(found, ["scripts/import_conversations_ordered.py"])
-        skill = (repo / "skills" / "oracle-import" / "SKILL.md").read_text(encoding="utf-8")
+        skill = (repo / "skills" / "oracle-import" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("scripts/import_conversations_ordered.py", skill)
         self.assertNotIn("skills/oracle-import/scripts", skill)
 
@@ -265,67 +295,138 @@ class TestConversationImporter(unittest.TestCase):
         self.assertEqual([t["sender"] for t in turns], ["system", "human", "assistant"])
         self.assertIn("Relay outage", turns[0]["text"])
         self.assertIn("Why the harbor relay dropped connections", turns[0]["text"])
-        self.assertEqual(turns[2]["text"], "The quartz certificate expired.")  # thinking block dropped
+        self.assertEqual(
+            turns[2]["text"], "The quartz certificate expired."
+        )  # thinking block dropped
         self.assertEqual(convs[0]["conv_ref"], "Relay outage")
 
     def test_messages_are_ordered_by_time_not_file_position(self):
-        export = [{"name": "t", "chat_messages": [
-            {"sender": "assistant", "text": "second", "created_at": "2026-01-02T10:00:05Z"},
-            {"sender": "human", "text": "first", "created_at": "2026-01-02T10:00:00Z"},
-        ]}]
+        export = [
+            {
+                "name": "t",
+                "chat_messages": [
+                    {
+                        "sender": "assistant",
+                        "text": "second",
+                        "created_at": "2026-01-02T10:00:05Z",
+                    },
+                    {
+                        "sender": "human",
+                        "text": "first",
+                        "created_at": "2026-01-02T10:00:00Z",
+                    },
+                ],
+            }
+        ]
         turns = importer.parse_conversations(export)[0]["turns"]
-        self.assertEqual([t["text"] for t in turns if t["sender"] != "system"], ["first", "second"])
+        self.assertEqual(
+            [t["text"] for t in turns if t["sender"] != "system"], ["first", "second"]
+        )
 
     def test_sharegpt(self):
-        convs = importer.parse_conversations({"conversations": [
-            {"from": "human", "value": "Q"}, {"from": "gpt", "value": "A"},
-        ]})
-        self.assertEqual([(t["sender"], t["text"]) for t in convs[0]["turns"]], [("human", "Q"), ("gpt", "A")])
+        convs = importer.parse_conversations(
+            {
+                "conversations": [
+                    {"from": "human", "value": "Q"},
+                    {"from": "gpt", "value": "A"},
+                ]
+            }
+        )
+        self.assertEqual(
+            [(t["sender"], t["text"]) for t in convs[0]["turns"]],
+            [("human", "Q"), ("gpt", "A")],
+        )
 
     def test_summary_export_gives_each_entry_its_own_document(self):
         # {"conversations": [...]} of system entries is a list of summaries,
         # not one dialogue. One shared conv_ref would let a search return at
         # most two chunks of the whole import (the per-source cap).
-        convs = importer.parse_conversations({"conversations": [
-            {"from": "system", "value": "Conversation: ITAHM\n\nSummary: Overview\n\nUUID: abc-123"},
-            {"from": "system", "value": "Conversation: Relay\n\nSummary: Outage"},
-            {"from": "system", "value": "An entry without a title line"},
-        ]})
-        self.assertEqual([c["conv_ref"] for c in convs], ["ITAHM", "Relay", "conversation-00002"])
+        convs = importer.parse_conversations(
+            {
+                "conversations": [
+                    {
+                        "from": "system",
+                        "value": "Conversation: ITAHM\n\nSummary: Overview\n\nUUID: abc-123",
+                    },
+                    {
+                        "from": "system",
+                        "value": "Conversation: Relay\n\nSummary: Outage",
+                    },
+                    {"from": "system", "value": "An entry without a title line"},
+                ]
+            }
+        )
+        self.assertEqual(
+            [c["conv_ref"] for c in convs], ["ITAHM", "Relay", "conversation-00002"]
+        )
         self.assertTrue(all(len(c["turns"]) == 1 for c in convs))
 
     def test_list_of_sharegpt_sessions(self):
-        convs = importer.parse_conversations([
-            {"conversations": [{"from": "human", "value": "Q1"}, {"from": "gpt", "value": "A1"}]},
-            {"title": "Second", "conversations": [{"from": "human", "value": "Q2"}]},
-            "a bare string entry",
-        ])
-        self.assertEqual([c["conv_ref"] for c in convs], ["conv0000", "Second", "conv0002"])
+        convs = importer.parse_conversations(
+            [
+                {
+                    "conversations": [
+                        {"from": "human", "value": "Q1"},
+                        {"from": "gpt", "value": "A1"},
+                    ]
+                },
+                {
+                    "title": "Second",
+                    "conversations": [{"from": "human", "value": "Q2"}],
+                },
+                "a bare string entry",
+            ]
+        )
+        self.assertEqual(
+            [c["conv_ref"] for c in convs], ["conv0000", "Second", "conv0002"]
+        )
         self.assertEqual([t["text"] for t in convs[0]["turns"]], ["Q1", "A1"])
         self.assertEqual([t["sender"] for t in convs[1]["turns"]], ["system", "human"])
 
     def test_undated_messages_keep_file_order_after_dated_ones(self):
-        export = [{"chat_messages": [
-            {"sender": "human", "text": "undated a"},
-            {"sender": "human", "text": "dated", "created_at": "2026-01-01T00:00:00Z"},
-            {"sender": "human", "text": "undated b"},
-        ]}]
-        self.assertEqual([t["text"] for t in importer.parse_conversations(export)[0]["turns"]],
-                         ["dated", "undated a", "undated b"])
+        export = [
+            {
+                "chat_messages": [
+                    {"sender": "human", "text": "undated a"},
+                    {
+                        "sender": "human",
+                        "text": "dated",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {"sender": "human", "text": "undated b"},
+                ]
+            }
+        ]
+        self.assertEqual(
+            [t["text"] for t in importer.parse_conversations(export)[0]["turns"]],
+            ["dated", "undated a", "undated b"],
+        )
 
     def test_empty_and_unknown_shapes(self):
-        for data in (None, 5, "text", [], {}, {"chat_messages": []}, [{"chat_messages": [{"sender": "human", "text": " "}]}]):
+        for data in (
+            None,
+            5,
+            "text",
+            [],
+            {},
+            {"chat_messages": []},
+            [{"chat_messages": [{"sender": "human", "text": " "}]}],
+        ):
             self.assertEqual(importer.parse_conversations(data), [], repr(data))
 
     def test_session_with_only_a_title_and_summary_is_kept(self):
-        convs = importer.parse_conversations([{"name": "Session 1", "summary": "Sum 1"}])
+        convs = importer.parse_conversations(
+            [{"name": "Session 1", "summary": "Sum 1"}]
+        )
         self.assertEqual(len(convs), 1)
         self.assertIn("Session 1", convs[0]["turns"][0]["text"])
         self.assertIn("Sum 1", convs[0]["turns"][0]["text"])
 
     def test_truncated_json_imports_the_complete_leading_objects(self):
         raw = '[{"name": "Session 1", "summary": "Sum 1"}, {"name": "Session 2", "sum'
-        self.assertEqual(importer.parse_json_safely(raw), [{"name": "Session 1", "summary": "Sum 1"}])
+        self.assertEqual(
+            importer.parse_json_safely(raw), [{"name": "Session 1", "summary": "Sum 1"}]
+        )
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "cut.json"
             f.write_text(raw, encoding="utf-8")
@@ -361,11 +462,19 @@ class TestConversationImporter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "conversations.json"
             f.write_text(json.dumps(export), encoding="utf-8")
-            with patch.object(importer.common, "load_plugin", return_value=plugin), \
-                    patch.object(provider, "initialize", side_effect=initialize), \
-                    patch.object(provider, "shutdown") as shutdown, \
-                    patch.object(provider, "_chunk_text", side_effect=lambda text, mw, ov: [text]), \
-                    patch.object(provider, "_insert_many", side_effect=lambda rows: stored.extend(rows) or []):
+            with (
+                patch.object(importer.common, "load_plugin", return_value=plugin),
+                patch.object(provider, "initialize", side_effect=initialize),
+                patch.object(provider, "shutdown") as shutdown,
+                patch.object(
+                    provider, "_chunk_text", side_effect=lambda text, mw, ov: [text]
+                ),
+                patch.object(
+                    provider,
+                    "_insert_many",
+                    side_effect=lambda rows: stored.extend(rows) or [],
+                ),
+            ):
                 rc = importer.main([str(f), *argv])
         return rc, stored, shutdown
 
@@ -398,23 +507,42 @@ class TestConversationImporter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "c.json"
             f.write_text(json.dumps(CLAUDE_EXPORT), encoding="utf-8")
-            with patch.object(importer.common, "load_plugin", return_value=plugin), \
-                    patch.object(provider, "initialize"), patch.object(provider, "shutdown") as shutdown, \
-                    patch.object(provider, "_chunk_and_store", side_effect=RuntimeError("ORA-00600")):
+            with (
+                patch.object(importer.common, "load_plugin", return_value=plugin),
+                patch.object(provider, "initialize"),
+                patch.object(provider, "shutdown") as shutdown,
+                patch.object(
+                    provider, "_chunk_and_store", side_effect=RuntimeError("ORA-00600")
+                ),
+            ):
                 with self.assertRaises(RuntimeError):
-                    importer.run(importer.argparse.Namespace(
-                        file=str(f), env_file=None, limit_conversations=0, session_id="s", max_words=80, overlap=10))
+                    importer.run(
+                        importer.argparse.Namespace(
+                            file=str(f),
+                            env_file=None,
+                            limit_conversations=0,
+                            session_id="s",
+                            max_words=80,
+                            overlap=10,
+                        )
+                    )
         shutdown.assert_called_once()
 
     def test_missing_file_needs_neither_plugin_nor_database(self):
-        with patch.object(importer.common, "load_plugin", side_effect=AssertionError("must not load")):
+        with patch.object(
+            importer.common, "load_plugin", side_effect=AssertionError("must not load")
+        ):
             self.assertEqual(importer.main(["/nonexistent/path/file.json"]), 2)
 
     def test_archive_without_conversations_needs_neither_plugin_nor_database(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "empty.json"
             f.write_text("[]", encoding="utf-8")
-            with patch.object(importer.common, "load_plugin", side_effect=AssertionError("must not load")):
+            with patch.object(
+                importer.common,
+                "load_plugin",
+                side_effect=AssertionError("must not load"),
+            ):
                 self.assertEqual(importer.main(["--file", str(f)]), 2)
 
     def test_the_archive_is_named_once(self):
@@ -426,4 +554,3 @@ class TestConversationImporter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

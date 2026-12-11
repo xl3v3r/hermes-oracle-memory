@@ -14,11 +14,10 @@ scripts_dir = os.path.join(root_dir, "scripts")
 if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 from scripts.sync_skills import (
     SkillInfo,
-    chunk_markdown_text,
     discover_skills,
     extract_body_triggers,
     format_skill_payload,
@@ -189,8 +188,12 @@ class TestSyncSkillsLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             s_dir = Path(tmpdir) / "demo"
             s_dir.mkdir()
-            (s_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
-            res = sync_skills_library(provider=None, mode="meta", dry_run=True, dirs=[tmpdir])
+            (s_dir / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8"
+            )
+            res = sync_skills_library(
+                provider=None, mode="meta", dry_run=True, dirs=[tmpdir]
+            )
             self.assertEqual(res["status"], "dry_run")
             self.assertEqual(res["scanned"], 1)
 
@@ -207,14 +210,21 @@ class TestSyncSkillsLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             s_dir = Path(tmpdir) / "demo"
             s_dir.mkdir()
-            (s_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
+            (s_dir / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8"
+            )
             skill = parse_skill_file(s_dir / "SKILL.md")
 
             cur.fetchall.return_value = [
-                ("skill:demo", json.dumps({"hash": skill.content_hash, "skill_name": "demo"}))
+                (
+                    "skill:demo",
+                    json.dumps({"hash": skill.content_hash, "skill_name": "demo"}),
+                )
             ]
 
-            res = sync_skills_library(provider=provider, mode="meta", force=False, dirs=[tmpdir])
+            res = sync_skills_library(
+                provider=provider, mode="meta", force=False, dirs=[tmpdir]
+            )
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["scanned"], 1)
             self.assertEqual(res["skipped"], 1)
@@ -234,14 +244,27 @@ class TestSyncSkillsLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             s_dir = Path(tmpdir) / "demo"
             s_dir.mkdir()
-            (s_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
+            (s_dir / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8"
+            )
 
             # This host's own copy is stale -> updated (replaced in place).
             cur.fetchall.return_value = [
-                ("skill:hosta:demo:c0", json.dumps({"hash": "stale_hash", "skill_name": "demo", "host": "hosta"}))
+                (
+                    "skill:hosta:demo:c0",
+                    json.dumps(
+                        {"hash": "stale_hash", "skill_name": "demo", "host": "hosta"}
+                    ),
+                )
             ]
 
-            res = sync_skills_library(provider=provider, mode="meta", force=False, dirs=[tmpdir], host_tag="hosta")
+            res = sync_skills_library(
+                provider=provider,
+                mode="meta",
+                force=False,
+                dirs=[tmpdir],
+                host_tag="hosta",
+            )
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["scanned"], 1)
             self.assertEqual(res["updated"], 1)
@@ -258,13 +281,23 @@ class TestSyncSkillsLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             s_dir = Path(tmpdir) / "demo"
             s_dir.mkdir()
-            (s_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
+            (s_dir / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8"
+            )
             skill = parse_skill_file(s_dir / "SKILL.md")
             cur.fetchall.return_value = [
-                ("skill:hosta:demo:c0", json.dumps({"hash": "stale", "skill_name": "demo"})),
-                ("skill:hostb:demo:c0", json.dumps({"hash": skill.content_hash, "skill_name": "demo"})),
+                (
+                    "skill:hosta:demo:c0",
+                    json.dumps({"hash": "stale", "skill_name": "demo"}),
+                ),
+                (
+                    "skill:hostb:demo:c0",
+                    json.dumps({"hash": skill.content_hash, "skill_name": "demo"}),
+                ),
             ]
-            res = sync_skills_library(provider=provider, mode="meta", dirs=[tmpdir], host_tag="hosta")
+            res = sync_skills_library(
+                provider=provider, mode="meta", dirs=[tmpdir], host_tag="hosta"
+            )
             self.assertEqual(res["updated"], 1)
             self.assertEqual(provider._insert_many.call_count, 1)
 
@@ -290,8 +323,12 @@ class TestProviderIntegration(unittest.TestCase):
             )
             ref_dir = skill_dir / "references"
             ref_dir.mkdir()
-            (ref_dir / "guide.md").write_text("Reference guide content", encoding="utf-8")
-            (ref_dir / "notes.txt").write_text("Reference notes content", encoding="utf-8")
+            (ref_dir / "guide.md").write_text(
+                "Reference guide content", encoding="utf-8"
+            )
+            (ref_dir / "notes.txt").write_text(
+                "Reference notes content", encoding="utf-8"
+            )
             (ref_dir / "ignore.bin").write_text("binary content", encoding="utf-8")
 
             skill = parse_skill_file(skill_dir / "SKILL.md")
@@ -303,7 +340,9 @@ class TestProviderIntegration(unittest.TestCase):
             initial_hash = skill.content_hash
 
             # Altering reference file changes composite hash
-            (ref_dir / "guide.md").write_text("Updated reference guide content", encoding="utf-8")
+            (ref_dir / "guide.md").write_text(
+                "Updated reference guide content", encoding="utf-8"
+            )
             skill_updated = parse_skill_file(skill_dir / "SKILL.md")
             self.assertNotEqual(initial_hash, skill_updated.content_hash)
 
@@ -329,14 +368,19 @@ class TestProviderIntegration(unittest.TestCase):
             self.assertEqual(row["session_id"], "skills")
         hosted = format_skill_payload(skill, mode="full", host="hosta")
         self.assertEqual({r["conv_ref"] for r in hosted}, {"skill:hosta:ref-skill"})
-        self.assertEqual([r["memory_id"] for r in hosted], [f"skill:hosta:ref-skill:c{i}" for i in range(len(hosted))])
+        self.assertEqual(
+            [r["memory_id"] for r in hosted],
+            [f"skill:hosta:ref-skill:c{i}" for i in range(len(hosted))],
+        )
 
         # Row 0 is meta
         self.assertEqual(rows[0]["chunk_index"], 0)
         # Last rows are reference chunks
         last_row = rows[-1]
         self.assertIn("references/subguide.md", last_row["content"])
-        self.assertEqual(last_row["metadata"]["reference_file"], "references/subguide.md")
+        self.assertEqual(
+            last_row["metadata"]["reference_file"], "references/subguide.md"
+        )
 
     def test_per_skill_replace_is_own_rows_only_and_transactional(self):
         """Each changed skill: DELETE of this host's rows + INSERT, one commit.
@@ -347,13 +391,22 @@ class TestProviderIntegration(unittest.TestCase):
         mock_cur = MagicMock()
         mock_cur.fetchall.return_value = [
             ("skill:in-db:c0", "in-db", '{"hash": "old_hash"}'),
-            ("skill:hostb:in-db:c0", "skill:hostb:in-db", '{"hash": "old_hash", "host": "hostb"}'),
+            (
+                "skill:hostb:in-db:c0",
+                "skill:hostb:in-db",
+                '{"hash": "old_hash", "host": "hostb"}',
+            ),
             ("skill:other-unrelated:c0", "other-unrelated", '{"hash": "other_hash"}'),
         ]
         mock_conn = MagicMock()
         events = []
-        mock_cur.execute.side_effect = lambda sql, *a, **k: events.append("delete" if "DELETE" in sql else "sql")
-        provider._insert_many.side_effect = lambda rows, tx_conn=None: (events.append("insert"), [])[1]
+        mock_cur.execute.side_effect = lambda sql, *a, **k: events.append(
+            "delete" if "DELETE" in sql else "sql"
+        )
+        provider._insert_many.side_effect = lambda rows, tx_conn=None: (
+            events.append("insert"),
+            [],
+        )[1]
         mock_conn.commit.side_effect = lambda: events.append("commit")
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_conn.cursor.return_value.__exit__.return_value = False
@@ -364,20 +417,32 @@ class TestProviderIntegration(unittest.TestCase):
             for name in ("in-db", "not-in-db"):
                 d = Path(td) / name
                 d.mkdir()
-                (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n---\nBody", encoding="utf-8")
+                (d / "SKILL.md").write_text(
+                    f"---\nname: {name}\ndescription: x\n---\nBody", encoding="utf-8"
+                )
 
-            res = sync_skills_library(provider=provider, mode="meta", force=True, dirs=[td], batch_size=50,
-                                      host_tag="hosta")
+            res = sync_skills_library(
+                provider=provider,
+                mode="meta",
+                force=True,
+                dirs=[td],
+                batch_size=50,
+                host_tag="hosta",
+            )
             self.assertEqual(res["status"], "success")
 
         mock_cur.executemany.assert_not_called()
         deletes = [c[0] for c in mock_cur.execute.call_args_list if "DELETE" in c[0][0]]
-        self.assertEqual(sorted(d[1]["pfx"] for d in deletes),
-                         ["skill:hosta:in-db:c%", "skill:hosta:not-in-db:c%"])
+        self.assertEqual(
+            sorted(d[1]["pfx"] for d in deletes),
+            ["skill:hosta:in-db:c%", "skill:hosta:not-in-db:c%"],
+        )
         for sql, _ in deletes:
             self.assertIn("DELETE /*+ NO_PARALLEL */ FROM HERMES_AGENT_MEMORY", sql)
             self.assertIn("memory_id LIKE :pfx ESCAPE", sql)
-        self.assertEqual([e for e in events if e != "sql"], ["delete", "insert", "commit"] * 2)
+        self.assertEqual(
+            [e for e in events if e != "sql"], ["delete", "insert", "commit"] * 2
+        )
         for c in provider._insert_many.call_args_list:
             self.assertIs(c.kwargs["tx_conn"], mock_conn)
             for row in c[0][0]:
@@ -403,8 +468,12 @@ class TestProviderIntegration(unittest.TestCase):
             for name in ("bad", "good"):
                 d = Path(td) / name
                 d.mkdir()
-                (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n---\nBody", encoding="utf-8")
-            res = sync_skills_library(provider=provider, mode="meta", dirs=[td], host_tag="hosta")
+                (d / "SKILL.md").write_text(
+                    f"---\nname: {name}\ndescription: x\n---\nBody", encoding="utf-8"
+                )
+            res = sync_skills_library(
+                provider=provider, mode="meta", dirs=[td], host_tag="hosta"
+            )
         self.assertEqual(res["status"], "partial")
         self.assertEqual(res["upserted"], 1)
         self.assertEqual(len(res["errors"]), 1)
@@ -429,7 +498,11 @@ class TestProviderIntegration(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-        res = json.loads(provider.handle_tool_call("oracle_sync_skills", {"mode": "meta", "force": True, "batch_size": 25}))
+        res = json.loads(
+            provider.handle_tool_call(
+                "oracle_sync_skills", {"mode": "meta", "force": True, "batch_size": 25}
+            )
+        )
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["indexed"], 5)
         mock_sync.assert_called_once()
@@ -447,6 +520,7 @@ class TestProviderIntegration(unittest.TestCase):
                 encoding="utf-8",
             )
             orig_import = __import__
+
             def mock_import(name, *args, **kwargs):
                 if "scripts" in name:
                     raise ImportError("No module named scripts")

@@ -43,9 +43,7 @@ logger = logging.getLogger(__name__)
 
 __version__ = "1.1.402"
 
-VECTOR_INDEX_DDL = (
-    "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
-)
+VECTOR_INDEX_DDL = "CREATE VECTOR INDEX {index_name} ON {table_name} (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH"
 
 # Bootstrap DDL. INSTALL.md lists the same statements for installs that manage
 # the schema themselves (HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING).
@@ -89,7 +87,8 @@ _UPGRADE_COLUMNS = (
 # missing columns and never changes an existing one), so the bootstrap reads
 # the widths the table has and reports every column narrower than these (#77).
 _DDL_COLUMN_WIDTHS = {
-    name.upper(): int(width) for name, width in re.findall(r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", TABLE_DDL)
+    name.upper(): int(width)
+    for name, width in re.findall(r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", TABLE_DDL)
 }
 # Every column of the table: its name, and the declared width of a VARCHAR2
 # column (0 for any other type). CHAR_LENGTH is the width in characters under
@@ -104,7 +103,9 @@ _COLUMN_WIDTH_SQL = (
 _SCOPE_MODES = ("off", "auto", "required")
 _SCOPE_GLOBAL = "global"  # the operator's rows, and every row written before scoping
 _SCOPE_MAX_BYTES = 300
-_SCOPE_COLUMN_DDL = f"scope_id VARCHAR2({_SCOPE_MAX_BYTES}) DEFAULT '{_SCOPE_GLOBAL}' NOT NULL"
+_SCOPE_COLUMN_DDL = (
+    f"scope_id VARCHAR2({_SCOPE_MAX_BYTES}) DEFAULT '{_SCOPE_GLOBAL}' NOT NULL"
+)
 _SCOPE_INDEX_DDL = "CREATE INDEX {index_name} ON {table_name} (scope_id)"
 # Reads: the caller's rows plus the skill corpus, which is shared by role.
 # Writes, updates and deletes: the caller's rows only. Binds :scope.
@@ -159,7 +160,9 @@ _UNSET = object()
 _API_SESSION_SETTING = "HERMES_ORACLE_SCOPE_API_SESSION"
 _API_PATTERN_MAX_LEN = 200
 _API_ROUTE_RE = re.compile(r"^agent:[^:]+:api_server:dm:(.+)$")
-_UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_UUID_RE = (
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 # Named presets: name -> (compiled pattern, scope prefix, lowercase the user).
 # The first capture group of each pattern is the user token; the scope is
 # "u:<prefix>:<user>". Add a preset here to support another frontend.
@@ -239,6 +242,7 @@ _51815_BACKOFF_SECS = 0.5
 def _is_51815(err: Any) -> bool:
     return "ORA-51815" in str(err)
 
+
 def _setting(name: str, default: str = "") -> str:
     """A setting of the active profile: its secret scope (the profile's .env)
     first, then the process environment. Hermes binds the scope to the turn's
@@ -264,7 +268,12 @@ class _Scope(tuple):
     __slots__ = ()
 
     def __new__(
-        cls, scope: str | None = None, key: str = "", error: str = "", inherited: bool = False, warning: str = "",
+        cls,
+        scope: str | None = None,
+        key: str = "",
+        error: str = "",
+        inherited: bool = False,
+        warning: str = "",
     ):
         return super().__new__(cls, (scope, key, error, inherited, warning))
 
@@ -442,11 +451,17 @@ def _no_memory_list() -> tuple[tuple[str, ...], str, bool]:
         return (), "", True
     for position, name in enumerate(names, 1):
         if not _NO_MEMORY_NAME_RE.fullmatch(name):
-            return (), f"entry {position} is not a platform name (letters, digits, '_' and '-')", True
+            return (
+                (),
+                f"entry {position} is not a platform name (letters, digits, '_' and '-')",
+                True,
+            )
     return tuple(dict.fromkeys(names)), "", True
 
 
-def _no_memory_refusal(platform: Any, listing: tuple[tuple[str, ...], str, bool] | None = None) -> str:
+def _no_memory_refusal(
+    platform: Any, listing: tuple[tuple[str, ...], str, bool] | None = None
+) -> str:
     """The sentence a session of *platform* is refused with, "" when the
     platform is served. *listing* is what _no_memory_list() returned, for a
     caller that has read it already."""
@@ -454,7 +469,11 @@ def _no_memory_refusal(platform: Any, listing: tuple[tuple[str, ...], str, bool]
     if error:
         return sys.intern(_NO_MEMORY_INVALID.format(why=error))
     name = platform.strip().lower() if isinstance(platform, str) else ""
-    return sys.intern(_NO_MEMORY_REFUSAL.format(platform=name)) if name in platforms else ""
+    return (
+        sys.intern(_NO_MEMORY_REFUSAL.format(platform=name))
+        if name in platforms
+        else ""
+    )
 
 
 def _no_memory_once(key: Any) -> bool:
@@ -525,7 +544,11 @@ def _no_memory_note(session_id: Any, refusal: str, through_parent: Any = None) -
         had_record = session_id in _NO_MEMORY_PARENTS
         _NO_MEMORY_SERVED.pop(session_id, None)
         _NO_MEMORY_SESSIONS[session_id] = refusal
-        if isinstance(through_parent, str) and through_parent and (not had or had_record):
+        if (
+            isinstance(through_parent, str)
+            and through_parent
+            and (not had or had_record)
+        ):
             _NO_MEMORY_PARENTS[session_id] = through_parent
             while len(_NO_MEMORY_PARENTS) > _NO_MEMORY_SESSIONS_MAX:
                 _NO_MEMORY_PARENTS.popitem(last=False)
@@ -542,7 +565,8 @@ def _no_memory_note(session_id: Any, refusal: str, through_parent: Any = None) -
             "or a skill event that names a session is served only where the session has a live memory provider "
             "of its own or was announced as the sub-agent of one that has; any other is refused, because it "
             "cannot be told from a refused one. Restart Hermes to end this. This is logged once per process.",
-            _NO_MEMORY_SESSIONS_MAX, _NO_MEMORY_SETTING,
+            _NO_MEMORY_SESSIONS_MAX,
+            _NO_MEMORY_SETTING,
         )
 
 
@@ -571,8 +595,13 @@ def _undo_learned_refusal(session_id: Any, parent_id: Any) -> bool:
     with _NO_MEMORY_SESSIONS_LOCK:
         if _NO_MEMORY_FORGOT or _SCOPE_REFUSAL_FORGOT:
             return False  # past the bound of either registry: nothing is undone
-        if isinstance(parent_id, str) and parent_id and (
-                parent_id in _NO_MEMORY_SESSIONS or parent_id in _SCOPE_REFUSED_SESSIONS):
+        if (
+            isinstance(parent_id, str)
+            and parent_id
+            and (
+                parent_id in _NO_MEMORY_SESSIONS or parent_id in _SCOPE_REFUSED_SESSIONS
+            )
+        ):
             return False  # the announced parent is refused: the refusal stands
         if session_id in _SCOPE_REFUSED_SESSIONS:
             return False  # the session is refused for its scope: never undone
@@ -713,7 +742,12 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
     sc = _scope_refusal_known(session_id) or _scope_refusal_known(parent_id)
     refusal = nm or sc or by_platform
     scope_flavoured = bool(sc) and not nm
-    if refusal and not scope_flavoured and not by_platform and _undo_learned_refusal(session_id, parent_id):
+    if (
+        refusal
+        and not scope_flavoured
+        and not by_platform
+        and _undo_learned_refusal(session_id, parent_id)
+    ):
         # This announcement takes the session off the refused list: its kept
         # refusal came through a parent, and this one names a parent that is
         # served and refused by nothing. The decision and the removal are one
@@ -729,7 +763,9 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
             # which one, is written by the note itself, and only when the
             # announced parent is the reason: a session kept as refused for its
             # own start, its platform or its scope carries no record.
-            through = parent_id if not by_platform and _no_memory_known(parent_id) else None
+            through = (
+                parent_id if not by_platform and _no_memory_known(parent_id) else None
+            )
             _no_memory_note(session_id, refusal, through_parent=through)
         live = _live_provider_of_session(session_id)
         if live is not None:
@@ -739,16 +775,27 @@ def _no_memory_learn(session_id: Any, parent_id: Any, by_platform: str = "") -> 
                 "Oracle memory: the live provider of session %s was stopped from a hook call: %s; "
                 "it stays stopped until Hermes starts it again.",
                 session_id,
-                ("it was refused for its scope" if scope_flavoured
-                 else "its parent is refused" if nm and _no_memory_known(parent_id)
-                 else "its platform is on the list" if by_platform
-                 else "it is kept as refused"),
+                (
+                    "it was refused for its scope"
+                    if scope_flavoured
+                    else (
+                        "its parent is refused"
+                        if nm and _no_memory_known(parent_id)
+                        else (
+                            "its platform is on the list"
+                            if by_platform
+                            else "it is kept as refused"
+                        )
+                    )
+                ),
             )
             if scope_flavoured:
                 live._refuse_no_memory(refusal, own=False, invalid=False, scope=True)
             else:
                 live._no_memory = refusal
-                live._refuse_no_memory(refusal, own=False, invalid=False, through_parent=through)
+                live._refuse_no_memory(
+                    refusal, own=False, invalid=False, through_parent=through
+                )
     elif isinstance(session_id, str) and session_id and _no_memory_served(parent_id):
         with _NO_MEMORY_SESSIONS_LOCK:
             _NO_MEMORY_SERVED[session_id] = None
@@ -796,7 +843,9 @@ def _skill_event_no_memory(session_id: Any, action: Any) -> tuple[str, str]:
     # skill-use rows are skipped in silence while a corpus event, the operator's
     # data, goes on as before. Every other known refusal loses the event in
     # silence, without a line and without a count.
-    scope_refusal = bool(_scope_refusal_known(session_id)) and not _no_memory_known(session_id)
+    scope_refusal = bool(_scope_refusal_known(session_id)) and not _no_memory_known(
+        session_id
+    )
     if scope_refusal and action not in ("used", "loaded"):
         return _SKILL_EVENT_CARRIED, refusal
     return _SKILL_EVENT_SILENT, refusal
@@ -838,22 +887,32 @@ def _not_known_why(refusal: str) -> str:
     the same the gate of on_skill_lifecycle states and every second check
     repeats where it meets the event."""
     if refusal == _SCOPE_UNKNOWN:
-        return ("this process no longer keeps track of every session it refused for its memory "
-                "scope and the session of this event is not known to be a served one; "
-                "restarting Hermes ends this")
-    return ("this process no longer keeps track of every session it refused under the plugin's "
-            f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
-            "served one; restarting Hermes ends this")
+        return (
+            "this process no longer keeps track of every session it refused for its memory "
+            "scope and the session of this event is not known to be a served one; "
+            "restarting Hermes ends this"
+        )
+    return (
+        "this process no longer keeps track of every session it refused under the plugin's "
+        f"no-memory list ({_NO_MEMORY_SETTING}) and the session of this event is not known to be a "
+        "served one; restarting Hermes ends this"
+    )
 
 
-def _report_not_known_event(p: "OracleMemoryProvider", op: Any, skill_name: Any, refusal: str) -> None:
+def _report_not_known_event(
+    p: "OracleMemoryProvider", op: Any, skill_name: Any, refusal: str
+) -> None:
     """Report and count one skill event that is not written for because its
     session is not known to be a served one past the bound: the gate's own line
     and count, at the place that met the event. The provider holding the event
     is the one that would have written the row, so its counts are read; a
     refused provider counts nothing, as everywhere."""
-    logger.warning("on_skill_lifecycle: dropping %s event for skill '%s': %s",
-                   op, skill_name, _not_known_why(refusal))
+    logger.warning(
+        "on_skill_lifecycle: dropping %s event for skill '%s': %s",
+        op,
+        skill_name,
+        _not_known_why(refusal),
+    )
     p._record_drop("lifecycle")
 
 
@@ -878,23 +937,33 @@ def _scope_key(value: Any) -> str:
 
 
 def _scope_name(raw: str) -> str:
-    """"u:<raw>", or a digest when that does not fit the column. The fixed
+    """ "u:<raw>", or a digest when that does not fit the column. The fixed
     prefix means no client-chosen value can equal 'global'."""
     name = "u:" + raw
     if len(name.encode("utf-8", "surrogatepass")) > _SCOPE_MAX_BYTES:
         import hashlib
 
-        name = "u:sha256:" + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+        name = (
+            "u:sha256:"
+            + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+        )
     return name
 
 
 def _is_fork(kwargs: dict[str, Any]) -> bool:
     """A delegated or forked agent: it acts for its parent's user, and Hermes
     does not always hand it the parent's identity."""
-    if kwargs.get("platform") == "subagent" or kwargs.get("agent_context") == "subagent":
+    if (
+        kwargs.get("platform") == "subagent"
+        or kwargs.get("agent_context") == "subagent"
+    ):
         return True
     ctx = kwargs.get("agent_context")
-    return bool(kwargs.get("parent_session_id")) and isinstance(ctx, str) and ctx not in ("", "primary", "cron")
+    return (
+        bool(kwargs.get("parent_session_id"))
+        and isinstance(ctx, str)
+        and ctx not in ("", "primary", "cron")
+    )
 
 
 def _parse_api_session_setting(value: str):
@@ -912,19 +981,30 @@ def _parse_api_session_setting(value: str):
         if not pattern:
             return None, f"{_API_SESSION_SETTING}: 're:' needs a regular expression"
         if len(pattern) > _API_PATTERN_MAX_LEN:
-            return None, f"{_API_SESSION_SETTING}: the pattern is longer than {_API_PATTERN_MAX_LEN} characters"
+            return (
+                None,
+                f"{_API_SESSION_SETTING}: the pattern is longer than {_API_PATTERN_MAX_LEN} characters",
+            )
         try:
             compiled = re.compile(pattern)
         except re.error as exc:
-            return None, f"{_API_SESSION_SETTING}: the pattern is not a valid regular expression ({exc})"
+            return (
+                None,
+                f"{_API_SESSION_SETTING}: the pattern is not a valid regular expression ({exc})",
+            )
         if "user" in compiled.groupindex:
             group: Any = "user"
         elif compiled.groups >= 1:
             group = 1
         else:
-            return None, f"{_API_SESSION_SETTING}: the pattern needs one capture group for the user"
+            return (
+                None,
+                f"{_API_SESSION_SETTING}: the pattern needs one capture group for the user",
+            )
 
-        def match_custom(session_id: str, _compiled=compiled, _group=group) -> str | None:
+        def match_custom(
+            session_id: str, _compiled=compiled, _group=group
+        ) -> str | None:
             hit = _compiled.match(session_id)
             if not hit:
                 return None
@@ -940,7 +1020,9 @@ def _parse_api_session_setting(value: str):
         )
     compiled, prefix, lowercase = preset
 
-    def match_preset(session_id: str, _compiled=compiled, _prefix=prefix, _lower=lowercase) -> str | None:
+    def match_preset(
+        session_id: str, _compiled=compiled, _prefix=prefix, _lower=lowercase
+    ) -> str | None:
         hit = _compiled.match(session_id)
         if not hit:
             return None
@@ -978,7 +1060,9 @@ def _api_server_scope(mode: str, key: str, api_session: str) -> _Scope:
         if error or match_user is None:
             return _Scope(error=error or f"{_API_SESSION_SETTING}: no user pattern")
     if not key:
-        return _Scope(error=_API_NO_KEY_REQUIRED if mode == "required" else _API_NO_KEY_AUTO)
+        return _Scope(
+            error=_API_NO_KEY_REQUIRED if mode == "required" else _API_NO_KEY_AUTO
+        )
     hit = _API_ROUTE_RE.match(key)
     if not hit:
         return _Scope(_scope_name(key), key)  # not a route: the caller's own key
@@ -998,7 +1082,11 @@ def _api_server_scope(mode: str, key: str, api_session: str) -> _Scope:
 
 
 def _derive_scope(
-    mode: Any, kwargs: dict[str, Any], parent: Any = None, api_session: str = "", service: str = "",
+    mode: Any,
+    kwargs: dict[str, Any],
+    parent: Any = None,
+    api_session: str = "",
+    service: str = "",
 ) -> _Scope:
     """The memory scope of a session, from what Hermes passes to initialize()
     (never from tool arguments or the database user).
@@ -1018,7 +1106,9 @@ def _derive_scope(
     if mode in ("", "off"):
         return _Scope()
     if mode not in _SCOPE_MODES:
-        return _Scope(error=f"HERMES_ORACLE_SCOPE_MODE={mode!r} is not one of {', '.join(_SCOPE_MODES)}")
+        return _Scope(
+            error=f"HERMES_ORACLE_SCOPE_MODE={mode!r} is not one of {', '.join(_SCOPE_MODES)}"
+        )
     if _is_fork(kwargs):
         scope = getattr(parent, "_scope_id", None)
         if isinstance(scope, str) and scope:
@@ -1033,14 +1123,18 @@ def _derive_scope(
     if platform == "api_server":
         return _api_server_scope(mode, key, api_session)
     service = service.strip() if isinstance(service, str) else ""
-    if service and (_LOCAL_ROUTE_RE.match(key) if key else platform in _SCOPE_LOCAL_PLATFORMS):
+    if service and (
+        _LOCAL_ROUTE_RE.match(key) if key else platform in _SCOPE_LOCAL_PLATFORMS
+    ):
         if not _SERVICE_NAME_RE.fullmatch(service):
             return _Scope(error=_SERVICE_INVALID)
         return _Scope(_SERVICE_PREFIX + service, key)
     if key:
         return _Scope(_scope_name(key), key)
     user_id = kwargs.get("user_id")
-    user_id = "" if user_id is None or isinstance(user_id, bool) else str(user_id).strip()
+    user_id = (
+        "" if user_id is None or isinstance(user_id, bool) else str(user_id).strip()
+    )
     if platform and user_id:
         return _Scope(_scope_name(f"{platform}:{user_id}"))
     if mode == "auto" or platform in _SCOPE_LOCAL_PLATFORMS:
@@ -1058,7 +1152,9 @@ def _scoped_id_max(width: int = _DDL_COLUMN_WIDTHS["MEMORY_ID"]) -> int:
     return max(0, width - _SCOPE_ID_PREFIX_LEN)
 
 
-def _width_drift_warnings(table: str, live: dict[str, int], declared: dict[str, int]) -> list[str]:
+def _width_drift_warnings(
+    table: str, live: dict[str, int], declared: dict[str, int]
+) -> list[str]:
     """One warning for every column of *table* whose *live* width is narrower
     than the *declared* one (#77). A wider column is harmless, and a column
     whose width was not read is not judged."""
@@ -1071,7 +1167,8 @@ def _width_drift_warnings(table: str, live: dict[str, int], declared: dict[str, 
                 "DDL declares: the database rejects a longer value (ORA-12899) and that row is not written"
                 + (
                     f"; a memory_id longer than {have} characters is refused before the INSERT"
-                    if column == "MEMORY_ID" else ""
+                    if column == "MEMORY_ID"
+                    else ""
                 )
             )
     return out
@@ -1084,13 +1181,19 @@ def _column_width(value: Any) -> int:
     return 0
 
 
-def _spawn_thread(target: Any, *, name: str, args: tuple = (), kwargs: dict | None = None) -> threading.Thread:
+def _spawn_thread(
+    target: Any, *, name: str, args: tuple = (), kwargs: dict | None = None
+) -> threading.Thread:
     """An unstarted daemon thread for a background job. With Hermes'
     spawn_context_thread it runs under the caller's context, so the job sees
     the profile home and secret scope of the session that started it."""
     if _spawn_context_thread is not None:
-        return _spawn_context_thread(target, name=name, daemon=True, args=args, kwargs=kwargs)
-    return threading.Thread(target=target, name=name, daemon=True, args=args, kwargs=kwargs)
+        return _spawn_context_thread(
+            target, name=name, daemon=True, args=args, kwargs=kwargs
+        )
+    return threading.Thread(
+        target=target, name=name, daemon=True, args=args, kwargs=kwargs
+    )
 
 
 def _hermes_home_path(value: Any = None) -> Path | None:
@@ -1124,13 +1227,20 @@ def _env_number_opt(name: str, *, allow_zero: bool = False) -> float | None:
         if not math.isfinite(val) or val < 0 or (val == 0 and not allow_zero):
             raise ValueError
     except ValueError:
-        logging.getLogger(__name__).warning("ignoring invalid %s=%r; using the default", name, raw)
+        logging.getLogger(__name__).warning(
+            "ignoring invalid %s=%r; using the default", name, raw
+        )
         return None
     return val
 
 
 def _env_number(
-    name: str, default: float, *, lo: float | None = None, hi: float | None = None, allow_zero: bool = False
+    name: str,
+    default: float,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    allow_zero: bool = False,
 ) -> float:
     """Like _env_number_opt, falling back to *default*; an explicit value is
     clamped to [lo, hi] when given."""
@@ -1152,7 +1262,9 @@ _EMBED_DIM = 768
 # How much of a row's text goes to the embedding model. Configurable via
 # HERMES_ORACLE_EMBED_TEXT_CHARS; defaults to 1200 (conservative for dense text).
 # See __init__.py:1153 and handoff:hermes-oracle-memory:embedding-window-gitlab.
-_EMBED_TEXT_CHARS = int(_env_number("HERMES_ORACLE_EMBED_TEXT_CHARS", 1200, lo=100, hi=8000))
+_EMBED_TEXT_CHARS = int(
+    _env_number("HERMES_ORACLE_EMBED_TEXT_CHARS", 1200, lo=100, hi=8000)
+)
 _EMBED_CACHE_MAX = 256
 _EMBED_BATCH = 32
 # Roughly how many words fit in one embedding window, for the oracle_chunk
@@ -1197,10 +1309,27 @@ _ONNX_TRANSIENT_PREFIXES = (
 # cooldown: doing so locked out every embedding read/write for 60s after an
 # ORA-01002 on a single pooled connection.
 _SESSION_ERROR_MARKERS = (
-    "ORA-00028", "ORA-00603", "ORA-01001", "ORA-01002", "ORA-01012", "ORA-01013",
-    "ORA-02396", "ORA-03113", "ORA-03114", "ORA-03135", "ORA-12170", "ORA-12537",
-    "ORA-12541", "ORA-25408",
-    "DPI-1067", "DPI-1040", "DPY-4005", "DPY-4011", "DPY-4024", "DPY-1001", "DPY-1002",
+    "ORA-00028",
+    "ORA-00603",
+    "ORA-01001",
+    "ORA-01002",
+    "ORA-01012",
+    "ORA-01013",
+    "ORA-02396",
+    "ORA-03113",
+    "ORA-03114",
+    "ORA-03135",
+    "ORA-12170",
+    "ORA-12537",
+    "ORA-12541",
+    "ORA-25408",
+    "DPI-1067",
+    "DPI-1040",
+    "DPY-4005",
+    "DPY-4011",
+    "DPY-4024",
+    "DPY-1001",
+    "DPY-1002",
 )
 _ORA_CODE_RE = re.compile(r"\bORA-\d{5}\b")
 
@@ -1224,6 +1353,7 @@ def _is_timeout_error(err: Any) -> bool:
         return True
     return not _ORA_CODE_RE.search(s) and bool(_TIMEOUT_PHRASE_RE.search(s))
 
+
 # Row/data/constraint errors: the statement was wrong for this row (duplicate
 # caller-chosen memory_id, value too large, bad JSON), not the ONNX model.
 _DATA_ERROR_MARKERS = (
@@ -1231,7 +1361,9 @@ _DATA_ERROR_MARKERS = (
     "ORA-00942",  # table or view does not exist
     "ORA-01400",  # cannot insert NULL
     "ORA-01438",  # value larger than precision
-    "ORA-02290", "ORA-02291", "ORA-02292",  # check / FK constraints
+    "ORA-02290",
+    "ORA-02291",
+    "ORA-02292",  # check / FK constraints
     "ORA-12899",  # value too large for column
     "ORA-40441",  # JSON syntax error
     "ORA-00060",  # deadlock detected: lock contention (e.g. bulk sync vs. lifecycle upsert)
@@ -1261,7 +1393,9 @@ def _jittered(delay: float) -> float:
     wait still holds; the spread keeps writers that failed together (both
     sides of one lock conflict, or two processes on one host) from retrying
     in step and colliding again."""
-    return delay * (0.5 + 0.5 * random.random())  # nosec B311 - timing spread, not security
+    return delay * (
+        0.5 + 0.5 * random.random()
+    )  # nosec B311 - timing spread, not security
 
 
 def _error_line(err: BaseException, limit: int = 300) -> str:
@@ -1347,7 +1481,9 @@ def _make_registry_tool_handler(name: str) -> Callable[..., str]:
     the caller's session (per-session scope checks still run), else to the
     registering provider, else a clear not-available error (#38)."""
 
-    def _handler(args: Any, *, session_id: Any = None, task_id: Any = None, user_task: Any = None) -> str:
+    def _handler(
+        args: Any, *, session_id: Any = None, task_id: Any = None, user_task: Any = None
+    ) -> str:
         if not isinstance(args, dict):
             args = {}
         # A session without memory (its platform is on the no-memory list, or
@@ -1358,7 +1494,9 @@ def _make_registry_tool_handler(name: str) -> Callable[..., str]:
             return json.dumps({"error": refusal})
         provider = _live_provider_of_session(session_id)
         if provider is None and _REGISTRY_PROVIDER is not None:
-            provider = _REGISTRY_PROVIDER._live_provider_for(session_id) or _REGISTRY_PROVIDER
+            provider = (
+                _REGISTRY_PROVIDER._live_provider_for(session_id) or _REGISTRY_PROVIDER
+            )
         if provider is not None and provider._no_memory:
             provider = None  # the registering provider is a refused one: its sentence is its own session's
         if provider is None:
@@ -1374,7 +1512,9 @@ def _make_registry_tool_handler(name: str) -> Callable[..., str]:
         return provider.handle_tool_call(name, args)
 
     _handler.__name__ = f"_registry_tool_{name}"
-    _handler.__doc__ = f"Registry entry point for {name} when the memory toolset is gated off (#38)."
+    _handler.__doc__ = (
+        f"Registry entry point for {name} when the memory toolset is gated off (#38)."
+    )
     return _handler
 
 
@@ -1396,7 +1536,10 @@ def _registry_sync_tool_check_fn() -> bool:
     already honours (_sync_tool_offered). Hermes runs this check when it builds
     a session's tool list, so the setting read is the active profile's. A call
     that arrives anyway is refused by handle_tool_call."""
-    return _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")) and _registry_tool_check_fn()
+    return (
+        _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
+        and _registry_tool_check_fn()
+    )
 
 
 def _live_provider_of_session(session_id: Any, exclude: Any = None) -> Any:
@@ -1405,7 +1548,8 @@ def _live_provider_of_session(session_id: Any, exclude: Any = None) -> Any:
         return None
     with _LIVE_PROVIDERS_LOCK:
         found = [
-            p for p in _LIVE_PROVIDERS
+            p
+            for p in _LIVE_PROVIDERS
             if p is not exclude and p._session_id == session_id and p._pool is not None
         ]
     return max(found, key=lambda p: getattr(p, "_live_seq", 0)) if found else None
@@ -1429,9 +1573,14 @@ def _other_live_provider(exclude: Any, *, skill_events: bool = False) -> Any:
     memory scope. Used to route an event once more when the chosen target
     refuses or stops before its writer runs."""
     with _LIVE_PROVIDERS_LOCK:
-        live = [p for p in _LIVE_PROVIDERS
-                if p is not exclude and p._pool is not None and not p._write_stop.is_set()
-                and (not skill_events or not p._user_scoped())]
+        live = [
+            p
+            for p in _LIVE_PROVIDERS
+            if p is not exclude
+            and p._pool is not None
+            and not p._write_stop.is_set()
+            and (not skill_events or not p._user_scoped())
+        ]
     return max(live, key=lambda p: getattr(p, "_live_seq", 0)) if live else None
 
 
@@ -1443,12 +1592,18 @@ def _is_pool_busy_error(err: BaseException) -> bool:
     return "DPY-1005" in str(err)
 
 
-def _close_pool_when_idle(pool: Any, budget: float | None = None, poll: float = 0.5) -> None:
+def _close_pool_when_idle(
+    pool: Any, budget: float | None = None, poll: float = 0.5
+) -> None:
     """Close *pool* once every borrowed connection is back. Force only after the
     longest call budget (+ pool wait) has expired, when any holder has already
     timed out or finished."""
     if budget is None:
-        budget = max(_SEARCH_TIMEOUT_SECS, _ingest_timeout_secs()) + _pool_wait_timeout_ms() / 1000.0 + 30.0
+        budget = (
+            max(_SEARCH_TIMEOUT_SECS, _ingest_timeout_secs())
+            + _pool_wait_timeout_ms() / 1000.0
+            + 30.0
+        )
     deadline = time.monotonic() + budget
     while time.monotonic() < deadline:
         time.sleep(poll)
@@ -1459,7 +1614,10 @@ def _close_pool_when_idle(pool: Any, budget: float | None = None, poll: float = 
             if not _is_pool_busy_error(e):
                 logger.debug("oracle deferred pool close: %s", e)
                 return
-    logger.info("oracle deferred pool close: connections still borrowed after %.0fs; forcing close", budget)
+    logger.info(
+        "oracle deferred pool close: connections still borrowed after %.0fs; forcing close",
+        budget,
+    )
     try:
         pool.close(force=True)
     except Exception as e:
@@ -1479,8 +1637,12 @@ def _retire_pool(pool: Any, reason: str) -> None:
         if not _is_pool_busy_error(e):
             logger.debug("oracle %s pool close: %s", reason, e)
             return
-        logger.info("oracle %s pool close deferred until busy connections return: %s", reason, e)
-        _spawn_thread(_close_pool_when_idle, args=(pool,), name="oracle-pool-close").start()
+        logger.info(
+            "oracle %s pool close deferred until busy connections return: %s", reason, e
+        )
+        _spawn_thread(
+            _close_pool_when_idle, args=(pool,), name="oracle-pool-close"
+        ).start()
 
 
 # --- Process-wide session pools (#28) -----------------------------------------
@@ -1533,7 +1695,9 @@ class _PoolRef:
 
     __slots__ = ("shared", "token", "built", "finalizer")
 
-    def __init__(self, shared: _SharedPool, token: object, built: bool, holder: Any) -> None:
+    def __init__(
+        self, shared: _SharedPool, token: object, built: bool, holder: Any
+    ) -> None:
         self.shared = shared
         self.token = token
         self.built = built
@@ -1541,7 +1705,9 @@ class _PoolRef:
         # with it. The shared pool outlives it, so hand the reference back
         # when the provider is collected. Not at interpreter exit: process
         # exit drops the sessions, as before.
-        self.finalizer = _weakref.finalize(holder, _ORPHANED_POOL_REFS.append, (shared, token))
+        self.finalizer = _weakref.finalize(
+            holder, _ORPHANED_POOL_REFS.append, (shared, token)
+        )
         self.finalizer.atexit = False
 
 
@@ -1574,12 +1740,16 @@ def _pool_registry_key(fingerprint: str, *credentials: Any) -> str:
     import hashlib
 
     digest = hashlib.blake2b(
-        repr(credentials).encode("utf-8", "surrogatepass"), key=_POOL_KEY_SALT, digest_size=16
+        repr(credentials).encode("utf-8", "surrogatepass"),
+        key=_POOL_KEY_SALT,
+        digest_size=16,
     ).hexdigest()
     return f"{fingerprint}#{digest}"
 
 
-def _acquire_shared_pool(key: str, build: Callable[[], Any], wait_secs: float, holder: Any) -> _PoolRef:
+def _acquire_shared_pool(
+    key: str, build: Callable[[], Any], wait_secs: float, holder: Any
+) -> _PoolRef:
     """Take one reference on the pool of *key* for *holder*. The first holder
     builds the pool, outside the registry lock; callers that arrive while it
     builds wait for it and share the outcome (the pool, or its error) instead
@@ -1605,14 +1775,20 @@ def _acquire_shared_pool(key: str, build: Callable[[], Any], wait_secs: float, h
         return _PoolRef(shared, token, True, holder)
     if not shared.ready.wait(wait_secs):
         _release_shared_pool(shared, token, "abandoned build")
-        raise _SharedBootstrapFailed("timed out waiting for the session pool another provider is building")
+        raise _SharedBootstrapFailed(
+            "timed out waiting for the session pool another provider is building"
+        )
     if shared.pool is None:
         _release_shared_pool(shared, token, "failed build")
-        raise _SharedBootstrapFailed(f"session pool build failed in another provider: {shared.error}")
+        raise _SharedBootstrapFailed(
+            f"session pool build failed in another provider: {shared.error}"
+        )
     return _PoolRef(shared, token, False, holder)
 
 
-def _release_shared_pool(shared: _SharedPool, token: object, reason: str, *, force: bool = False) -> None:
+def _release_shared_pool(
+    shared: _SharedPool, token: object, reason: str, *, force: bool = False
+) -> None:
     """Give one reference back; a token is released at most once. The last
     reference takes the pool out of the registry and closes it: like any
     retired pool, or at once with *force* (a pool whose initialize() failed)."""
@@ -1627,7 +1803,9 @@ def _release_shared_pool(shared: _SharedPool, token: object, reason: str, *, for
                 del _POOL_REGISTRY[shared.key]
     pool = shared.pool
     if left:
-        logger.debug("oracle: released a %s reference on the shared pool (%d left)", reason, left)
+        logger.debug(
+            "oracle: released a %s reference on the shared pool (%d left)", reason, left
+        )
     elif pool is None:
         return
     elif force:
@@ -1657,11 +1835,15 @@ def _release_orphaned_pool_refs() -> None:
             shared, token = _ORPHANED_POOL_REFS.popleft()
         except IndexError:
             return
-        logger.info("oracle: releasing the pool reference of a provider dropped without shutdown()")
+        logger.info(
+            "oracle: releasing the pool reference of a provider dropped without shutdown()"
+        )
         _release_shared_pool(shared, token, "orphaned")
 
 
-def _release_pool_ref(pool: Any, ref: _PoolRef | None, reason: str, *, force: bool = False) -> None:
+def _release_pool_ref(
+    pool: Any, ref: _PoolRef | None, reason: str, *, force: bool = False
+) -> None:
     """Give up a provider's pool: hand back its reference when the pool is a
     shared one, close it directly when it is not (a pool that never came from
     the registry)."""
@@ -1703,25 +1885,72 @@ _RESERVED_SESSION_IDS = frozenset({"skills", "none", "null"})
 _PURGE_DEFAULT_MAX_ROWS = 200
 _PURGE_HARD_MAX_ROWS = 10000
 
-_SENSITIVE_DIR_NAMES = frozenset({
-    ".ssh", ".gnupg", ".aws", ".oci", ".kube", ".docker", ".azure", ".gcloud",
-    ".password-store", ".pki", ".secrets",
-})
-_SENSITIVE_FILE_NAMES = frozenset({
-    ".env", "auth.json", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
-    "credentials", "credentials.json", "cwallet.sso", "ewallet.p12", "ewallet.pem",
-    "keystore.jks", "truststore.jks", "shadow", "gshadow",
-    "application_default_credentials.json", "credentials.db", "access_tokens.db",
-    "credentials.toml", "credentials.tfrc.json", ".envrc",
-    ".bash_history", ".zsh_history", ".python_history", ".psql_history", ".mysql_history",
-})
+_SENSITIVE_DIR_NAMES = frozenset(
+    {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".oci",
+        ".kube",
+        ".docker",
+        ".azure",
+        ".gcloud",
+        ".password-store",
+        ".pki",
+        ".secrets",
+    }
+)
+_SENSITIVE_FILE_NAMES = frozenset(
+    {
+        ".env",
+        "auth.json",
+        ".netrc",
+        ".pgpass",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+        "cwallet.sso",
+        "ewallet.p12",
+        "ewallet.pem",
+        "keystore.jks",
+        "truststore.jks",
+        "shadow",
+        "gshadow",
+        "application_default_credentials.json",
+        "credentials.db",
+        "access_tokens.db",
+        "credentials.toml",
+        "credentials.tfrc.json",
+        ".envrc",
+        ".bash_history",
+        ".zsh_history",
+        ".python_history",
+        ".psql_history",
+        ".mysql_history",
+    }
+)
 # Tool config dirs under ~/.config that hold tokens (gcloud, GitHub CLI, ...).
-_SENSITIVE_CONFIG_DIRS = frozenset({"gcloud", "gh", "hub", "doctl", "rclone", "op", "1password"})
+_SENSITIVE_CONFIG_DIRS = frozenset(
+    {"gcloud", "gh", "hub", "doctl", "rclone", "op", "1password"}
+)
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".env", ".sso")
 _SENSITIVE_ROOTS = (
-    "/proc", "/sys", "/dev", "/etc", "/boot", "/root", "/var/lib", "/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/boot",
+    "/root",
+    "/var/lib",
+    "/run",
     # macOS: resolve() maps /etc and /var to /private/...
-    "/private/etc", "/private/var/root", "/private/var/db", "/private/var/lib", "/private/var/run",
+    "/private/etc",
+    "/private/var/root",
+    "/private/var/db",
+    "/private/var/lib",
+    "/private/var/run",
 )
 # Sensitive roots that are also a legitimate home directory (Hermes running as root).
 _HOME_LIKE_ROOTS = frozenset({"/root", "/private/var/root"})
@@ -1744,7 +1973,7 @@ def _volume_canonical(p: Path) -> Path:
     if sp == _DARWIN_DATA_VOLUME:
         return Path("/")
     if sp.startswith(_DARWIN_DATA_VOLUME + "/"):
-        return Path(sp[len(_DARWIN_DATA_VOLUME):])
+        return Path(sp[len(_DARWIN_DATA_VOLUME) :])
     return p
 
 
@@ -1770,8 +1999,10 @@ def _trusted_home_roots() -> list[Path]:
             continue
         # A misconfigured HOME/HERMES_HOME (/etc, /var, /var/lib) must not exempt
         # a whole system root; /root itself is a real home and stays allowed.
-        if any(Path(sr).is_relative_to(r) and not (str(r) == sr and sr in _HOME_LIKE_ROOTS)
-               for sr in _SENSITIVE_ROOTS):
+        if any(
+            Path(sr).is_relative_to(r) and not (str(r) == sr and sr in _HOME_LIKE_ROOTS)
+            for sr in _SENSITIVE_ROOTS
+        ):
             continue
         out.append(r)
     return out
@@ -1793,8 +2024,12 @@ def _sensitive_path_reason(p: Path) -> str:
     ):
         return "credentials directory"
     name = parts[-1] if parts else ""
-    if (name in _SENSITIVE_FILE_NAMES or name.startswith(".env.") or name.endswith(_SENSITIVE_SUFFIXES)
-            or re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519)(_sk)?(\.pub)?", name)):
+    if (
+        name in _SENSITIVE_FILE_NAMES
+        or name.startswith(".env.")
+        or name.endswith(_SENSITIVE_SUFFIXES)
+        or re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519)(_sk)?(\.pub)?", name)
+    ):
         return "credentials file"
     return ""
 
@@ -1874,7 +2109,9 @@ _LIFECYCLE_LOCK = threading.Lock()
 _LOCAL_SKILLS_LOCK = threading.Lock()
 _LOCAL_SKILLS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
 _LIFECYCLE_IN_FLIGHT: set[tuple[str, str, str]] = set()
-_LIFECYCLE_PENDING: dict[tuple[str, str, str], tuple[Any, str, list[Path], str, tuple[str, ...]]] = {}
+_LIFECYCLE_PENDING: dict[
+    tuple[str, str, str], tuple[Any, str, list[Path], str, tuple[str, ...]]
+] = {}
 
 
 def _skill_md_matches(root: Path, skill_name: str) -> list[Path]:
@@ -1988,7 +2225,9 @@ def _normalize_tags(value: Any) -> list[str]:
     return out
 
 
-def _tag_filter_sql(tags: Any, match: str = "all", prefix: str = "tg") -> tuple[str, dict]:
+def _tag_filter_sql(
+    tags: Any, match: str = "all", prefix: str = "tg"
+) -> tuple[str, dict]:
     """SQL predicate (leading ' AND ') matching metadata.tags. Tag values are bound
     through JSON_EXISTS ... PASSING, never interpolated.
 
@@ -2010,7 +2249,7 @@ def _tag_filter_sql(tags: Any, match: str = "all", prefix: str = "tg") -> tuple[
         binds[name] = tag
         preds.append(
             f"JSON_EXISTS(JSON_QUERY(metadata, '$.tags' RETURNING JSON), '$[*]?(@.lower() == ${name})' "
-            f"PASSING :{name} AS \"{name}\")"
+            f'PASSING :{name} AS "{name}")'
         )
     joiner = " OR " if str(match or "all").lower() == "any" else " AND "
     return " AND (" + joiner.join(preds) + ") ", binds
@@ -2069,8 +2308,13 @@ _METADATA_SHAPE_SQL = "metadata, CASE WHEN metadata IS NULL THEN 1 ELSE 0 END"
 # before date because a datetime is a date. A value that is none of these is
 # named by nothing and claims nothing (see _metadata_shape_name).
 _JSON_SHAPE_NAMES: tuple[tuple[Any, str], ...] = (
-    (bool, "BOOLEAN"), (dict, "OBJECT"), (list, "ARRAY"), (str, "STRING"),
-    ((int, float, decimal.Decimal), "NUMBER"), (datetime, "TIMESTAMP"), (date, "DATE"),
+    (bool, "BOOLEAN"),
+    (dict, "OBJECT"),
+    (list, "ARRAY"),
+    (str, "STRING"),
+    ((int, float, decimal.Decimal), "NUMBER"),
+    (datetime, "TIMESTAMP"),
+    (date, "DATE"),
 )
 
 
@@ -2135,7 +2379,9 @@ class _SearchRows(list):
         self.degraded = degraded
 
 
-def _degraded_note(reason: str, err: Any = None, *, text_leg_ran: bool = True) -> dict[str, Any]:
+def _degraded_note(
+    reason: str, err: Any = None, *, text_leg_ran: bool = True
+) -> dict[str, Any]:
     """The ``degraded`` field of a search reply: a hybrid request whose
     vector leg did not run. *reason* is the class: "embedding_error" (the
     database failed the embedding in this call), "cooldown" (an earlier
@@ -2150,7 +2396,9 @@ def _degraded_note(reason: str, err: Any = None, *, text_leg_ran: bool = True) -
     return note
 
 
-def _search_tool_payload(rows: list[dict[str, Any]], degraded: dict[str, Any] | None = None) -> dict[str, Any]:
+def _search_tool_payload(
+    rows: list[dict[str, Any]], degraded: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """oracle_search result: each row's content is cut to
     _SEARCH_CONTENT_MAX_CHARS (flagged, with its full length) and internal
     ranking fields are dropped. *degraded* (see _degraded_note) is passed on
@@ -2170,7 +2418,9 @@ def _search_tool_payload(rows: list[dict[str, Any]], degraded: dict[str, Any] | 
         out_rows.append(item)
     payload: dict[str, Any] = {"results": out_rows, "count": len(out_rows)}
     if cut:
-        payload["note"] = "Some contents were cut; oracle_get(memory_id=...) returns the full text."
+        payload["note"] = (
+            "Some contents were cut; oracle_get(memory_id=...) returns the full text."
+        )
     if degraded:
         payload["degraded"] = degraded
     return payload
@@ -2185,9 +2435,13 @@ def _chunk_params(max_words: Any, overlap: Any) -> tuple[int, int]:
     except (TypeError, ValueError):
         raise ValueError("max_words and overlap must be integers") from None
     if not _CHUNK_MIN_WORDS <= mw <= _CHUNK_MAX_WORDS:
-        raise ValueError(f"max_words must be between {_CHUNK_MIN_WORDS} and {_CHUNK_MAX_WORDS} (got {mw})")
+        raise ValueError(
+            f"max_words must be between {_CHUNK_MIN_WORDS} and {_CHUNK_MAX_WORDS} (got {mw})"
+        )
     if not 0 <= ov <= mw // 2:
-        raise ValueError(f"overlap must be between 0 and max_words/2 = {mw // 2} (got {ov})")
+        raise ValueError(
+            f"overlap must be between 0 and max_words/2 = {mw // 2} (got {ov})"
+        )
     return mw, ov
 
 
@@ -2232,7 +2486,11 @@ def _metadata_tags(value: Any) -> list[str]:
             value = json.loads(value)
         except ValueError:
             return []
-    return [str(t) for t in value if isinstance(t, (str, int, float))] if isinstance(value, list) else []
+    return (
+        [str(t) for t in value if isinstance(t, (str, int, float))]
+        if isinstance(value, list)
+        else []
+    )
 
 
 class _CallTimeoutPool:
@@ -2259,6 +2517,8 @@ class _CallTimeoutPool:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._p, name)
+
+
 _FETCH_ARRAYSIZE = 64
 # Hybrid search: a row found only by Oracle Text scores 0.3 x its text score
 # (vector hits score 0.7 x similarity), on the fused path and on the
@@ -2282,7 +2542,9 @@ def _parse_ranking(raw: Any) -> str:
     text = raw.strip().lower() if isinstance(raw, str) else ""
     if not text or text in _RANKINGS:
         return text or "rrf"
-    logger.warning("HERMES_ORACLE_RANKING: ignoring %r (known: %s)", text, ", ".join(_RANKINGS))
+    logger.warning(
+        "HERMES_ORACLE_RANKING: ignoring %r (known: %s)", text, ", ".join(_RANKINGS)
+    )
     return "rrf"
 
 
@@ -2302,7 +2564,9 @@ def _longest_terms(tokens: list[str], limit: int) -> list[str]:
     return [tok for _, tok in sorted(longest)]
 
 
-def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[str, Any]]:
+def _fuse_legs(
+    rows: list[dict[str, Any]], ranking: str = "rrf"
+) -> list[dict[str, Any]]:
     """The rows of the vector leg and of the text leg (a text row has no
     "dist") as one row per memory_id, scored. The result does not depend on
     the order the rows arrive in: a UNION ALL guarantees none.
@@ -2319,18 +2583,30 @@ def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[st
         # Equal keys rank newest first, as the statements order them.
         return sorted(
             leg,
-            key=lambda r: r["created_at"].replace(tzinfo=None) if isinstance(r.get("created_at"), datetime) else datetime.min,
+            key=lambda r: (
+                r["created_at"].replace(tzinfo=None)
+                if isinstance(r.get("created_at"), datetime)
+                else datetime.min
+            ),
             reverse=True,
         )
 
-    vec_rows = sorted(newest_first([r for r in rows if r.get("dist") is not None]), key=lambda r: r["dist"])
-    txt_rows = sorted(newest_first([r for r in rows if r.get("dist") is None]), key=lambda r: -r["score"])
+    vec_rows = sorted(
+        newest_first([r for r in rows if r.get("dist") is not None]),
+        key=lambda r: r["dist"],
+    )
+    txt_rows = sorted(
+        newest_first([r for r in rows if r.get("dist") is None]),
+        key=lambda r: -r["score"],
+    )
     vec_rank = {r["memory_id"]: i for i, r in enumerate(vec_rows, 1)}
     txt_rank = {r["memory_id"]: i for i, r in enumerate(txt_rows, 1)}
     txt_by_id = {r["memory_id"]: r for r in txt_rows}
 
     def rrf(mid: Any) -> float:
-        total = sum(1.0 / (_RRF_K + rank[mid]) for rank in (vec_rank, txt_rank) if mid in rank)
+        total = sum(
+            1.0 / (_RRF_K + rank[mid]) for rank in (vec_rank, txt_rank) if mid in rank
+        )
         return round(total * (_RRF_K + 1) / 2, 4)
 
     out: list[dict[str, Any]] = []
@@ -2340,14 +2616,18 @@ def _fuse_legs(rows: list[dict[str, Any]], ranking: str = "rrf") -> list[dict[st
         if ranking == "rrf":
             item["score"] = rrf(mid)
         elif mid in txt_by_id:
-            item["score"] = round(min(1.0, r["score"] + txt_by_id[mid]["score"] * _HYBRID_TEXT_WEIGHT), 4)
+            item["score"] = round(
+                min(1.0, r["score"] + txt_by_id[mid]["score"] * _HYBRID_TEXT_WEIGHT), 4
+            )
         out.append(item)
     for r in txt_rows:
         mid = r["memory_id"]
         if mid in vec_rank:
             continue
         item = {k: v for k, v in r.items() if k != "dist"}
-        item["score"] = rrf(mid) if ranking == "rrf" else round(r["score"] * _HYBRID_TEXT_WEIGHT, 4)
+        item["score"] = (
+            rrf(mid) if ranking == "rrf" else round(r["score"] * _HYBRID_TEXT_WEIGHT, 4)
+        )
         out.append(item)
     return out
 
@@ -2368,7 +2648,10 @@ def _vector_tie_break(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return ca.replace(tzinfo=None) if isinstance(ca, datetime) else datetime.min
 
     newest_first = sorted(rows, key=_ts, reverse=True)
-    return sorted(newest_first, key=lambda r: r["dist"] if r.get("dist") is not None else float("inf"))
+    return sorted(
+        newest_first,
+        key=lambda r: r["dist"] if r.get("dist") is not None else float("inf"),
+    )
 
 
 _RANKING = _parse_ranking(_setting("HERMES_ORACLE_RANKING"))
@@ -2396,7 +2679,9 @@ _NULL_EMBEDDING_FATE = (
     f"which takes the newest {_BACKFILL_STARTUP_LIMIT} such rows of this host once per process; "
     "a row that names no host is left for scripts/reembed_embeddings.py --mode nulls"
 )
-_BACKFILL_SCANNED: set[tuple[str, str]] = set()  # (pool fingerprint, host id) pairs already scanned in this process
+_BACKFILL_SCANNED: set[tuple[str, str]] = (
+    set()
+)  # (pool fingerprint, host id) pairs already scanned in this process
 _BACKFILL_SCANNED_LOCK = threading.Lock()
 # Background turn/session/usage inserts (#42): a failed row is retried a
 # bounded number of times with exponential backoff -- DPY-4005 pool timeouts
@@ -2569,7 +2854,9 @@ class _WriteBacklog:
         folder = self.path.parent
         if create:
             if not folder.parent.is_dir():
-                raise _BacklogUnavailable("no profile folder")  # the home itself is never created
+                raise _BacklogUnavailable(
+                    "no profile folder"
+                )  # the home itself is never created
             try:
                 os.mkdir(folder, 0o700)
             except FileExistsError:
@@ -2578,7 +2865,9 @@ class _WriteBacklog:
         if os.name != "posix":
             return
         wanted = [(folder, 0o700), (self.path, 0o600)]
-        wanted += [(Path(str(self.path) + suffix), 0o600) for suffix in _BACKLOG_SIDE_SUFFIXES]
+        wanted += [
+            (Path(str(self.path) + suffix), 0o600) for suffix in _BACKLOG_SIDE_SUFFIXES
+        ]
         for path, mode in wanted:
             try:
                 found = stat.S_IMODE(os.stat(path).st_mode)
@@ -2596,7 +2885,9 @@ class _WriteBacklog:
         try:
             if create:
                 self._secure(True)
-            conn = sqlite3.connect(str(self.path), timeout=_BACKLOG_BUSY_TIMEOUT_SECS, isolation_level=None)
+            conn = sqlite3.connect(
+                str(self.path), timeout=_BACKLOG_BUSY_TIMEOUT_SECS, isolation_level=None
+            )
             if not create:
                 self._secure(False)
             # A row that leaves the store leaves no text behind in the file.
@@ -2604,13 +2895,17 @@ class _WriteBacklog:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]:
-                    raise _BacklogUnavailable("store unreadable")  # another program's file
+                    raise _BacklogUnavailable(
+                        "store unreadable"
+                    )  # another program's file
                 if not create:
                     conn.close()
                     return None
                 conn.execute("PRAGMA auto_vacuum = FULL")
                 conn.execute("BEGIN IMMEDIATE")
-                if conn.execute("PRAGMA user_version").fetchone()[0] == 0:  # not created meanwhile
+                if (
+                    conn.execute("PRAGMA user_version").fetchone()[0] == 0
+                ):  # not created meanwhile
                     conn.execute(_BACKLOG_DDL)
                     conn.execute(f"PRAGMA user_version = {_BACKLOG_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
@@ -2622,7 +2917,9 @@ class _WriteBacklog:
                 conn.close()
             raise _BacklogUnavailable(_backlog_reason(e)) from None
 
-    def _run(self, create: bool, work: Callable[[sqlite3.Connection], Any], empty: Any) -> Any:
+    def _run(
+        self, create: bool, work: Callable[[sqlite3.Connection], Any], empty: Any
+    ) -> Any:
         """*work(conn)* in one write transaction; *empty* when there is no
         store and none is to be created."""
         try:
@@ -2654,7 +2951,11 @@ class _WriteBacklog:
 
     @staticmethod
     def _scope_sql(scope: str | None) -> tuple[str, tuple[Any, ...]]:
-        return ("scoped = 0", ()) if scope is None else ("scoped = 1 AND scope_id = ?", (scope,))
+        return (
+            ("scoped = 0", ())
+            if scope is None
+            else ("scoped = 1 AND scope_id = ?", (scope,))
+        )
 
     def keep(self, row: dict[str, Any]) -> list[dict[str, Any]]:
         """Store *row* (the columns of _BACKLOG_COLUMNS but "scoped" and
@@ -2663,12 +2964,28 @@ class _WriteBacklog:
         oldest waiting row goes, then the oldest parked one, until it fits;
         the kind, memory_id and session of every row evicted are returned."""
         memory_id, content = row.get("memory_id"), row.get("content")
-        if not isinstance(memory_id, str) or not memory_id or not isinstance(content, str):
+        if (
+            not isinstance(memory_id, str)
+            or not memory_id
+            or not isinstance(content, str)
+        ):
             raise _BacklogUnavailable("row not storable")
-        values = dict(row, scoped=int(row.get("scope_id") is not None), embed=int(bool(row.get("embed"))))
+        values = dict(
+            row,
+            scoped=int(row.get("scope_id") is not None),
+            embed=int(bool(row.get("embed"))),
+        )
         values["bytes"] = size = sum(
             len(str(values.get(k) or "").encode("utf-8", "replace"))
-            for k in ("memory_id", "session_id", "agent_id", "metadata", "content", "scope_id", "error_line")
+            for k in (
+                "memory_id",
+                "session_id",
+                "agent_id",
+                "metadata",
+                "content",
+                "scope_id",
+                "error_line",
+            )
         )
         if size > _BACKLOG_MAX_BYTES:
             raise _BacklogUnavailable("row larger than the store")
@@ -2684,7 +3001,9 @@ class _WriteBacklog:
                 return evicted
             new = cur.lastrowid
             while True:
-                rows, total = conn.execute("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM backlog").fetchone()
+                rows, total = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM backlog"
+                ).fetchone()
                 if rows <= _BACKLOG_MAX_ROWS and total <= _BACKLOG_MAX_BYTES:
                     return evicted
                 victim = conn.execute(
@@ -2694,11 +3013,15 @@ class _WriteBacklog:
                 if victim is None:
                     return evicted
                 conn.execute("DELETE FROM backlog WHERE seq = ?", (victim[0],))
-                evicted.append({"kind": victim[1], "memory_id": victim[2], "session_id": victim[3]})
+                evicted.append(
+                    {"kind": victim[1], "memory_id": victim[2], "session_id": victim[3]}
+                )
 
         return self._run(True, work, [])
 
-    def claim(self, scope: str | None, owner: str, limit: int, *, now: float | None = None) -> list[dict[str, Any]]:
+    def claim(
+        self, scope: str | None, owner: str, limit: int, *, now: float | None = None
+    ) -> list[dict[str, Any]]:
         """Take up to *limit* waiting rows of *scope* for *owner*, oldest
         first: rows no pass holds, and rows whose claim ran out. Parked rows
         are never taken, and a row whose replay failed is not taken before
@@ -2708,12 +3031,20 @@ class _WriteBacklog:
 
         def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             conn.row_factory = sqlite3.Row
-            rows = [dict(r) for r in conn.execute(
-                f"SELECT * FROM backlog WHERE parked = 0 AND {scope_sql} "  # nosec B608
-                "AND (claim_owner IS NULL OR claim_at < ?) AND (retry_at IS NULL OR retry_at <= ?) "
-                "ORDER BY seq LIMIT ?",
-                (*scope_binds, stamp - _BACKLOG_CLAIM_LEASE_SECS, stamp, int(limit)),
-            )]
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM backlog WHERE parked = 0 AND {scope_sql} "  # nosec B608
+                    "AND (claim_owner IS NULL OR claim_at < ?) AND (retry_at IS NULL OR retry_at <= ?) "
+                    "ORDER BY seq LIMIT ?",
+                    (
+                        *scope_binds,
+                        stamp - _BACKLOG_CLAIM_LEASE_SECS,
+                        stamp,
+                        int(limit),
+                    ),
+                )
+            ]
             conn.executemany(
                 "UPDATE backlog SET claim_owner = ?, claim_at = ? WHERE seq = ?",
                 [(owner, stamp, r["seq"]) for r in rows],
@@ -2725,6 +3056,7 @@ class _WriteBacklog:
     def take(self, seq: int, owner: str) -> bool:
         """True when *owner* still holds row *seq*: its claim is refreshed and
         one more attempt is counted. Called right before the row is written."""
+
         def work(conn: sqlite3.Connection) -> bool:
             cur = conn.execute(
                 "UPDATE backlog SET claim_at = ?, attempts = attempts + 1 "
@@ -2737,19 +3069,32 @@ class _WriteBacklog:
 
     def done(self, seq: int) -> None:
         """Row *seq* is in the database: remove it from the store."""
-        self._run(False, lambda conn: conn.execute("DELETE FROM backlog WHERE seq = ?", (seq,)) and None, None)
+        self._run(
+            False,
+            lambda conn: conn.execute("DELETE FROM backlog WHERE seq = ?", (seq,))
+            and None,
+            None,
+        )
 
     def failed(self, seq: int, error: str) -> bool:
         """The replay of row *seq* failed for a reason of its own (*error*: a
         code or an exception name). Its claim ends and its next try is due
         after _BACKLOG_ROW_RETRY_SECS; True when this failure parked the row."""
+
         def work(conn: sqlite3.Connection) -> bool:
             conn.execute(
                 "UPDATE backlog SET failures = failures + 1, replay_error = ?, claim_owner = NULL, claim_at = NULL, "
                 "retry_at = ?, parked = CASE WHEN failures + 1 >= ? THEN 1 ELSE 0 END WHERE seq = ?",
-                (error, time.time() + _BACKLOG_ROW_RETRY_SECS, _BACKLOG_PARK_AFTER, seq),
+                (
+                    error,
+                    time.time() + _BACKLOG_ROW_RETRY_SECS,
+                    _BACKLOG_PARK_AFTER,
+                    seq,
+                ),
             )
-            row = conn.execute("SELECT parked FROM backlog WHERE seq = ?", (seq,)).fetchone()
+            row = conn.execute(
+                "SELECT parked FROM backlog WHERE seq = ?", (seq,)
+            ).fetchone()
             return bool(row and row[0])
 
         return self._run(False, work, False)
@@ -2759,13 +3104,16 @@ class _WriteBacklog:
         self._run(
             False,
             lambda conn: conn.execute(
-                "UPDATE backlog SET claim_owner = NULL, claim_at = NULL WHERE claim_owner = ?", (owner,)
-            ) and None,
+                "UPDATE backlog SET claim_owner = NULL, claim_at = NULL WHERE claim_owner = ?",
+                (owner,),
+            )
+            and None,
             None,
         )
 
     def stats(self) -> dict[str, int]:
         """Rows waiting, rows parked and the bytes of all of them."""
+
         def work(conn: sqlite3.Connection) -> dict[str, int]:
             waiting, parked, size = conn.execute(
                 "SELECT COALESCE(SUM(parked = 0), 0), COALESCE(SUM(parked), 0), COALESCE(SUM(bytes), 0) FROM backlog"
@@ -2778,13 +3126,17 @@ class _WriteBacklog:
         """What is in the store, oldest first, for an operator: identifiers,
         times, counts and codes. Never a row's text, its metadata, its scope
         or an error line."""
+
         def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             conn.row_factory = sqlite3.Row
-            return [dict(r) for r in conn.execute(
-                "SELECT seq, memory_id, kind, session_id, scoped, embed, captured_at, kept_at, reason, error_code, "
-                "attempts, failures, replay_error, parked, claim_owner IS NOT NULL AS claimed, bytes "
-                "FROM backlog ORDER BY seq"
-            )]
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT seq, memory_id, kind, session_id, scoped, embed, captured_at, kept_at, reason, error_code, "
+                    "attempts, failures, replay_error, parked, claim_owner IS NOT NULL AS claimed, bytes "
+                    "FROM backlog ORDER BY seq"
+                )
+            ]
 
         return self._run(False, work, [])
 
@@ -2793,10 +3145,12 @@ class _WriteBacklog:
         scope_sql, scope_binds = self._scope_sql(scope)
         return self._run(
             False,
-            lambda conn: int(conn.execute(
-                f"SELECT COUNT(*) FROM backlog WHERE parked = ? AND {scope_sql}",  # nosec B608
-                (int(parked), *scope_binds),
-            ).fetchone()[0]),
+            lambda conn: int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM backlog WHERE parked = ? AND {scope_sql}",  # nosec B608
+                    (int(parked), *scope_binds),
+                ).fetchone()[0]
+            ),
             0,
         )
 
@@ -2821,6 +3175,8 @@ class _WriteBacklog:
             ).rowcount,
             0,
         )
+
+
 # Skill-corpus write transactions (#41): a lifecycle ingest/archive or one
 # skill of a bulk sync that fails with a transient lock or pool conflict
 # (_TRANSIENT_WRITE_MARKERS) is run again as a whole, at most
@@ -2869,14 +3225,32 @@ def _pool_sizes() -> tuple[int, int, int]:
     above max clamps down to max -- the driver refuses min > max (DPY-2064),
     and max is the operator's stated ceiling on sessions this process may
     hold, so it wins."""
-    pmin = int(_env_number("HERMES_ORACLE_POOL_MIN", _DEFAULT_POOL_MIN, lo=0, hi=_POOL_SIZE_CEILING, allow_zero=True))
-    pmax = int(_env_number("HERMES_ORACLE_POOL_MAX", _DEFAULT_POOL_MAX, lo=1, hi=_POOL_SIZE_CEILING))
+    pmin = int(
+        _env_number(
+            "HERMES_ORACLE_POOL_MIN",
+            _DEFAULT_POOL_MIN,
+            lo=0,
+            hi=_POOL_SIZE_CEILING,
+            allow_zero=True,
+        )
+    )
+    pmax = int(
+        _env_number(
+            "HERMES_ORACLE_POOL_MAX", _DEFAULT_POOL_MAX, lo=1, hi=_POOL_SIZE_CEILING
+        )
+    )
     if pmin > pmax:
         logging.getLogger(__name__).warning(
-            "HERMES_ORACLE_POOL_MIN=%d is above HERMES_ORACLE_POOL_MAX=%d; clamping min to max", pmin, pmax
+            "HERMES_ORACLE_POOL_MIN=%d is above HERMES_ORACLE_POOL_MAX=%d; clamping min to max",
+            pmin,
+            pmax,
         )
         pmin = pmax
-    pinc = int(_env_number("HERMES_ORACLE_POOL_INCREMENT", _DEFAULT_POOL_INCREMENT, lo=1, hi=pmax))
+    pinc = int(
+        _env_number(
+            "HERMES_ORACLE_POOL_INCREMENT", _DEFAULT_POOL_INCREMENT, lo=1, hi=pmax
+        )
+    )
     return pmin, pmax, pinc
 
 
@@ -2889,27 +3263,51 @@ def _search_timeout_ms() -> int:
 
 
 def _ingest_timeout_secs() -> float:
-    return _env_number("HERMES_ORACLE_INGEST_TIMEOUT", _DEFAULT_INGEST_TIMEOUT_SECS, lo=30.0, hi=7200.0)
+    return _env_number(
+        "HERMES_ORACLE_INGEST_TIMEOUT", _DEFAULT_INGEST_TIMEOUT_SECS, lo=30.0, hi=7200.0
+    )
 
 
 def _pool_wait_timeout_ms() -> int:
-    return int(_env_number("HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS", _DEFAULT_POOL_WAIT_TIMEOUT_MS, lo=1000, hi=300000))
+    return int(
+        _env_number(
+            "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS",
+            _DEFAULT_POOL_WAIT_TIMEOUT_MS,
+            lo=1000,
+            hi=300000,
+        )
+    )
 
 
 def _pool_idle_timeout_secs() -> int:
-    return int(_env_number("HERMES_ORACLE_POOL_IDLE_TIMEOUT", _DEFAULT_POOL_IDLE_TIMEOUT_SECS, lo=30, hi=86400))
+    return int(
+        _env_number(
+            "HERMES_ORACLE_POOL_IDLE_TIMEOUT",
+            _DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+            lo=30,
+            hi=86400,
+        )
+    )
 
 
 _SEARCH_TIMEOUT_MS = _search_timeout_ms()
 _SEARCH_TIMEOUT_SECS = _SEARCH_TIMEOUT_MS / 1000.0
 _INGEST_TIMEOUT_SECS = _ingest_timeout_secs()
 _INGEST_TIMEOUT_MS = int(_INGEST_TIMEOUT_SECS * 1000)
-_SKILL_FETCH_MAX_CHUNKS = int(_env_number("HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS", 400, lo=1))
+_SKILL_FETCH_MAX_CHUNKS = int(
+    _env_number("HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS", 400, lo=1)
+)
 _EMBED_MAX_RETRIES = 2
 _CONSERVATIVE_EMBED_CHARS = 400
 _RERANK_MAX_DOCS = 8
-_RERANK_ENABLED = _setting("HERMES_ORACLE_DISABLE_RERANK").lower() not in ("1", "true", "yes")
-_WEIGHT_RECENCY_FLOOR = _env_number("HERMES_ORACLE_RECENCY_FLOOR", 0.85, hi=1.0, allow_zero=True)
+_RERANK_ENABLED = _setting("HERMES_ORACLE_DISABLE_RERANK").lower() not in (
+    "1",
+    "true",
+    "yes",
+)
+_WEIGHT_RECENCY_FLOOR = _env_number(
+    "HERMES_ORACLE_RECENCY_FLOOR", 0.85, hi=1.0, allow_zero=True
+)
 _WEIGHT_RECENCY_SCALE_DAYS = _env_number("HERMES_ORACLE_RECENCY_SCALE_DAYS", 120.0)
 # Role preference is applied HERE, after candidates are selected, and must never be
 # pushed back into the SQL top-k cut. Encoding "facts first" as an ORDER BY term ahead
@@ -2918,15 +3316,26 @@ _WEIGHT_RECENCY_SCALE_DAYS = _env_number("HERMES_ORACLE_RECENCY_SCALE_DAYS", 120
 # chunks, every skill query returned zero skill rows (defect fixed in v1.0.9.6).
 # Skills are reference material, so they rank just below first-person facts at equal
 # relevance while still winning outright when they are the closer match.
-_WEIGHT_ROLE = {"fact": 1.0, "session": 0.9, "user": 0.9, "skill": 0.85, "turn": 0.75, "assistant": 0.75}
+_WEIGHT_ROLE = {
+    "fact": 1.0,
+    "session": 0.9,
+    "user": 0.9,
+    "skill": 0.85,
+    "turn": 0.75,
+    "assistant": 0.75,
+}
 # Chunked corpora produce many near-identical embeddings, so a single skill can fill
 # every result slot on chunk multiplicity alone. Cap how many chunks one skill
 # (conv_ref) may contribute; rows without a conv_ref (facts, turns) are never capped.
-_MAX_CHUNKS_PER_SOURCE = int(_env_number("HERMES_ORACLE_MAX_CHUNKS_PER_SKILL", 2, allow_zero=True))
+_MAX_CHUNKS_PER_SOURCE = int(
+    _env_number("HERMES_ORACLE_MAX_CHUNKS_PER_SKILL", 2, allow_zero=True)
+)
 # Minimum candidates pulled per branch before post-fusion ranking. Must comfortably
 # exceed top_k so role weighting and prefix boosting have material to re-rank.
 _MIN_CANDIDATE_POOL = int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1))
-_WEIGHT_TELEMETRY = _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True)
+_WEIGHT_TELEMETRY = _env_number(
+    "HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True
+)
 # oracle_sync_skills scans this host's directories and writes the shared
 # corpus: an operator action. A profile that wants it as a tool asks for it.
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
@@ -2943,7 +3352,9 @@ _CAPTURE_KINDS = ("turn", "session", "skill_usage")
 _CAPTURE_DEFAULT = frozenset({"turn", "session"})
 
 
-def _parse_kinds(name: str, raw: Any, kinds: tuple[str, ...], default: frozenset[str]) -> frozenset[str]:
+def _parse_kinds(
+    name: str, raw: Any, kinds: tuple[str, ...], default: frozenset[str]
+) -> frozenset[str]:
     """A setting that names some of *kinds*: unset is *default*; "all" is
     every kind; "none", "off" or "0" is nothing; otherwise a list. A name
     that is not a kind is ignored with a warning, so a mistyped value
@@ -2958,7 +3369,12 @@ def _parse_kinds(name: str, raw: Any, kinds: tuple[str, ...], default: frozenset
     names = [n.replace("-", "_") for n in re.split(r"[\s,]+", text) if n]
     unknown = [n for n in names if n not in kinds]
     if unknown:
-        logger.warning("%s: ignoring %s (known: %s, all, none)", name, ", ".join(unknown), ", ".join(kinds))
+        logger.warning(
+            "%s: ignoring %s (known: %s, all, none)",
+            name,
+            ", ".join(unknown),
+            ", ".join(kinds),
+        )
     return frozenset(n for n in names if n in kinds)
 
 
@@ -2970,7 +3386,9 @@ def _parse_capture(raw: Any) -> frozenset[str]:
 
 def _parse_optional_rules(raw: Any) -> frozenset[str]:
     """HERMES_ORACLE_OPTIONAL_RULES as a set of _OPTIONAL_RULES; unset is none."""
-    return _parse_kinds("HERMES_ORACLE_OPTIONAL_RULES", raw, _OPTIONAL_RULES, frozenset())
+    return _parse_kinds(
+        "HERMES_ORACLE_OPTIONAL_RULES", raw, _OPTIONAL_RULES, frozenset()
+    )
 
 
 _CAPTURE = _parse_capture(_setting("HERMES_ORACLE_CAPTURE"))
@@ -2983,7 +3401,9 @@ _OPTIONAL_RULES_ON = _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULE
 # thing: vector similarity (1 - cosine distance) at or above this floor. 0
 # turns the lookup off. It is one extra query per call, with its own short
 # timeout, and the write never waits on it for longer than that.
-_ADD_SIMILAR_MIN = _env_number("HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True)
+_ADD_SIMILAR_MIN = _env_number(
+    "HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True
+)
 _ADD_SIMILAR_MAX = 3
 _ADD_SIMILAR_TIMEOUT_MS = 3000
 _ADD_SIMILAR_CHARS = 200
@@ -3013,20 +3433,39 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             "ranking": _RANKING,
         }
     return {
-        "skill_fetch_max_chunks": int(_env_number("HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS", 400, lo=1)),
-        "rerank_enabled": _setting("HERMES_ORACLE_DISABLE_RERANK").lower() not in ("1", "true", "yes"),
-        "recency_floor": _env_number("HERMES_ORACLE_RECENCY_FLOOR", 0.85, hi=1.0, allow_zero=True),
+        "skill_fetch_max_chunks": int(
+            _env_number("HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS", 400, lo=1)
+        ),
+        "rerank_enabled": _setting("HERMES_ORACLE_DISABLE_RERANK").lower()
+        not in ("1", "true", "yes"),
+        "recency_floor": _env_number(
+            "HERMES_ORACLE_RECENCY_FLOOR", 0.85, hi=1.0, allow_zero=True
+        ),
         "recency_scale_days": _env_number("HERMES_ORACLE_RECENCY_SCALE_DAYS", 120.0),
-        "max_chunks_per_source": int(_env_number("HERMES_ORACLE_MAX_CHUNKS_PER_SKILL", 2, allow_zero=True)),
-        "min_candidate_pool": int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1)),
-        "telemetry_weight": _env_number("HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True),
+        "max_chunks_per_source": int(
+            _env_number("HERMES_ORACLE_MAX_CHUNKS_PER_SKILL", 2, allow_zero=True)
+        ),
+        "min_candidate_pool": int(
+            _env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo=1)
+        ),
+        "telemetry_weight": _env_number(
+            "HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True
+        ),
         "sync_skills_tool": _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL")),
-        "approx_vector_search": _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH")),
-        "add_similar_min": _env_number("HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True),
+        "approx_vector_search": _as_bool(
+            _setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH")
+        ),
+        "add_similar_min": _env_number(
+            "HERMES_ORACLE_ADD_SIMILAR_MIN", 0.9, hi=1.0, allow_zero=True
+        ),
         "capture": _parse_capture(_setting("HERMES_ORACLE_CAPTURE")),
-        "optional_rules": _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULES")),
+        "optional_rules": _parse_optional_rules(
+            _setting("HERMES_ORACLE_OPTIONAL_RULES")
+        ),
         "ranking": _parse_ranking(_setting("HERMES_ORACLE_RANKING")),
     }
+
+
 _TELEMETRY_PREFIXES = ("[skill_usage]", "[skill_vectorization")
 
 
@@ -3113,7 +3552,11 @@ _STANDING_UNREAD = (
 def _standing_more(count: int) -> str:
     """The line that says *count* rows with both tags are not shown."""
     return _STANDING_MORE.format(
-        count=count if count <= _STANDING_COUNT_MAX else f"more than {_STANDING_COUNT_MAX}"
+        count=(
+            count
+            if count <= _STANDING_COUNT_MAX
+            else f"more than {_STANDING_COUNT_MAX}"
+        )
     )
 
 
@@ -3121,9 +3564,15 @@ def _standing_more(count: int) -> str:
 # fixed lines, _STANDING_ROWS rows (markup, an id as long as the MEMORY_ID
 # column, a line break), the row text and the longest form of the last line.
 _STANDING_MAX_CHARS = (
-    len("\n\n") + len(_STANDING_HEADING) + 1 + len(_STANDING_INTRO) + 1
-    + _STANDING_ROWS * (len(_STANDING_ROW.format(id="", text="")) + _DDL_COLUMN_WIDTHS["MEMORY_ID"] + 1)
-    + _STANDING_TOTAL_CHARS + len(_standing_more(_STANDING_COUNT_MAX + 1))
+    len("\n\n")
+    + len(_STANDING_HEADING)
+    + 1
+    + len(_STANDING_INTRO)
+    + 1
+    + _STANDING_ROWS
+    * (len(_STANDING_ROW.format(id="", text="")) + _DDL_COLUMN_WIDTHS["MEMORY_ID"] + 1)
+    + _STANDING_TOTAL_CHARS
+    + len(_standing_more(_STANDING_COUNT_MAX + 1))
 )
 _ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
 # oracle_load_skill: skills returned by a search, ranked rows read to find
@@ -3157,11 +3606,7 @@ def _telemetry_sql(col: str = "NVL(content_txt, 'x')") -> str:
     """
     clauses = []
     for prefix in _TELEMETRY_PREFIXES:
-        esc = (
-            prefix.replace("\\", "\\\\")
-            .replace("_", "\\_")
-            .replace("%", "\\%")
-        )
+        esc = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
         clauses.append(f" AND {col} NOT LIKE '{esc}%' ESCAPE '\\'")
     return "".join(clauses)
 
@@ -3169,17 +3614,113 @@ def _telemetry_sql(col: str = "NVL(content_txt, 'x')") -> str:
 _MAX_CHUNK_FILE_BYTES = 64 * 1024 * 1024
 _CONTAINS_CLEAN_RE = re.compile(r"[^\w\s]")
 _PREFIX_STOP_WORDS = {
-    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at",
-    "be", "been", "being", "but", "by", "can", "could", "did", "do", "does",
-    "for", "from", "get", "got", "had", "has", "have", "he", "her", "him", "his",
-    "how", "i", "if", "in", "into", "is", "it", "its", "just", "may", "me", "might",
-    "more", "most", "must", "my", "no", "not", "now", "of", "on", "one", "only",
-    "or", "our", "out", "over", "said", "say", "see", "shall", "she", "should",
-    "so", "some", "such", "than", "that", "the", "their", "them", "then", "there",
-    "these", "they", "this", "those", "through", "to", "too", "two", "under",
-    "up", "us", "use", "used", "using", "very", "was", "way", "we", "were",
-    "what", "when", "where", "which", "while", "who", "whom", "why", "will",
-    "with", "would", "you", "your",
+    "a",
+    "about",
+    "after",
+    "all",
+    "also",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "being",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "get",
+    "got",
+    "had",
+    "has",
+    "have",
+    "he",
+    "her",
+    "him",
+    "his",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "just",
+    "may",
+    "me",
+    "might",
+    "more",
+    "most",
+    "must",
+    "my",
+    "no",
+    "not",
+    "now",
+    "of",
+    "on",
+    "one",
+    "only",
+    "or",
+    "our",
+    "out",
+    "over",
+    "said",
+    "say",
+    "see",
+    "shall",
+    "she",
+    "should",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "two",
+    "under",
+    "up",
+    "us",
+    "use",
+    "used",
+    "using",
+    "very",
+    "was",
+    "way",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
 }
 _INTERNAL_GATEWAY_TURN_RE = re.compile(
     r"^\s*(?:"
@@ -3233,7 +3774,7 @@ TOOL_SCHEMAS = [
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Only rows carrying these tags (case-insensitive), e.g. [\"handoff\", \"project:x\"].",
+                    "description": 'Only rows carrying these tags (case-insensitive), e.g. ["handoff", "project:x"].',
                 },
                 "tag_match": {
                     "type": "string",
@@ -3280,7 +3821,7 @@ TOOL_SCHEMAS = [
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional tags stored in metadata.tags (lower-cased), e.g. [\"handoff\", \"project:x\"].",
+                    "description": 'Optional tags stored in metadata.tags (lower-cased), e.g. ["handoff", "project:x"].',
                 },
             },
         },
@@ -3292,7 +3833,10 @@ TOOL_SCHEMAS = [
             "type": "object",
             "properties": {
                 "memory_id": {"type": "string"},
-                "content": {"type": "string", "description": "New text (optional when tags is given)."},
+                "content": {
+                    "type": "string",
+                    "description": "New text (optional when tags is given).",
+                },
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -3328,10 +3872,23 @@ TOOL_SCHEMAS = [
                     "enum": ["all", "any"],
                     "description": "all (default) = row has every tag; any = at least one.",
                 },
-                "session_id": {"type": "string", "description": "Restrict to a session ID."},
-                "agent_id": {"type": "string", "description": "Restrict to an agent ID."},
-                "target": {"type": "string", "enum": ["memory", "user"], "description": "Restrict to a target."},
-                "limit": {"type": "integer", "description": "Max rows (default 20, max 100)."},
+                "session_id": {
+                    "type": "string",
+                    "description": "Restrict to a session ID.",
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": "Restrict to an agent ID.",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["memory", "user"],
+                    "description": "Restrict to a target.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max rows (default 20, max 100).",
+                },
             },
         },
     },
@@ -3341,8 +3898,14 @@ TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
-                "memory_id": {"type": "string", "description": "Specific memory ID to delete."},
-                "session_id": {"type": "string", "description": "Session ID to delete all associated memories for thread purge."},
+                "memory_id": {
+                    "type": "string",
+                    "description": "Specific memory ID to delete.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Session ID to delete all associated memories for thread purge.",
+                },
                 "dry_run": {
                     "type": "boolean",
                     "description": "With session_id: report how many rows would be deleted and delete nothing.",
@@ -3450,12 +4013,19 @@ TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["fetch", "list", "search"], "default": "fetch"},
+                "action": {
+                    "type": "string",
+                    "enum": ["fetch", "list", "search"],
+                    "default": "fetch",
+                },
                 "skill": {
                     "type": "string",
                     "description": "Skill name (exact, from search or list). Required for action=fetch.",
                 },
-                "query": {"type": "string", "description": "action=search only: what the skill should do."},
+                "query": {
+                    "type": "string",
+                    "description": "action=search only: what the skill should do.",
+                },
                 "path": {
                     "type": "string",
                     "description": "action=fetch only: source path of one copy, when the skill exists in several (from the variants list).",
@@ -3468,8 +4038,14 @@ TOOL_SCHEMAS = [
                     "type": "string",
                     "description": "action=fetch only: host of one copy (from the variants list), with or instead of 'path'.",
                 },
-                "filter": {"type": "string", "description": "action=list only: substring match on name/description."},
-                "offset": {"type": "integer", "description": "action=list only: pagination offset (default 0)."},
+                "filter": {
+                    "type": "string",
+                    "description": "action=list only: substring match on name/description.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "action=list only: pagination offset (default 0).",
+                },
             },
             "required": [],
         },
@@ -3489,7 +4065,11 @@ def reassemble_chunks(chunks: list[str]) -> str:
     assembled_words: list[str] = []
     for chunk in chunks:
         text = chunk
-        text = re.sub(r"^\[skill_ingest\]\s*\[skill:[^\]]+\](?:\s*[^\n]*(?:\(chunk \d+/\d+\)|\(reference:[^\)]+\) \(chunk \d+/\d+\)))?:\s*\n?", "", text)
+        text = re.sub(
+            r"^\[skill_ingest\]\s*\[skill:[^\]]+\](?:\s*[^\n]*(?:\(chunk \d+/\d+\)|\(reference:[^\)]+\) \(chunk \d+/\d+\)))?:\s*\n?",
+            "",
+            text,
+        )
         words = text.split()
         if not words:
             continue
@@ -3598,6 +4178,7 @@ def get_host_id() -> str:
         return _bare_host_id()
     return _host_id_with_profile(_bare_host_id(), _active_profile_name())
 
+
 def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
     """The memory rules of system_prompt_block(). A rule keeps its number
     whether or not the optional ones are present, so "rule 13" names one
@@ -3607,12 +4188,20 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
     rules: dict[int, str] = {
         1: "ORACLE-FIRST SEARCH: Before answering any context-dependent question, call oracle_search. "
         "Use results as authoritative context. Re-search with broader terms if ambiguous. "
-        + ("If Oracle is unreachable, state that no memory is available. " if only else "If Oracle is unreachable, say so. ")
+        + (
+            "If Oracle is unreachable, state that no memory is available. "
+            if only
+            else "If Oracle is unreachable, say so. "
+        )
         + "Ask the user only if Oracle returns nothing.",
         2: "ORACLE-FIRST FACT SINK: All lasting facts, preferences, decisions, configurations, and learnings "
         "go to Oracle via oracle_add. Use a stable memory_id, tags, and compact content: about 200 characters "
         "for a fact; a handoff (rule 10) may be as long as its state needs."
-        + (" No local fallback — if Oracle is unreachable, facts are not stored." if only else ""),
+        + (
+            " No local fallback — if Oracle is unreachable, facts are not stored."
+            if only
+            else ""
+        ),
         3: "MEMORY_ID LIFECYCLE: oracle_search before oracle_add to avoid duplicates. "
         "If memory_id exists, use oracle_update(memory_id, ...). Use oracle_delete(memory_id) for obsolete or "
         "incorrect facts. oracle_add(memory_id=..., tags=[...]) writes a stable, addressable row (upsert); "
@@ -3620,7 +4209,12 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
         4: "STORAGE TIERS: oracle_add for atomic facts/batch lists; oracle_chunk for documents/logs/conversation "
         "exports; skill_manage for task-specific procedures; no TODO state stored anywhere.",
         8: 'SESSION SCOPING: Tag every Oracle entry: ["global"], ["user:<id>"], ["session:<id>"], '
-        '["project:<name>"]' + (', ["session_learn"], or ["pending", "wal"] for staging.' if wal else ', or ["session_learn"].'),
+        '["project:<name>"]'
+        + (
+            ', ["session_learn"], or ["pending", "wal"] for staging.'
+            if wal
+            else ', or ["session_learn"].'
+        ),
         9: "VALIDATION BEFORE WRITE: Confirm durability, dedupe via search, keep content compact, normalize terminology.",
         10: 'HANDOFFS: To hand work to another agent or session, oracle_add(memory_id="handoff:<project>:<topic>", '
         'tags=["handoff", "project:<name>"], content=<state, next steps, blockers>). The receiver calls '
@@ -3673,8 +4267,11 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
         if only
         else "Oracle 26ai holds the memory that outlives a session: facts, preferences, decisions, handoffs."
     )
-    return "# Oracle 26ai Memory Rules (Hermes Agent)\n\n" + preamble + "\n\n" + "\n\n".join(
-        f"{n}. {rules[n]}" for n in sorted(rules)
+    return (
+        "# Oracle 26ai Memory Rules (Hermes Agent)\n\n"
+        + preamble
+        + "\n\n"
+        + "\n\n".join(f"{n}. {rules[n]}" for n in sorted(rules))
     )
 
 
@@ -3704,7 +4301,9 @@ def _toolset_off(platform: str, toolset: str) -> bool:
 
     config = load_config()
     resolve_platform = _toolset_platform(platform)
-    if toolset in _get_platform_tools(config, resolve_platform, include_default_mcp_servers=True):
+    if toolset in _get_platform_tools(
+        config, resolve_platform, include_default_mcp_servers=True
+    ):
         return False
     if (config.get("platform_toolsets") or {}).get(resolve_platform) is not None:
         return True
@@ -3713,7 +4312,8 @@ def _toolset_off(platform: str, toolset: str) -> bool:
         return False
     defaults = _get_platform_tools(
         {**config, "agent": {**agent_config, "disabled_toolsets": []}},
-        resolve_platform, include_default_mcp_servers=True,
+        resolve_platform,
+        include_default_mcp_servers=True,
     )
     return toolset in defaults
 
@@ -3767,7 +4367,9 @@ _TOOLS_FIX_NOT_YOURS = (
 )
 
 
-def _oracle_tools_fix(state: str = "disabled", platform: str = "<platform>", *, audience: str = "operator") -> str:
+def _oracle_tools_fix(
+    state: str = "disabled", platform: str = "<platform>", *, audience: str = "operator"
+) -> str:
     """What brings the oracle_* tools back for a session of *platform*.
 
     The ONE place for this text: the first-turn warning, its log line, the
@@ -3794,7 +4396,10 @@ def _oracle_tools_fix(state: str = "disabled", platform: str = "<platform>", *, 
     if not isinstance(resolve, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", resolve):
         resolve = "<platform>"  # never echo an arbitrary string into a prompt
     if state == "unregistered":
-        do, doing = (f"{verb} `hermes tools enable memory --platform {resolve}`" for verb in ("run", "running"))
+        do, doing = (
+            f"{verb} `hermes tools enable memory --platform {resolve}`"
+            for verb in ("run", "running")
+        )
     else:
         do, doing = (
             f"{take} `oracle` out of `agent.disabled_toolsets` in the Hermes config.yaml and, "
@@ -3842,9 +4447,17 @@ def _extract_turn_text(msg: Any) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict):
-                if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                if (
+                    block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                    and block["text"].strip()
+                ):
                     parts.append(block["text"].strip())
-                elif "text" in block and isinstance(block["text"], str) and block["text"].strip():
+                elif (
+                    "text" in block
+                    and isinstance(block["text"], str)
+                    and block["text"].strip()
+                ):
                     parts.append(block["text"].strip())
             elif isinstance(block, str) and block.strip():
                 parts.append(block.strip())
@@ -3888,7 +4501,14 @@ def _load_module_from_path(name: str, path: Path):
 _EMBED_WINDOW_FIELD = "embedding_window"
 
 
-def _embed_window_note(over: int, total: int, longest_uncovered: int, noun: str, *, count_only: bool = False) -> str:
+def _embed_window_note(
+    over: int,
+    total: int,
+    longest_uncovered: int,
+    noun: str,
+    *,
+    count_only: bool = False,
+) -> str:
     """The note a write reply carries when *over* of the *total* texts it
     stores were longer than the embedding window; *noun* is their plural
     ("facts", "chunks") and *longest_uncovered* is how many characters the
@@ -3912,12 +4532,20 @@ def _embed_window_note(over: int, total: int, longest_uncovered: int, noun: str,
     )
 
 
-def _embed_window_note_for_lengths(lengths: list[int], noun: str, *, count_only: bool = False) -> str:
+def _embed_window_note_for_lengths(
+    lengths: list[int], noun: str, *, count_only: bool = False
+) -> str:
     """_embed_window_note() for the character lengths of the texts one call
     stores: how many of them are over the window, and how far the longest is
     over it."""
     uncovered = [n - _EMBED_TEXT_CHARS for n in lengths if n > _EMBED_TEXT_CHARS]
-    return _embed_window_note(len(uncovered), len(lengths), max(uncovered, default=0), noun, count_only=count_only)
+    return _embed_window_note(
+        len(uncovered),
+        len(lengths),
+        max(uncovered, default=0),
+        noun,
+        count_only=count_only,
+    )
 
 
 class _ChunkIds(list):
@@ -3970,7 +4598,9 @@ class OracleMemoryProvider(MemoryProvider):
         self._prefetch_count = 0
         self._prefetch_thread: threading.Thread | None = None
         self._embed_lock = threading.Lock()
-        self._embed_cache: OrderedDict[str, tuple[array.array, str | None]] = OrderedDict()
+        self._embed_cache: OrderedDict[str, tuple[array.array, str | None]] = (
+            OrderedDict()
+        )
         self._embed_cache_lock = threading.Lock()
         self._embed_pending: deque[tuple[str, str]] = deque()
         self._embed_attempts: dict[str, int] = {}
@@ -4030,7 +4660,13 @@ class OracleMemoryProvider(MemoryProvider):
         # The local write backlog (#63). Counts since this provider was
         # created: rows it kept, rows it wrote again, rows it found already
         # stored, rows the bounds evicted, rows the store did not take.
-        self._backlog_counts = {"kept": 0, "written_again": 0, "already_stored": 0, "evicted": 0, "not_kept": 0}
+        self._backlog_counts = {
+            "kept": 0,
+            "written_again": 0,
+            "already_stored": 0,
+            "evicted": 0,
+            "not_kept": 0,
+        }
         # What the writer thread knows without looking at the file: rows of
         # this provider's scope may be waiting; a pass is due; the time
         # (monotonic) before which no pass starts; no pass is due or running.
@@ -4086,7 +4722,11 @@ class OracleMemoryProvider(MemoryProvider):
     # apply.
     @property
     def _search_ms(self) -> int:
-        return _SEARCH_TIMEOUT_MS if self._search_timeout_ms is None else self._search_timeout_ms
+        return (
+            _SEARCH_TIMEOUT_MS
+            if self._search_timeout_ms is None
+            else self._search_timeout_ms
+        )
 
     @property
     def _search_secs(self) -> float:
@@ -4094,7 +4734,11 @@ class OracleMemoryProvider(MemoryProvider):
 
     @property
     def _ingest_ms(self) -> int:
-        return _INGEST_TIMEOUT_MS if self._ingest_timeout_ms is None else self._ingest_timeout_ms
+        return (
+            _INGEST_TIMEOUT_MS
+            if self._ingest_timeout_ms is None
+            else self._ingest_timeout_ms
+        )
 
     def _tune(self, key: str) -> Any:
         """One ranking or limit setting of this provider's profile."""
@@ -4139,11 +4783,17 @@ class OracleMemoryProvider(MemoryProvider):
         logger.warning(
             "oracle write loss at %s: %d write(s) dropped or failed since this provider started "
             "(write_drops: %s; write_failures=%d); session=%s kept_for_retry=%d",
-            when, total, " ".join(f"{k}={n}" for k, n in sorted(drops.items())), failures,
-            self._session_id or "-", kept,
+            when,
+            total,
+            " ".join(f"{k}={n}" for k, n in sorted(drops.items())),
+            failures,
+            self._session_id or "-",
+            kept,
         )
 
-    def _transient_write_retry(self, err: BaseException, attempt: int, what: str) -> bool:
+    def _transient_write_retry(
+        self, err: BaseException, attempt: int, what: str
+    ) -> bool:
         """One rung of the bounded retry ladder for a skill-corpus write
         transaction (#41). Call it after attempt number *attempt* (1-based) of
         *what* raised *err* and the transaction was rolled back.
@@ -4162,11 +4812,18 @@ class OracleMemoryProvider(MemoryProvider):
         ):
             return False
         delay = _jittered(
-            min(_SKILL_WRITE_RETRY_BASE_SECS * (2 ** (attempt - 1)), _SKILL_WRITE_RETRY_MAX_SECS)
+            min(
+                _SKILL_WRITE_RETRY_BASE_SECS * (2 ** (attempt - 1)),
+                _SKILL_WRITE_RETRY_MAX_SECS,
+            )
         )
         logger.warning(
             "oracle skill write retry: %s failed on attempt %d/%d (%s); next attempt in %.2fs",
-            what, attempt, _SKILL_WRITE_ATTEMPTS, err, delay,
+            what,
+            attempt,
+            _SKILL_WRITE_ATTEMPTS,
+            err,
+            delay,
         )
         # An Event wait, not a sleep: shutdown ends the ladder at once.
         return not self._write_stop.wait(delay)
@@ -4199,7 +4856,9 @@ class OracleMemoryProvider(MemoryProvider):
                     except Exception:
                         pass
                     with conn.cursor() as cur:
-                        cur.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM {self._table} FETCH FIRST 10001 ROWS ONLY)")
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM (SELECT 1 FROM {self._table} FETCH FIRST 10001 ROWS ONLY)"
+                        )
                         row = cur.fetchone()
                         if row:
                             rows_count = int(row[0])
@@ -4211,7 +4870,11 @@ class OracleMemoryProvider(MemoryProvider):
         ref = self._pool_ref
         return {
             "pool": bool(self._pool is not None),
-            "pool_holders": len(ref.shared.tokens) if ref is not None else int(self._pool is not None),
+            "pool_holders": (
+                len(ref.shared.tokens)
+                if ref is not None
+                else int(self._pool is not None)
+            ),
             "rows": rows_count,
             "last_write": self._last_write_at or "none",
             "init_error": self._init_error or None,
@@ -4224,8 +4887,13 @@ class OracleMemoryProvider(MemoryProvider):
             # session got no scope and no memory, which "off" would hide
             # (#103); init_error has the reason.
             "scope": (
-                "refused" if self._refused
-                else "off" if self._scope_id is None else "user" if self._user_scoped() else _SCOPE_GLOBAL
+                "refused"
+                if self._refused
+                else (
+                    "off"
+                    if self._scope_id is None
+                    else "user" if self._user_scoped() else _SCOPE_GLOBAL
+                )
             ),
         }
 
@@ -4305,11 +4973,17 @@ class OracleMemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id if isinstance(session_id, str) else ""
-        self._standing = None  # a new session reads its standing instructions itself (#72)
+        self._standing = (
+            None  # a new session reads its standing instructions itself (#72)
+        )
         agent_id = kwargs.get("agent_identity")
-        self._agent_id = agent_id if isinstance(agent_id, str) and agent_id else "hermes"
+        self._agent_id = (
+            agent_id if isinstance(agent_id, str) and agent_id else "hermes"
+        )
         agent_ctx = kwargs.get("agent_context")
-        self._agent_context = agent_ctx if isinstance(agent_ctx, str) and agent_ctx else "primary"
+        self._agent_context = (
+            agent_ctx if isinstance(agent_ctx, str) and agent_ctx else "primary"
+        )
         platform = kwargs.get("platform")
         self._platform = platform if isinstance(platform, str) else ""
         self._tools_state = None  # a new session: its toolsets are resolved anew (#71)
@@ -4326,7 +5000,8 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "Oracle memory: %s is set and the list in force lacks %s: sessions of these platforms get "
                 "memory because the setting says so. This is logged once per process.",
-                _NO_MEMORY_SETTING, ", ".join(missing),
+                _NO_MEMORY_SETTING,
+                ", ".join(missing),
             )
         own = _no_memory_refusal(self._platform, listing)
         parent_id = kwargs.get("parent_session_id")
@@ -4340,28 +5015,43 @@ class OracleMemoryProvider(MemoryProvider):
         # (the one read of initialize(); nothing around it is touched).
         with _NO_MEMORY_SESSIONS_LOCK:
             no_memory_forgotten = _NO_MEMORY_FORGOT
-        if not refusal and no_memory_forgotten and _is_fork(kwargs) and not _no_memory_served(parent_id):
+        if (
+            not refusal
+            and no_memory_forgotten
+            and _is_fork(kwargs)
+            and not _no_memory_served(parent_id)
+        ):
             # Not every refused session is kept any more (_NO_MEMORY_SESSIONS):
             # a fork is served only where its parent is known to be served.
             refusal = _NO_MEMORY_UNKNOWN
         self._no_memory = refusal
         if refusal:
-            self._refuse_no_memory(refusal, own=bool(own) or bool(cron_refusal),
-                                   invalid=bool(listing[1]))
+            self._refuse_no_memory(
+                refusal, own=bool(own) or bool(cron_refusal), invalid=bool(listing[1])
+            )
             return
         _no_memory_forget(self._session_id)
 
         # Bind the memory scope before anything can reach the database.
         parent = None
         if _is_fork(kwargs):
-            parent = _live_provider_of_session(kwargs.get("parent_session_id"), exclude=self)
+            parent = _live_provider_of_session(
+                kwargs.get("parent_session_id"), exclude=self
+            )
         derived = _derive_scope(
-            _setting("HERMES_ORACLE_SCOPE_MODE"), kwargs, parent=parent,
-            api_session=_setting(_API_SESSION_SETTING), service=_setting(_SERVICE_SETTING),
+            _setting("HERMES_ORACLE_SCOPE_MODE"),
+            kwargs,
+            parent=parent,
+            api_session=_setting(_API_SESSION_SETTING),
+            service=_setting(_SERVICE_SETTING),
         )
         if derived.error:
             self._fail_closed(derived.error)
-            self._scope_key, self._scope_inherited, self._scope_ns = derived.key, derived.inherited, ""
+            self._scope_key, self._scope_inherited, self._scope_ns = (
+                derived.key,
+                derived.inherited,
+                "",
+            )
             # Refused for its memory scope (#74): kept by its session id in the
             # separate registry, so no other provider of the process answers,
             # recalls or stores for it. The reason itself stays in _init_error.
@@ -4386,11 +5076,17 @@ class OracleMemoryProvider(MemoryProvider):
         import re as _re
 
         raw_table = get_secret("HERMES_ORACLE_TABLE")
-        table_str = raw_table if isinstance(raw_table, str) and raw_table else "hermes_agent_memory"
+        table_str = (
+            raw_table
+            if isinstance(raw_table, str) and raw_table
+            else "hermes_agent_memory"
+        )
         self._table = _re.sub(r"[^a-zA-Z0-9_]", "", table_str) or "hermes_agent_memory"
 
         raw_onnx = get_secret("HERMES_ORACLE_ONNX_MODEL", "BGE_BASE_EN_V1_5")
-        onnx_str = raw_onnx if isinstance(raw_onnx, str) and raw_onnx else "BGE_BASE_EN_V1_5"
+        onnx_str = (
+            raw_onnx if isinstance(raw_onnx, str) and raw_onnx else "BGE_BASE_EN_V1_5"
+        )
         self._onnx_model = _re.sub(r"[^a-zA-Z0-9_]", "", onnx_str)
 
         user_val = get_secret("OCI_DB_USER", "ADMIN")
@@ -4401,9 +5097,16 @@ class OracleMemoryProvider(MemoryProvider):
         self._dsn = dsn_val if isinstance(dsn_val, str) else ""
         if self._dsn:
             # Auto-normalize _high service tier to _low for conservative pool and serial query safety
-            self._dsn = _re.sub(r"([a-zA-Z0-9_]+)_high\b", r"\1_low", self._dsn, flags=_re.IGNORECASE)
+            self._dsn = _re.sub(
+                r"([a-zA-Z0-9_]+)_high\b", r"\1_low", self._dsn, flags=_re.IGNORECASE
+            )
             if "_high.adb.oraclecloud.com" in self._dsn.lower():
-                self._dsn = _re.sub(r"_high\.adb\.oraclecloud\.com", "_low.adb.oraclecloud.com", self._dsn, flags=_re.IGNORECASE)
+                self._dsn = _re.sub(
+                    r"_high\.adb\.oraclecloud\.com",
+                    "_low.adb.oraclecloud.com",
+                    self._dsn,
+                    flags=_re.IGNORECASE,
+                )
         if not password or not self._dsn:
             self._init_error = "OCI_DB_PASSWORD or OCI_DB_DSN missing"
             logger.error("Oracle memory: %s", self._init_error)
@@ -4414,9 +5117,18 @@ class OracleMemoryProvider(MemoryProvider):
         global _SEARCH_TIMEOUT_MS, _SEARCH_TIMEOUT_SECS, _INGEST_TIMEOUT_SECS, _INGEST_TIMEOUT_MS
         search_timeout_ms = _search_timeout_ms()
         ingest_timeout_ms = int(_ingest_timeout_secs() * 1000)
-        self._search_timeout_ms, self._ingest_timeout_ms = search_timeout_ms, ingest_timeout_ms
-        _SEARCH_TIMEOUT_MS, _SEARCH_TIMEOUT_SECS = search_timeout_ms, search_timeout_ms / 1000.0
-        _INGEST_TIMEOUT_MS, _INGEST_TIMEOUT_SECS = ingest_timeout_ms, ingest_timeout_ms / 1000.0
+        self._search_timeout_ms, self._ingest_timeout_ms = (
+            search_timeout_ms,
+            ingest_timeout_ms,
+        )
+        _SEARCH_TIMEOUT_MS, _SEARCH_TIMEOUT_SECS = (
+            search_timeout_ms,
+            search_timeout_ms / 1000.0,
+        )
+        _INGEST_TIMEOUT_MS, _INGEST_TIMEOUT_SECS = (
+            ingest_timeout_ms,
+            ingest_timeout_ms / 1000.0,
+        )
         pool_wait_ms = _pool_wait_timeout_ms()
         pool_idle_s = _pool_idle_timeout_secs()
         pool_min, pool_max, pool_increment = _pool_sizes()
@@ -4433,8 +5145,14 @@ class OracleMemoryProvider(MemoryProvider):
 
         with self._pool_lock:
             self._initialize_pool_locked(
-                password, current_fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s,
-                pool_min, pool_max, pool_increment,
+                password,
+                current_fingerprint,
+                pool_call_timeout,
+                pool_wait_ms,
+                pool_idle_s,
+                pool_min,
+                pool_max,
+                pool_increment,
             )
         if self._pool is not None:
             self._wake_backlog_replay()
@@ -4459,8 +5177,15 @@ class OracleMemoryProvider(MemoryProvider):
             _LIVE_PROVIDERS.discard(self)
         _release_pool_ref(old_pool, old_ref, "scope")
 
-    def _refuse_no_memory(self, refusal: str, *, own: bool, invalid: bool, scope: bool = False,
-                          through_parent: Any = None) -> None:
+    def _refuse_no_memory(
+        self,
+        refusal: str,
+        *,
+        own: bool,
+        invalid: bool,
+        scope: bool = False,
+        through_parent: Any = None,
+    ) -> None:
         """This session gets no memory (its platform is on the no-memory
         list, it is the fork of such a session, the setting is not valid, or
         *scope* says it was refused for its memory scope): the provider fails
@@ -4476,7 +5201,9 @@ class OracleMemoryProvider(MemoryProvider):
         refused through its parent (*own* is False) logs nothing: the line of
         the parent's platform is the report."""
         self._scope_key, self._scope_inherited, self._scope_ns = "", False, ""
-        self._fail_closed(refusal, log=False)  # publishes (False, None) as one value (#97)
+        self._fail_closed(
+            refusal, log=False
+        )  # publishes (False, None) as one value (#97)
         if scope:
             _scope_refusal_note(self._session_id, refusal)
         else:
@@ -4484,7 +5211,10 @@ class OracleMemoryProvider(MemoryProvider):
         if invalid:
             logger.error("Oracle memory: %s", refusal)
         elif own and _no_memory_once(refusal):
-            logger.warning("Oracle memory: %s This is logged once per process for this platform.", refusal)
+            logger.warning(
+                "Oracle memory: %s This is logged once per process for this platform.",
+                refusal,
+            )
 
     # -- scope ---------------------------------------------------------------
     # The bound flag and the scope are ONE published value (#97): initialize()
@@ -4518,7 +5248,9 @@ class OracleMemoryProvider(MemoryProvider):
         if not self._scope_ns or self._scope_ns[0] != self._scope_id:
             import hashlib
 
-            digest = hashlib.sha256(str(self._scope_id).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+            digest = hashlib.sha256(
+                str(self._scope_id).encode("utf-8", "surrogatepass")
+            ).hexdigest()[:16]
             self._scope_ns = (self._scope_id, f"s.{digest}:")
         return self._scope_ns[1]
 
@@ -4536,7 +5268,7 @@ class OracleMemoryProvider(MemoryProvider):
     def _show_id(self, stored: Any) -> Any:
         prefix = self._id_prefix()
         if prefix and isinstance(stored, str) and stored.startswith(prefix):
-            return stored[len(prefix):]
+            return stored[len(prefix) :]
         return stored
 
     def _id_match(self, mid: str) -> tuple[str, dict[str, Any]]:
@@ -4568,15 +5300,24 @@ class OracleMemoryProvider(MemoryProvider):
             candidates.append(home / "oracle_wallet")
         for candidate in candidates:
             try:
-                if (candidate / "cwallet.sso").exists() or (candidate / "tnsnames.ora").exists():
+                if (candidate / "cwallet.sso").exists() or (
+                    candidate / "tnsnames.ora"
+                ).exists():
                     return str(candidate)
             except OSError:
                 continue
         return ""
 
     def _initialize_pool_locked(
-        self, password: str, current_fingerprint: str, pool_call_timeout: int, pool_wait_ms: int, pool_idle_s: int,
-        pool_min: int, pool_max: int, pool_increment: int,
+        self,
+        password: str,
+        current_fingerprint: str,
+        pool_call_timeout: int,
+        pool_wait_ms: int,
+        pool_idle_s: int,
+        pool_min: int,
+        pool_max: int,
+        pool_increment: int,
     ) -> None:
         """Reuse this provider's pool, or take a reference on the process-wide
         pool of this configuration (building it when no provider holds one,
@@ -4586,14 +5327,18 @@ class OracleMemoryProvider(MemoryProvider):
         # Idempotent initialization: reuse existing pool if configuration matches
         # (unless the registry evicted it: then take a reference on its successor).
         if (
-            self._pool is not None and self._initialized and self._pool_fingerprint == current_fingerprint
+            self._pool is not None
+            and self._initialized
+            and self._pool_fingerprint == current_fingerprint
             and not (self._pool_ref is not None and self._pool_ref.shared.retired)
         ):
             # Re-arm after a "busy" shutdown(), which returns early with the pool
             # still open but the writer stopped and the provider unregistered.
             self._write_stop.clear()
             _register_live_provider(self)
-            logger.debug("Oracle memory pool already initialized with matching config; reusing pool.")
+            logger.debug(
+                "Oracle memory pool already initialized with matching config; reusing pool."
+            )
             return
 
         # A changed fingerprint (credentials, DSN, table or timeouts) replaces the
@@ -4674,18 +5419,25 @@ class OracleMemoryProvider(MemoryProvider):
             pool_kwargs["session_callback"] = _session_callback
 
             def _build_pool() -> Any:
-                return _CallTimeoutPool(oracledb.SessionPool(**pool_kwargs), pool_call_timeout)
+                return _CallTimeoutPool(
+                    oracledb.SessionPool(**pool_kwargs), pool_call_timeout
+                )
 
             # One pool per process and configuration (#28). The key is the
             # fingerprint, sizing segment included, plus the credentials.
             registry_key = _pool_registry_key(
-                current_fingerprint, password, pool_kwargs.get("config_dir"), pool_kwargs.get("wallet_password")
+                current_fingerprint,
+                password,
+                pool_kwargs.get("config_dir"),
+                pool_kwargs.get("wallet_password"),
             )
             # Longest wait for another provider's build or bootstrap: one call
             # budget plus one pool wait, the same bound a deferred close uses.
             join_wait = (pool_call_timeout + pool_wait_ms) / 1000.0 + 30.0
             for second_try in (False, True):
-                new_ref = _acquire_shared_pool(registry_key, _build_pool, join_wait, self)
+                new_ref = _acquire_shared_pool(
+                    registry_key, _build_pool, join_wait, self
+                )
                 new_pool = new_ref.shared.pool
                 self._pool, self._pool_ref = new_pool, new_ref
                 self._initialized = True
@@ -4700,7 +5452,9 @@ class OracleMemoryProvider(MemoryProvider):
                     # build a fresh one, once. Its holders keep it until they
                     # release. Everything else fails closed, as before.
                     if (
-                        second_try or new_ref.built or isinstance(e, _SharedBootstrapFailed)
+                        second_try
+                        or new_ref.built
+                        or isinstance(e, _SharedBootstrapFailed)
                         or not _is_session_error(e)
                     ):
                         raise
@@ -4717,7 +5471,9 @@ class OracleMemoryProvider(MemoryProvider):
             self._init_error = ""
             logger.info("Oracle 26ai memory pool ready (session=%s)", self._session_id)
             if old_pool is not None or old_ref is not None:
-                _release_pool_ref(old_pool if old_pool is not new_pool else None, old_ref, "replaced")
+                _release_pool_ref(
+                    old_pool if old_pool is not new_pool else None, old_ref, "replaced"
+                )
                 old_pool = old_ref = None
             self._start_backfill_scan()
         except Exception as e:
@@ -4741,7 +5497,9 @@ class OracleMemoryProvider(MemoryProvider):
             if old_pool is not None or old_ref is not None:
                 # The provider is unusable until the next successful initialize;
                 # never leak the previous configuration's sessions meanwhile.
-                _release_pool_ref(old_pool if old_pool is not new_pool else None, old_ref, "replaced")
+                _release_pool_ref(
+                    old_pool if old_pool is not new_pool else None, old_ref, "replaced"
+                )
 
     def _bootstrap_schema(self, registry_key: str, wait_secs: float) -> None:
         """Run the schema bootstrap once per process and pool configuration
@@ -4765,7 +5523,10 @@ class OracleMemoryProvider(MemoryProvider):
         if owner:
             try:
                 self._ensure_schema()
-                boot.warnings, boot.vector_index = list(self._schema_warnings), self._vector_index_kind
+                boot.warnings, boot.vector_index = (
+                    list(self._schema_warnings),
+                    self._vector_index_kind,
+                )
                 boot.column_widths = dict(self._column_widths)
             except BaseException as e:
                 boot.error = e
@@ -4778,10 +5539,17 @@ class OracleMemoryProvider(MemoryProvider):
             return
         in_flight = not boot.done.is_set()
         if not boot.done.wait(wait_secs):
-            raise _SharedBootstrapFailed("timed out waiting for the schema bootstrap another provider is running")
+            raise _SharedBootstrapFailed(
+                "timed out waiting for the schema bootstrap another provider is running"
+            )
         if boot.error is not None:
-            raise _SharedBootstrapFailed(f"schema bootstrap failed in another provider: {boot.error}")
-        self._schema_warnings, self._vector_index_kind = list(boot.warnings), boot.vector_index
+            raise _SharedBootstrapFailed(
+                f"schema bootstrap failed in another provider: {boot.error}"
+            )
+        self._schema_warnings, self._vector_index_kind = (
+            list(boot.warnings),
+            boot.vector_index,
+        )
         self._column_widths = dict(boot.column_widths)
         if not in_flight:
             self._probe_pool()
@@ -4805,8 +5573,13 @@ class OracleMemoryProvider(MemoryProvider):
                 return
             except Exception as e:
                 if _is_timeout_error(e):
-                    if any(m in str(e) for m in ("DPY-4005", "DPI-1040")) and _pool_saturated(pool):
-                        logger.debug("oracle: liveness check skipped, every pooled session is busy: %s", e)
+                    if any(
+                        m in str(e) for m in ("DPY-4005", "DPI-1040")
+                    ) and _pool_saturated(pool):
+                        logger.debug(
+                            "oracle: liveness check skipped, every pooled session is busy: %s",
+                            e,
+                        )
                         return
                     raise  # the budget is spent: never retried
                 if last_try or not _is_session_error(e):
@@ -4820,7 +5593,9 @@ class OracleMemoryProvider(MemoryProvider):
         if policy is None:
             policy = _setting("HERMES_ORACLE_SCHEMA_POLICY").upper()
         if policy == "REQUIRE_EXISTING":
-            logger.info("HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING set: skipping runtime DDL and verifying schema")
+            logger.info(
+                "HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING set: skipping runtime DDL and verifying schema"
+            )
             self._verify_schema()
             return
         # self._table is sanitized to [A-Za-z0-9_] in initialize(), so it is
@@ -4841,15 +5616,25 @@ class OracleMemoryProvider(MemoryProvider):
             columns = self._read_columns(cur)
             if not columns:
                 sent += 1
-                err, waited = self._run_needed_ddl(cur, "table", TABLE_DDL.format(table_name=table), wait_left)
+                err, waited = self._run_needed_ddl(
+                    cur, "table", TABLE_DDL.format(table_name=table), wait_left
+                )
                 wait_left -= waited
                 if err:
-                    logger.warning("Oracle memory schema: creating table %s failed: %s", table, err)
+                    logger.warning(
+                        "Oracle memory schema: creating table %s failed: %s", table, err
+                    )
             found = self._index_rows(cur)
             rows = self._drop_failed_text_index(cur, text_index, found)
             steps = [
-                ("text index", TEXT_INDEX_DDL.format(index_name=text_index, table_name=table)),
-                ("vector index", VECTOR_INDEX_DDL.format(index_name=vector_index, table_name=table)),
+                (
+                    "text index",
+                    TEXT_INDEX_DDL.format(index_name=text_index, table_name=table),
+                ),
+                (
+                    "vector index",
+                    VECTOR_INDEX_DDL.format(index_name=vector_index, table_name=table),
+                ),
             ]
             steps += [
                 (f"column {column}", f"ALTER TABLE {table} ADD ({column} {definition})")
@@ -4857,8 +5642,16 @@ class OracleMemoryProvider(MemoryProvider):
             ]
             if self._scope_id is not None:
                 steps += [
-                    ("column scope_id", f"ALTER TABLE {table} ADD ({_SCOPE_COLUMN_DDL})"),
-                    ("scope index", _SCOPE_INDEX_DDL.format(index_name=f"{table}_SCOPE_IDX", table_name=table)),
+                    (
+                        "column scope_id",
+                        f"ALTER TABLE {table} ADD ({_SCOPE_COLUMN_DDL})",
+                    ),
+                    (
+                        "scope index",
+                        _SCOPE_INDEX_DDL.format(
+                            index_name=f"{table}_SCOPE_IDX", table_name=table
+                        ),
+                    ),
                 ]
             for what, sql in steps:
                 if columns and self._schema_has(what, columns, rows):
@@ -4868,9 +5661,13 @@ class OracleMemoryProvider(MemoryProvider):
                 wait_left -= waited
                 if err:
                     failures[what] = err
-        logger.debug("Oracle memory schema: %d bootstrap statement(s) sent for %s", sent, table)
+        logger.debug(
+            "Oracle memory schema: %d bootstrap statement(s) sent for %s", sent, table
+        )
         # Nothing was sent or dropped: what was just read is what is there.
-        self._verify_schema(failures, None if sent or rows != found else (rows, columns))
+        self._verify_schema(
+            failures, None if sent or rows != found else (rows, columns)
+        )
 
     @staticmethod
     def _run_ddl(cur: Any, sql: str) -> str:
@@ -4885,7 +5682,9 @@ class OracleMemoryProvider(MemoryProvider):
                 return ""
             return first
 
-    def _run_needed_ddl(self, cur: Any, what: str, sql: str, wait_left: float) -> tuple[str, float]:
+    def _run_needed_ddl(
+        self, cur: Any, what: str, sql: str, wait_left: float
+    ) -> tuple[str, float]:
         """Run the bootstrap statement of step *what*, whose object is missing
         or not known to be there. Returns what _run_ddl returns, and the
         seconds waited.
@@ -4912,7 +5711,8 @@ class OracleMemoryProvider(MemoryProvider):
             if there:
                 logger.info(
                     "Oracle memory schema: creating the %s lost a race with another session (%s); it is there now",
-                    what, err,
+                    what,
+                    err,
                 )
                 return "", waited
             if last_try:
@@ -4923,7 +5723,9 @@ class OracleMemoryProvider(MemoryProvider):
             err = self._run_ddl(cur, sql)
         return err, waited
 
-    def _schema_has(self, what: str, columns: dict[str, int], rows: list[tuple]) -> bool | None:
+    def _schema_has(
+        self, what: str, columns: dict[str, int], rows: list[tuple]
+    ) -> bool | None:
         """Whether the object that bootstrap step *what* creates is in what
         the data dictionary listed: *columns* from _read_columns for the
         table and its columns, *rows* from _index_rows for an index. None
@@ -4936,7 +5738,7 @@ class OracleMemoryProvider(MemoryProvider):
         if what == "table":
             return True if columns else None
         if what.startswith("column "):
-            return what[len("column "):].upper() in columns if columns else None
+            return what[len("column ") :].upper() in columns if columns else None
         if not rows:
             return None
         table = self._table.upper()
@@ -4949,7 +5751,9 @@ class OracleMemoryProvider(MemoryProvider):
             indexed_columns: dict[str, set[str]] = {}
             for r in rows:
                 if r[1] == "NORMAL":
-                    indexed_columns.setdefault(str(r[0]), set()).add(str(r[5] or "").upper())
+                    indexed_columns.setdefault(str(r[0]), set()).add(
+                        str(r[5] or "").upper()
+                    )
             indexed = {"SCOPE_ID"} in indexed_columns.values()
         return indexed or any(str(r[0]).upper() == name for r in rows)
 
@@ -4959,7 +5763,11 @@ class OracleMemoryProvider(MemoryProvider):
         (the table belongs to another schema) or cannot be read."""
         try:
             cur.execute(_INDEX_STATE_SQL, [self._table])
-            return [tuple(r) for r in cur.fetchall() if isinstance(r, (tuple, list)) and len(r) == 6]
+            return [
+                tuple(r)
+                for r in cur.fetchall()
+                if isinstance(r, (tuple, list)) and len(r) == 6
+            ]
         except Exception as e:
             logger.debug("oracle schema: index lookup skipped: %s", e)
             return []
@@ -4969,11 +5777,16 @@ class OracleMemoryProvider(MemoryProvider):
         """Oracle Text indexes on CONTENT (the JSON search index on METADATA
         has the same index type and is not one of them)."""
         return [
-            r for r in rows
-            if r[1] == "DOMAIN" and str(r[3] or "").upper().startswith("CONTEXT") and str(r[5] or "").upper() == "CONTENT"
+            r
+            for r in rows
+            if r[1] == "DOMAIN"
+            and str(r[3] or "").upper().startswith("CONTEXT")
+            and str(r[5] or "").upper() == "CONTENT"
         ]
 
-    def _drop_failed_text_index(self, cur: Any, index_name: str, rows: list[tuple]) -> list[tuple]:
+    def _drop_failed_text_index(
+        self, cur: Any, index_name: str, rows: list[tuple]
+    ) -> list[tuple]:
         """1.1.1 to 1.1.1.5 created the text index FOR JSON on the CLOB column.
         That statement fails and leaves a FAILED domain index, which rejects
         every INSERT (ORA-29861). Drop it so it can be created again. Only the
@@ -4982,19 +5795,27 @@ class OracleMemoryProvider(MemoryProvider):
         bootstrap sends the statement that creates it."""
         kept = list(rows)
         for row in self._text_indexes(rows):
-            if str(row[0]).upper() == index_name.upper() and str(row[4] or "").upper() == "FAILED":
+            if (
+                str(row[0]).upper() == index_name.upper()
+                and str(row[4] or "").upper() == "FAILED"
+            ):
                 logger.warning(
                     "Oracle memory schema: text index %s is marked FAILED (left by an earlier bootstrap); "
-                    "dropping it and creating it again", index_name,
+                    "dropping it and creating it again",
+                    index_name,
                 )
                 try:
                     cur.execute(f"DROP INDEX {index_name} FORCE")
                 except Exception as e:
-                    logger.warning("Oracle memory schema: dropping %s failed: %s", index_name, e)
+                    logger.warning(
+                        "Oracle memory schema: dropping %s failed: %s", index_name, e
+                    )
                 kept = [r for r in kept if str(r[0]).upper() != index_name.upper()]
         return kept
 
-    def _verify_schema(self, failures: dict[str, str] | None = None, seen: tuple | None = None) -> None:
+    def _verify_schema(
+        self, failures: dict[str, str] | None = None, seen: tuple | None = None
+    ) -> None:
         """Raise if the memory table is not usable, so `initialize` surfaces
         the failure instead of reporting the provider as active while broken:
         the table must be queryable, and a text index in the FAILED state is
@@ -5006,11 +5827,15 @@ class OracleMemoryProvider(MemoryProvider):
         table = self._table.upper()
         failures = dict(failures or {})
         with self._pool.acquire() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {self._table}")  # nosec B608
+            cur.execute(
+                f"SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {self._table}"
+            )  # nosec B608
             cur.fetchone()
             if self._scope_id is not None:
                 try:
-                    cur.execute(f"SELECT /*+ NO_PARALLEL */ scope_id FROM {self._table} WHERE 1 = 0")  # nosec B608
+                    cur.execute(
+                        f"SELECT /*+ NO_PARALLEL */ scope_id FROM {self._table} WHERE 1 = 0"
+                    )  # nosec B608
                 except Exception as e:
                     if "ORA-00904" not in str(e):
                         raise
@@ -5019,7 +5844,9 @@ class OracleMemoryProvider(MemoryProvider):
                         f"HERMES_ORACLE_SCOPE_MODE is on but {table} has no SCOPE_ID column"
                         + (f" (adding it failed: {why})" if why else "")
                         + f". Add it: ALTER TABLE {table} ADD ({_SCOPE_COLUMN_DDL}); "
-                        + _SCOPE_INDEX_DDL.format(index_name=f"{table}_SCOPE_IDX", table_name=table)
+                        + _SCOPE_INDEX_DDL.format(
+                            index_name=f"{table}_SCOPE_IDX", table_name=table
+                        )
                         + " -- or set HERMES_ORACLE_SCOPE_MODE=off"
                     ) from e
             if seen is None:
@@ -5036,7 +5863,9 @@ class OracleMemoryProvider(MemoryProvider):
                 raise RuntimeError(
                     f"text index {failed[0]} on {table}.CONTENT is marked FAILED, so no row can be written "
                     f"(ORA-29861). Drop it and create it again: DROP INDEX {failed[0]} FORCE; "
-                    + TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table)
+                    + TEXT_INDEX_DDL.format(
+                        index_name=f"{table}_TXT_IDX", table_name=table
+                    )
                 )
             if not text:
                 why = failures.pop("text index", "")
@@ -5044,12 +5873,18 @@ class OracleMemoryProvider(MemoryProvider):
                     f"no Oracle Text index on {table}.CONTENT"
                     + (f" (creating it failed: {why})" if why else "")
                     + ": text search fails and hybrid search runs on the vector leg only. Create it: "
-                    + TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table)
+                    + TEXT_INDEX_DDL.format(
+                        index_name=f"{table}_TXT_IDX", table_name=table
+                    )
                 )
             vector = [r for r in rows if r[1] == "VECTOR"]
             if vector:
                 subtype = str(vector[0][2] or "").upper()
-                kind = "HNSW" if "HNSW" in subtype else "IVF" if "IVF" in subtype else "unknown"
+                kind = (
+                    "HNSW"
+                    if "HNSW" in subtype
+                    else "IVF" if "IVF" in subtype else "unknown"
+                )
             else:
                 kind = "none"
                 why = failures.pop("vector index", "")
@@ -5058,13 +5893,17 @@ class OracleMemoryProvider(MemoryProvider):
                     + (f" (creating it failed: {why})" if why else "")
                     + ": vector search compares every row"
                 )
-        warnings += [f"creating the {what} failed: {err}" for what, err in failures.items()]
+        warnings += [
+            f"creating the {what} failed: {err}" for what, err in failures.items()
+        ]
         warnings += _width_drift_warnings(table, widths, self._ddl_widths())
         for w in warnings:
             # Hermes builds a provider per agent and per API session; say it
             # once per process, and keep it in health() for every instance.
             seen = (self._pool_fingerprint, w)
-            level = logging.DEBUG if seen in _SCHEMA_WARNINGS_LOGGED else logging.WARNING
+            level = (
+                logging.DEBUG if seen in _SCHEMA_WARNINGS_LOGGED else logging.WARNING
+            )
             _SCHEMA_WARNINGS_LOGGED.add(seen)
             logger.log(level, "Oracle memory schema: %s", w)
         self._schema_warnings = warnings
@@ -5089,14 +5928,20 @@ class OracleMemoryProvider(MemoryProvider):
         try:
             cur.execute(_COLUMN_WIDTH_SQL, [self._table])
             for row in cur.fetchall():
-                if isinstance(row, (tuple, list)) and len(row) == 2 and isinstance(row[0], str):
+                if (
+                    isinstance(row, (tuple, list))
+                    and len(row) == 2
+                    and isinstance(row[0], str)
+                ):
                     columns[row[0].upper()] = _column_width(row[1])
         except Exception as e:
             logger.debug("oracle schema: columns not read from the dictionary: %s", e)
             return {}
         return columns
 
-    def _read_column_widths(self, cur: Any, columns: dict[str, int] | None = None) -> dict[str, int]:
+    def _read_column_widths(
+        self, cur: Any, columns: dict[str, int] | None = None
+    ) -> dict[str, int]:
         """Width in characters of the VARCHAR2 columns of the live memory
         table, by upper-case name (#77). The data dictionary first (*columns*
         when the caller has read it already); when it lists no such column
@@ -5142,7 +5987,10 @@ class OracleMemoryProvider(MemoryProvider):
         stale = _width_drift_warnings(table, self._column_widths, declared)
         logger.info(
             "Oracle memory schema: the column widths of %s changed since start-up (MEMORY_ID holds %s "
-            "characters, was %s)", table, widths.get("MEMORY_ID", "?"), self._column_widths.get("MEMORY_ID", "?"),
+            "characters, was %s)",
+            table,
+            widths.get("MEMORY_ID", "?"),
+            self._column_widths.get("MEMORY_ID", "?"),
         )
         self._schema_warnings = [
             w for w in self._schema_warnings if w not in stale
@@ -5168,7 +6016,7 @@ class OracleMemoryProvider(MemoryProvider):
         return self._live_id_width(needed) or _DDL_COLUMN_WIDTHS["MEMORY_ID"]
 
     def _id_refusal(self, mid: str) -> str:
-        """"" when the caller-chosen memory_id *mid* fits the MEMORY_ID column
+        """ "" when the caller-chosen memory_id *mid* fits the MEMORY_ID column
         in its stored form (a user-scoped session adds its prefix), else the
         tool error that names the limit. Checked before any statement runs, so
         an id the table cannot hold is never a rejected INSERT (#77)."""
@@ -5179,13 +6027,19 @@ class OracleMemoryProvider(MemoryProvider):
         scoped = self._user_scoped()
         declared = _DDL_COLUMN_WIDTHS["MEMORY_ID"]
         limit = _scoped_id_max(width) if scoped else width
-        text = f"memory_id must be at most {limit} characters" + (" in this session" if scoped else "")
+        text = f"memory_id must be at most {limit} characters" + (
+            " in this session" if scoped else ""
+        )
         if width >= declared:
             return text
         return (
             f"{text}: this one has {len(mid)}, and column {self._table.upper()}.MEMORY_ID of this database "
             f"holds {width}"
-            + (f" including the session's {_SCOPE_ID_PREFIX_LEN}-character scope prefix" if scoped else "")
+            + (
+                f" including the session's {_SCOPE_ID_PREFIX_LEN}-character scope prefix"
+                if scoped
+                else ""
+            )
             + f" (this version's DDL declares {declared}). Nothing was written; use a shorter id"
         )
 
@@ -5222,16 +6076,19 @@ class OracleMemoryProvider(MemoryProvider):
                 "No memory store is available. Local memory is prohibited."
                 if "oracle_only" in optional
                 # Nothing to wait for in a session that was refused (#103).
-                else "This session has no Oracle memory: the oracle_ tools fail in it, and retrying does not help."
-                if self._refused
-                else "The oracle_ tools fail until it is reachable."
+                else (
+                    "This session has no Oracle memory: the oracle_ tools fail in it, and retrying does not help."
+                    if self._refused
+                    else "The oracle_ tools fail until it is reachable."
+                )
             )
-            return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}" + (f"\n{standing}" if standing else "")
+            return f"# Oracle 26ai Memory\nUnavailable ({reason}). {policy}" + (
+                f"\n{standing}" if standing else ""
+            )
         return (
             "# Oracle 26ai Memory (Primary Store)\n"
             f"Active: hybrid search (vector + Oracle Text). Agent: {self._agent_id}.\n"
-            f"{_prompt_body(optional)}"
-            + (f"\n\n{standing}" if standing else "")
+            f"{_prompt_body(optional)}" + (f"\n\n{standing}" if standing else "")
         )
 
     # -- standing instructions (#72) -----------------------------------------
@@ -5283,7 +6140,9 @@ class OracleMemoryProvider(MemoryProvider):
         with self._acquire_checked() as conn:
             conn.call_timeout = self._search_ms
             with conn.cursor() as cur:
-                cur.arraysize = max(_FETCH_ARRAYSIZE, binds["lim"] + 1)  # every row in the one round trip
+                cur.arraysize = max(
+                    _FETCH_ARRAYSIZE, binds["lim"] + 1
+                )  # every row in the one round trip
                 cur.prefetchrows = cur.arraysize
                 _execute_lobs_as_str(cur, sql, binds)
                 fetched = cur.fetchall()
@@ -5318,7 +6177,9 @@ class OracleMemoryProvider(MemoryProvider):
             used += len(text)
             shown_id = html.escape(str(self._show_id(stored_id) or ""), quote=True)
             if len(shown_id) > _DDL_COLUMN_WIDTHS["MEMORY_ID"]:
-                shown_id = ""  # only an id with markup in it gets longer than the column holds
+                shown_id = (
+                    ""  # only an id with markup in it gets longer than the column holds
+                )
             lines.append(_STANDING_ROW.format(id=shown_id, text=text))
         not_shown = tagged - len(lines)
         if not lines and not_shown <= 0:
@@ -5360,7 +6221,9 @@ class OracleMemoryProvider(MemoryProvider):
                     code = "timeout"
                     why = detail = f"no answer within {wait:g} s"
                 elif "rows" not in box:
-                    raise box.get("error") or RuntimeError("the read ended without a result")
+                    raise box.get("error") or RuntimeError(
+                        "the read ended without a result"
+                    )
                 else:
                     return self._render_standing(*box["rows"])
         except Exception as e:
@@ -5370,7 +6233,9 @@ class OracleMemoryProvider(MemoryProvider):
         logger.warning(
             "oracle standing instructions not read (%s): %s; session=%s; the session starts without them "
             "and its prompt says so",
-            code, detail, session_id or "-",
+            code,
+            detail,
+            session_id or "-",
         )
         return _STANDING_UNREAD.format(why=why)
 
@@ -5481,7 +6346,10 @@ class OracleMemoryProvider(MemoryProvider):
 
     def _onnx_mark_failed(self, err: Any = None) -> None:
         if not _is_onnx_model_failure(err):
-            logger.info("ONNX cooldown NOT tripped (session/driver error, not a model failure): %s", err)
+            logger.info(
+                "ONNX cooldown NOT tripped (session/driver error, not a model failure): %s",
+                err,
+            )
             return
         with self._embed_lock:
             self._onnx_failed_at = time.monotonic()
@@ -5504,7 +6372,9 @@ class OracleMemoryProvider(MemoryProvider):
         with self._embed_lock:
             self._onnx_failed_at = None
 
-    def _embed_many_tagged(self, texts: list[str]) -> list[tuple[array.array | None, str | None]]:
+    def _embed_many_tagged(
+        self, texts: list[str]
+    ) -> list[tuple[array.array | None, str | None]]:
         """Embed texts via in-database ONNX model and report provenance.
 
         Returns (vec, model) pairs where model is the provenance stamp stored in
@@ -5562,11 +6432,11 @@ class OracleMemoryProvider(MemoryProvider):
                         if vec is not None and len(vec) == _EMBED_DIM:
                             db_vecs[i + idx] = vec
             if not any(v is not None for v in db_vecs):
-                raise RuntimeError("No valid vectors returned from in-database ONNX inference")
+                raise RuntimeError(
+                    "No valid vectors returned from in-database ONNX inference"
+                )
             got = db_vecs
-            got_tags = [
-                self._onnx_model if v is not None else None for v in got
-            ]
+            got_tags = [self._onnx_model if v is not None else None for v in got]
             self._onnx_mark_ok()
         except Exception as e:
             err_str = str(e)
@@ -5586,8 +6456,12 @@ class OracleMemoryProvider(MemoryProvider):
                                 parts.append(
                                     f"SELECT /*+ NO_PARALLEL */ {j} AS id, VECTOR_EMBEDDING({self._onnx_model} USING :{j + 1} AS DATA) AS vec FROM DUAL"
                                 )
-                                binds.append(self._safe_embed_text(t, _CONSERVATIVE_EMBED_CHARS))
-                            cur.execute(" UNION ALL ".join(parts) + " ORDER BY id", binds)
+                                binds.append(
+                                    self._safe_embed_text(t, _CONSERVATIVE_EMBED_CHARS)
+                                )
+                            cur.execute(
+                                " UNION ALL ".join(parts) + " ORDER BY id", binds
+                            )
                             for row in cur.fetchall():
                                 idx = int(row[0])
                                 vec = row[1] if len(row) > 1 else None
@@ -5701,12 +6575,18 @@ class OracleMemoryProvider(MemoryProvider):
             # session known as refused loses the row in silence;
             # one only not known past the bound is reported and counted, as
             # the gate reports and counts it. Other kinds of row are untouched.
-            outcome, refusal = _skill_event_no_memory(session_id, (metadata or {}).get("action"))
+            outcome, refusal = _skill_event_no_memory(
+                session_id, (metadata or {}).get("action")
+            )
             if outcome == _SKILL_EVENT_SILENT:
                 return
             if outcome == _SKILL_EVENT_REPORTED:
-                _report_not_known_event(self, (metadata or {}).get("action") or "?",
-                                        (metadata or {}).get("skill") or "?", refusal)
+                _report_not_known_event(
+                    self,
+                    (metadata or {}).get("action") or "?",
+                    (metadata or {}).get("skill") or "?",
+                    refusal,
+                )
                 return
         if self._pool is None or self._write_stop.is_set():
             # Not initialized, or already shut down: the worker could only fail
@@ -5727,7 +6607,11 @@ class OracleMemoryProvider(MemoryProvider):
                     embed=embed,
                 )
                 return
-            reason = "provider shut down" if self._initialized else "provider not initialized"
+            reason = (
+                "provider shut down"
+                if self._initialized
+                else "provider not initialized"
+            )
             kind = (metadata or {}).get("kind") or role or "?"
             # #63: the row is kept in the local store when there is one to
             # keep it in, and the line says whether it was. This is the one
@@ -5735,14 +6619,24 @@ class OracleMemoryProvider(MemoryProvider):
             # _BACKLOG_BUSY_TIMEOUT_SECS: the report below has to say it.
             kept = self._keep_row(
                 {
-                    "memory_id": memory_id, "session_id": session_id, "role": role, "content": content,
-                    "target": target, "metadata": metadata, "embed": embed,
+                    "memory_id": memory_id,
+                    "session_id": session_id,
+                    "role": role,
+                    "content": content,
+                    "target": target,
+                    "metadata": metadata,
+                    "embed": embed,
                 },
-                "dropped", reason,
+                "dropped",
+                reason,
             )
             logger.warning(
                 "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
-                reason, kind, memory_id, session_id or "-", kept,
+                reason,
+                kind,
+                memory_id,
+                session_id or "-",
+                kept,
             )
             self._record_drop("background")
             return
@@ -5773,14 +6667,19 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "oracle background insert: writer not started (%s); the row stays queued; "
                 "kind=%s memory_id=%s session=%s",
-                _error_line(e), (metadata or {}).get("kind") or role or "?", memory_id, session_id or "-",
+                _error_line(e),
+                (metadata or {}).get("kind") or role or "?",
+                memory_id,
+                session_id or "-",
             )
 
     def _ensure_write_worker(self) -> None:
         with self._write_lock:
             if self._write_worker is not None and self._write_worker.is_alive():
                 return
-            self._write_worker = _spawn_thread(self._write_worker_loop, name="oracle-write-worker")
+            self._write_worker = _spawn_thread(
+                self._write_worker_loop, name="oracle-write-worker"
+            )
             self._write_worker.start()
 
     def _write_worker_loop(self) -> None:
@@ -5788,7 +6687,11 @@ class OracleMemoryProvider(MemoryProvider):
             try:
                 # A replay of kept rows that is due (#63) runs when no row of
                 # the live session waits: the queue is emptied first.
-                item = self._write_queue.get_nowait() if self._replay_due else self._write_queue.get(timeout=0.5)
+                item = (
+                    self._write_queue.get_nowait()
+                    if self._replay_due
+                    else self._write_queue.get(timeout=0.5)
+                )
             except queue.Empty:
                 if self._write_stop.is_set():
                     self._backlog_idle.set()
@@ -5797,7 +6700,9 @@ class OracleMemoryProvider(MemoryProvider):
                     self._replay_backlog()
                 continue
             try:
-                if "replay" in item:  # initialize() found a store file (_wake_backlog_replay)
+                if (
+                    "replay" in item
+                ):  # initialize() found a store file (_wake_backlog_replay)
                     self._request_replay()
                 elif self._write_item_with_retry(item):
                     self._note_write_ok()
@@ -5826,7 +6731,9 @@ class OracleMemoryProvider(MemoryProvider):
         Returns True when the write was stored."""
         mirror = item.get("mirror")
         kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
-        row = {k: v for k, v in item.items() if k not in (_CAPTURED_KEY, _QUEUED_SCOPE_KEY)}
+        row = {
+            k: v for k, v in item.items() if k not in (_CAPTURED_KEY, _QUEUED_SCOPE_KEY)
+        }
         for attempt in range(1, _BG_INSERT_ATTEMPTS + 1):
             try:
                 if mirror is not None:
@@ -5843,21 +6750,32 @@ class OracleMemoryProvider(MemoryProvider):
                     if mirror is not None:
                         logger.warning(
                             "oracle memory mirror failed: %s; kind=builtin action=%s step=%s target=%s session=%s",
-                            _error_line(e), mirror.get("action"), mirror.get("step") or "?",
-                            mirror.get("target"), mirror.get("session_id") or "-",
+                            _error_line(e),
+                            mirror.get("action"),
+                            mirror.get("step") or "?",
+                            mirror.get("target"),
+                            mirror.get("session_id") or "-",
                         )
                     else:
                         kept = self._keep_row(item, "failed", e)
                         logger.warning(
                             "oracle background insert failed: %s; kind=%s memory_id=%s session=%s attempt=%d/%d "
                             "kept=%s",
-                            e, kind, item.get("memory_id"), item.get("session_id") or "-",
-                            attempt, _BG_INSERT_ATTEMPTS, kept,
+                            e,
+                            kind,
+                            item.get("memory_id"),
+                            item.get("session_id") or "-",
+                            attempt,
+                            _BG_INSERT_ATTEMPTS,
+                            kept,
                         )
                     with self._counter_lock:
                         self._write_failures += 1
                     return False
-                delay = min(_BG_INSERT_RETRY_BASE_SECS * (2 ** (attempt - 1)), _BG_INSERT_RETRY_MAX_SECS)
+                delay = min(
+                    _BG_INSERT_RETRY_BASE_SECS * (2 ** (attempt - 1)),
+                    _BG_INSERT_RETRY_MAX_SECS,
+                )
                 time.sleep(delay)
         return False
 
@@ -5880,7 +6798,10 @@ class OracleMemoryProvider(MemoryProvider):
         if reason in self._backlog_reported:
             return
         self._backlog_reported.add(reason)
-        logger.warning("oracle write backlog: the local store cannot be used and is left as it is (%s)", reason)
+        logger.warning(
+            "oracle write backlog: the local store cannot be used and is left as it is (%s)",
+            reason,
+        )
 
     def _keep_row(self, item: dict[str, Any], how: str, why: Any) -> str:
         """Put a background row that could not be written into the local
@@ -5906,32 +6827,48 @@ class OracleMemoryProvider(MemoryProvider):
             metadata = item.get("metadata") or {}
             now = time.time()
             captured = item.get(_CAPTURED_KEY)
-            code = _BACKLOG_ERROR_CODE_RE.search(str(why)) if isinstance(why, BaseException) else None
-            evicted = store.keep({
-                "memory_id": item.get("memory_id"),
-                "kind": str(metadata.get("kind") or item.get("role") or "?"),
-                "session_id": item.get("session_id") or self._session_id or "none",
-                "agent_id": self._agent_id,
-                "role": item.get("role"),
-                "target": item.get("target"),
-                "metadata": json.dumps(metadata),
-                "content": item.get("content"),
-                # Filed under the scope the row was queued under when it carries
-                # one; the read above (state[1]) is for the gate and for an item
-                # that carries none (#97 family).
-                "scope_id": state[1] if _QUEUED_SCOPE_KEY not in item else item[_QUEUED_SCOPE_KEY],
-                "embed": bool(item.get("embed", True)),
-                "captured_at": float(captured) if type(captured) in (int, float) else now,
-                "kept_at": now,
-                "reason": how,
-                "error_code": code.group(0) if code else None,
-                "error_line": _error_line(why) if isinstance(why, BaseException) else str(why),
-            })
+            code = (
+                _BACKLOG_ERROR_CODE_RE.search(str(why))
+                if isinstance(why, BaseException)
+                else None
+            )
+            evicted = store.keep(
+                {
+                    "memory_id": item.get("memory_id"),
+                    "kind": str(metadata.get("kind") or item.get("role") or "?"),
+                    "session_id": item.get("session_id") or self._session_id or "none",
+                    "agent_id": self._agent_id,
+                    "role": item.get("role"),
+                    "target": item.get("target"),
+                    "metadata": json.dumps(metadata),
+                    "content": item.get("content"),
+                    # Filed under the scope the row was queued under when it carries
+                    # one; the read above (state[1]) is for the gate and for an item
+                    # that carries none (#97 family).
+                    "scope_id": (
+                        state[1]
+                        if _QUEUED_SCOPE_KEY not in item
+                        else item[_QUEUED_SCOPE_KEY]
+                    ),
+                    "embed": bool(item.get("embed", True)),
+                    "captured_at": (
+                        float(captured) if type(captured) in (int, float) else now
+                    ),
+                    "kept_at": now,
+                    "reason": how,
+                    "error_code": code.group(0) if code else None,
+                    "error_line": (
+                        _error_line(why) if isinstance(why, BaseException) else str(why)
+                    ),
+                }
+            )
         except _BacklogUnavailable as e:
             reason = str(e)
         except Exception as e:
             reason = "store error"
-            logger.debug("oracle write backlog: keeping a row failed: %s", type(e).__name__)
+            logger.debug(
+                "oracle write backlog: keeping a row failed: %s", type(e).__name__
+            )
         with self._counter_lock:
             self._backlog_counts["not_kept" if reason else "kept"] += 1
             self._backlog_counts["evicted"] += len(evicted)
@@ -5939,7 +6876,9 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "oracle write backlog: evicted the oldest waiting row to make room; "
                 "kind=%s memory_id=%s session=%s",
-                row["kind"], row["memory_id"], row["session_id"] or "-",
+                row["kind"],
+                row["memory_id"],
+                row["session_id"] or "-",
             )
         if reason:
             return f"no ({reason})"
@@ -5963,7 +6902,11 @@ class OracleMemoryProvider(MemoryProvider):
         except _BacklogUnavailable as e:
             state, stats = str(e), {"waiting": None, "parked": None, "bytes": None}
         except Exception:
-            state, stats = "store error", {"waiting": None, "parked": None, "bytes": None}
+            state, stats = "store error", {
+                "waiting": None,
+                "parked": None,
+                "bytes": None,
+            }
         return {"store": state, **stats, **counts}
 
     def _wake_backlog_replay(self) -> None:
@@ -5981,7 +6924,9 @@ class OracleMemoryProvider(MemoryProvider):
             self._write_queue.put({"replay": True})
             self._ensure_write_worker()
         except Exception as e:
-            logger.debug("oracle write backlog: replay not started: %s", type(e).__name__)
+            logger.debug(
+                "oracle write backlog: replay not started: %s", type(e).__name__
+            )
 
     def _request_replay(self) -> None:
         """Writer thread: a replay pass is due once the queue is empty."""
@@ -6074,9 +7019,16 @@ class OracleMemoryProvider(MemoryProvider):
                     logger.warning(
                         "oracle write backlog: row parked after %d failed attempts to write it again (%s); "
                         "kind=%s memory_id=%s session=%s",
-                        _BACKLOG_PARK_AFTER, error, row["kind"], row["memory_id"], row["session_id"] or "-",
+                        _BACKLOG_PARK_AFTER,
+                        error,
+                        row["kind"],
+                        row["memory_id"],
+                        row["session_id"] or "-",
                     )
-                if outcome == "failed, stop" or failed_in_a_row >= _BACKLOG_PASS_FAILURES:
+                if (
+                    outcome == "failed, stop"
+                    or failed_in_a_row >= _BACKLOG_PASS_FAILURES
+                ):
                     ended = "transient"
                     break
         finally:
@@ -6090,7 +7042,9 @@ class OracleMemoryProvider(MemoryProvider):
             if any(counts.values()):
                 logger.info(
                     "oracle write backlog: %d kept row(s) written again, %d found already stored, %d failed",
-                    counts["written_again"], counts["already_stored"], counts["failed"],
+                    counts["written_again"],
+                    counts["already_stored"],
+                    counts["failed"],
                 )
         if ended == "transient":
             self._backlog_not_before = time.monotonic() + _BACKLOG_RETRY_AFTER_SECS
@@ -6126,11 +7080,18 @@ class OracleMemoryProvider(MemoryProvider):
         attempt. *error* is a code or an exception name, never a text."""
         try:
             self._insert(
-                memory_id=row["memory_id"], session_id=row["session_id"], role=row["role"],
-                content=row["content"], target=row["target"], metadata=json.loads(row["metadata"] or "{}"),
-                embed=bool(row["embed"]), agent_id=row["agent_id"],
+                memory_id=row["memory_id"],
+                session_id=row["session_id"],
+                role=row["role"],
+                content=row["content"],
+                target=row["target"],
+                metadata=json.loads(row["metadata"] or "{}"),
+                embed=bool(row["embed"]),
+                agent_id=row["agent_id"],
                 age_secs=max(0.0, time.time() - float(row["captured_at"])),
-                scope=row.get("scope_id"),  # written back under the scope it was kept under (#97)
+                scope=row.get(
+                    "scope_id"
+                ),  # written back under the scope it was kept under (#97)
             )
             return "written_again", ""
         except Exception as e:
@@ -6141,7 +7102,11 @@ class OracleMemoryProvider(MemoryProvider):
                     return "already_stored", ""
             except Exception as e:
                 err = e
-        if self._pool is None or _is_transient_write_error(err) or _is_session_error(err):
+        if (
+            self._pool is None
+            or _is_transient_write_error(err)
+            or _is_session_error(err)
+        ):
             return "stop", ""
         code = _BACKLOG_ERROR_CODE_RE.search(str(err))
         if code and code.group(0).startswith("ORA-"):
@@ -6173,14 +7138,28 @@ class OracleMemoryProvider(MemoryProvider):
             # where it is handed on.
             return
         if self._pool is None or self._write_stop.is_set():
-            live = self._live_provider_for(unit["session_id"]) if self._initialized else None
-            if live is not None and live is not self and live._agent_id == self._agent_id:
+            live = (
+                self._live_provider_for(unit["session_id"])
+                if self._initialized
+                else None
+            )
+            if (
+                live is not None
+                and live is not self
+                and live._agent_id == self._agent_id
+            ):
                 live._queue_memory_mirror(unit)
                 return
             logger.warning(
                 "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s session=%s",
-                "provider shut down" if self._initialized else "provider not initialized",
-                unit["action"], unit["target"], unit["session_id"] or "-",
+                (
+                    "provider shut down"
+                    if self._initialized
+                    else "provider not initialized"
+                ),
+                unit["action"],
+                unit["target"],
+                unit["session_id"] or "-",
             )
             self._record_drop("background")
             return
@@ -6197,7 +7176,10 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "oracle memory mirror: writer not started (%s); the write stays queued; "
                 "kind=builtin action=%s target=%s session=%s",
-                _error_line(e), unit["action"], unit["target"], unit["session_id"] or "-",
+                _error_line(e),
+                unit["action"],
+                unit["target"],
+                unit["session_id"] or "-",
             )
 
     def _apply_memory_mirror(self, unit: dict[str, Any]) -> None:
@@ -6225,7 +7207,9 @@ class OracleMemoryProvider(MemoryProvider):
         # The scope this unit was queued under, when it carries one (#97 family):
         # every statement below runs under it. A unit built by hand carries none
         # and its statements use the provider's own scope, as before.
-        scope_kw = {} if _QUEUED_SCOPE_KEY not in unit else {"scope": unit[_QUEUED_SCOPE_KEY]}
+        scope_kw = (
+            {} if _QUEUED_SCOPE_KEY not in unit else {"scope": unit[_QUEUED_SCOPE_KEY]}
+        )
         if row is not None and unit.get("delete") is not None:
             unit["step"] = "insert"
             if unit.get("insert_tried") and self._memory_id_stored(row["memory_id"]):
@@ -6235,7 +7219,13 @@ class OracleMemoryProvider(MemoryProvider):
                 try:
                     pending = self._insert(**row, tx_conn=conn, **scope_kw)
                     unit["step"] = "delete"
-                    self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], tx_conn=conn, **scope_kw)
+                    self._delete_memory_mirror(
+                        unit["target"],
+                        unit["delete"],
+                        host=unit["host"],
+                        tx_conn=conn,
+                        **scope_kw,
+                    )
                     conn.commit()
                 except BaseException:
                     try:
@@ -6248,13 +7238,17 @@ class OracleMemoryProvider(MemoryProvider):
             return
         if row is not None and not unit.get("inserted"):
             unit["step"] = "insert"
-            if not (unit.get("insert_tried") and self._memory_id_stored(row["memory_id"])):
+            if not (
+                unit.get("insert_tried") and self._memory_id_stored(row["memory_id"])
+            ):
                 unit["insert_tried"] = True
                 self._insert(**row, **scope_kw)
             unit["inserted"] = True
         if unit.get("delete") is not None:
             unit["step"] = "delete"
-            self._delete_memory_mirror(unit["target"], unit["delete"], host=unit["host"], **scope_kw)
+            self._delete_memory_mirror(
+                unit["target"], unit["delete"], host=unit["host"], **scope_kw
+            )
 
     def _memory_id_stored(self, memory_id: str) -> bool:
         """True when a row with this exact memory_id is in the table (the
@@ -6272,7 +7266,9 @@ class OracleMemoryProvider(MemoryProvider):
     # (ORA-01460) even with a CLOB input size.
     _BACKFILL_STR_BIND_MAX_BYTES = 4000
 
-    def _backfill_write(self, conn: Any, todo: list[tuple[Any, Any, str, str]]) -> list[str]:
+    def _backfill_write(
+        self, conn: Any, todo: list[tuple[Any, Any, str, str]]
+    ) -> list[str]:
         """Write the vectors in *todo* ((vec, model, memory_id, text) tuples) one
         row at a time, committing after each row, and return the ids whose UPDATE
         matched no row (the caller re-checks them instead of dropping a mismatch
@@ -6325,7 +7321,9 @@ class OracleMemoryProvider(MemoryProvider):
                     part,
                 )
                 for mid, content in cur.fetchall() or []:
-                    text = _lob_text(content) if not isinstance(content, str) else content
+                    text = (
+                        _lob_text(content) if not isinstance(content, str) else content
+                    )
                     if mid and text:
                         out[str(mid)] = text
         return out
@@ -6364,19 +7362,28 @@ class OracleMemoryProvider(MemoryProvider):
                     logger.info(
                         "embed backfill: %d row(s) keep NULL embeddings (%s); %s",
                         left,
-                        "provider shut down" if self._pool is None else "ONNX cooldown at shutdown",
+                        (
+                            "provider shut down"
+                            if self._pool is None
+                            else "ONNX cooldown at shutdown"
+                        ),
                         _NULL_EMBEDDING_FATE,
                     )
                     return
                 batch: list[tuple[str, str]] = []
                 if not cooling:
-                    batch = [self._embed_pending.popleft() for _ in range(min(_EMBED_BATCH, len(self._embed_pending)))]
+                    batch = [
+                        self._embed_pending.popleft()
+                        for _ in range(min(_EMBED_BATCH, len(self._embed_pending)))
+                    ]
             if cooling:
                 self._write_stop.wait(self._onnx_cooldown_remaining() + 0.5)
                 continue
             pool = self._pool
             done: set[str] = set()
-            requeued: set[str] = set()  # unmatched rows queued again with their stored text
+            requeued: set[str] = (
+                set()
+            )  # unmatched rows queued again with their stored text
             try:
                 if pool is None:
                     raise RuntimeError("pool not initialized")
@@ -6398,7 +7405,9 @@ class OracleMemoryProvider(MemoryProvider):
                         # budget on retries (what becomes of such a row is
                         # _NULL_EMBEDDING_FATE).
                         recheck = bool(unmatched) and not self._write_stop.is_set()
-                        reread = self._backfill_reread(conn, unmatched) if recheck else {}
+                        reread = (
+                            self._backfill_reread(conn, unmatched) if recheck else {}
+                        )
                     for mid, text in reread.items():
                         with self._embed_lock:
                             if any(m == mid for m, _ in self._embed_pending):
@@ -6408,7 +7417,9 @@ class OracleMemoryProvider(MemoryProvider):
                                 self._embed_attempts.pop(mid, None)
                                 logger.warning(
                                     "embed backfill: %s never matched its stored text; it keeps a NULL "
-                                    "embedding -- %s", mid, _NULL_EMBEDDING_FATE,
+                                    "embedding -- %s",
+                                    mid,
+                                    _NULL_EMBEDDING_FATE,
                                 )
                                 continue
                             self._embed_attempts[mid] = n
@@ -6417,12 +7428,16 @@ class OracleMemoryProvider(MemoryProvider):
                     if unmatched and not recheck:
                         logger.info(
                             "embed backfill: %d row(s) not confirmed written; not re-checked during shutdown "
-                            "(any still without an embedding: %s)", len(unmatched), _NULL_EMBEDDING_FATE,
+                            "(any still without an embedding: %s)",
+                            len(unmatched),
+                            _NULL_EMBEDDING_FATE,
                         )
                     elif unmatched:
                         logger.info(
                             "embed backfill: %d row(s) not confirmed written (changed or embedded meanwhile, or "
-                            "no per-row counts); %d re-queued with their stored text", len(unmatched), len(reread),
+                            "no per-row counts); %d re-queued with their stored text",
+                            len(unmatched),
+                            len(reread),
                         )
                 done = {mid for _, _, mid, _ in todo}
             except Exception as e:
@@ -6458,7 +7473,12 @@ class OracleMemoryProvider(MemoryProvider):
                 # Jittered (#41): two processes whose batches failed on the same
                 # conflict must not come back in step. The nominal delay stays
                 # the upper bound.
-                delay = _jittered(min(_BACKFILL_BASE_DELAY_SECS * (2 ** (fails - 1)), _BACKFILL_MAX_DELAY_SECS))
+                delay = _jittered(
+                    min(
+                        _BACKFILL_BASE_DELAY_SECS * (2 ** (fails - 1)),
+                        _BACKFILL_MAX_DELAY_SECS,
+                    )
+                )
                 logger.warning(
                     "embed backfill: %d/%d rows still missing embeddings; retrying in %.1fs",
                     len(keep),
@@ -6468,7 +7488,10 @@ class OracleMemoryProvider(MemoryProvider):
                 self._write_stop.wait(delay)
 
     def _requeue_null_embeddings(
-        self, limit: int = _BACKFILL_STARTUP_LIMIT, host_id: str | None = None, bare_host_id: str | None = None,
+        self,
+        limit: int = _BACKFILL_STARTUP_LIMIT,
+        host_id: str | None = None,
+        bare_host_id: str | None = None,
     ) -> int:
         """Queue rows that still have a NULL embedding (left by a cooldown, a
         transient error or a shutdown that could not drain the backfill).
@@ -6556,7 +7579,10 @@ class OracleMemoryProvider(MemoryProvider):
                 self._queue_embed_backfill(str(mid), content)
                 queued += 1
         if queued:
-            logger.info("embed backfill: re-queued %d row(s) with NULL embeddings at startup", queued)
+            logger.info(
+                "embed backfill: re-queued %d row(s) with NULL embeddings at startup",
+                queued,
+            )
         return queued
 
     def _start_backfill_scan(self) -> None:
@@ -6580,7 +7606,9 @@ class OracleMemoryProvider(MemoryProvider):
 
         def _run() -> None:
             try:
-                self._requeue_null_embeddings(host_id=host_id, bare_host_id=bare_host_id)
+                self._requeue_null_embeddings(
+                    host_id=host_id, bare_host_id=bare_host_id
+                )
             except Exception as e:
                 logger.info("embed backfill startup scan skipped: %s", e)
 
@@ -6611,7 +7639,9 @@ class OracleMemoryProvider(MemoryProvider):
     )
     _INSERT_ROW_COLUMNS = ", turn_index, chunk_index, turn_id, conv_ref"
 
-    def _insert_sql(self, *, embed: bool, row_columns: bool, aged: bool = False, scope: Any = _UNSET) -> str:
+    def _insert_sql(
+        self, *, embed: bool, row_columns: bool, aged: bool = False, scope: Any = _UNSET
+    ) -> str:
         """The INSERT for one row shape.
 
         embed: the database computes the embedding from a bound text;
@@ -6626,11 +7656,24 @@ class OracleMemoryProvider(MemoryProvider):
         def bind() -> str:
             return f":{next(n)}"
 
-        values = [bind() for _ in range(5)]  # memory_id, session_id, agent_id, role, content
-        values.append(f"VECTOR_EMBEDDING({self._onnx_model} USING {bind()} AS DATA)" if embed else "NULL")
-        values.append(f"SYSTIMESTAMP - NUMTODSINTERVAL({bind()}, 'SECOND')" if aged else "SYSTIMESTAMP")
+        values = [
+            bind() for _ in range(5)
+        ]  # memory_id, session_id, agent_id, role, content
+        values.append(
+            f"VECTOR_EMBEDDING({self._onnx_model} USING {bind()} AS DATA)"
+            if embed
+            else "NULL"
+        )
+        values.append(
+            f"SYSTIMESTAMP - NUMTODSINTERVAL({bind()}, 'SECOND')"
+            if aged
+            else "SYSTIMESTAMP"
+        )
         values += [bind(), bind(), bind()]  # target, metadata, content_txt
-        values += [bind() if embed else "NULL", "SYSTIMESTAMP"]  # embedding_model, embedding_updated_at
+        values += [
+            bind() if embed else "NULL",
+            "SYSTIMESTAMP",
+        ]  # embedding_model, embedding_updated_at
         columns = self._INSERT_COLUMNS
         if row_columns:
             columns += self._INSERT_ROW_COLUMNS
@@ -6645,7 +7688,14 @@ class OracleMemoryProvider(MemoryProvider):
             f"VALUES ({', '.join(values)})"
         )
 
-    def _insert_binds(self, row: dict[str, Any], *, embed_chars: int | None, row_columns: bool, scope: Any = _UNSET) -> tuple[Any, ...]:
+    def _insert_binds(
+        self,
+        row: dict[str, Any],
+        *,
+        embed_chars: int | None,
+        row_columns: bool,
+        scope: Any = _UNSET,
+    ) -> tuple[Any, ...]:
         """The bind tuple for _insert_sql. *embed_chars* is how much of the
         content goes to the embedding model; None is the NULL-embedding shape.
         A kept row written again (#63) names its own agent ("agent_id") and
@@ -6662,19 +7712,35 @@ class OracleMemoryProvider(MemoryProvider):
             binds.append(self._safe_embed_text(content, embed_chars))
         if row.get("age_secs") is not None:
             binds.append(row["age_secs"])
-        binds += [row.get("target"), json.dumps(row.get("metadata") or {}), self._safe_varchar_bytes(content, 4000)]
+        binds += [
+            row.get("target"),
+            json.dumps(row.get("metadata") or {}),
+            self._safe_varchar_bytes(content, 4000),
+        ]
         if embed_chars is not None:
             binds.append(self._onnx_model)
         if row_columns:
-            binds += [row.get("turn_index"), row.get("chunk_index"), row.get("turn_id"), row.get("conv_ref")]
+            binds += [
+                row.get("turn_index"),
+                row.get("chunk_index"),
+                row.get("turn_id"),
+                row.get("conv_ref"),
+            ]
         eff_scope = self._scope_id if scope is _UNSET else scope
         if eff_scope is not None:
             binds.append(eff_scope)
         return tuple(binds)
 
     def _insert_rows(
-        self, rows: list[dict[str, Any]], run: Any, *, what: str, row_columns: bool, raise_duplicate: bool,
-        aged: bool = False, scope: Any = _UNSET,
+        self,
+        rows: list[dict[str, Any]],
+        run: Any,
+        *,
+        what: str,
+        row_columns: bool,
+        raise_duplicate: bool,
+        aged: bool = False,
+        scope: Any = _UNSET,
     ) -> list[tuple[str, str]]:
         """Write *rows* through *run(sql, binds_list)*, embedding in the database.
 
@@ -6687,11 +7753,25 @@ class OracleMemoryProvider(MemoryProvider):
         not lost. Anything else is raised. _TxAborted always propagates."""
 
         def binds(embed_chars: int | None) -> list[tuple[Any, ...]]:
-            return [self._insert_binds(r, embed_chars=embed_chars, row_columns=row_columns, scope=scope) for r in rows]
+            return [
+                self._insert_binds(
+                    r, embed_chars=embed_chars, row_columns=row_columns, scope=scope
+                )
+                for r in rows
+            ]
 
         def insert_null() -> list[tuple[str, str]]:
-            run(self._insert_sql(embed=False, row_columns=row_columns, aged=aged, scope=scope), binds(None))
-            return [(str(r["memory_id"]), str(r["content"])) for r in rows if r.get("memory_id") and r.get("content")]
+            run(
+                self._insert_sql(
+                    embed=False, row_columns=row_columns, aged=aged, scope=scope
+                ),
+                binds(None),
+            )
+            return [
+                (str(r["memory_id"]), str(r["content"]))
+                for r in rows
+                if r.get("memory_id") and r.get("content")
+            ]
 
         if not self._onnx_model:
             raise _PolicyError(
@@ -6700,10 +7780,15 @@ class OracleMemoryProvider(MemoryProvider):
         if self._onnx_in_cooldown():
             # Keep the rows (text search finds them at once) and let the
             # backfill embed them when the cooldown ends.
-            logger.info("ONNX in cooldown; writing %d row(s) with NULL embeddings and queueing backfill", len(rows))
+            logger.info(
+                "ONNX in cooldown; writing %d row(s) with NULL embeddings and queueing backfill",
+                len(rows),
+            )
             return insert_null()
 
-        sql = self._insert_sql(embed=True, row_columns=row_columns, aged=aged, scope=scope)
+        sql = self._insert_sql(
+            embed=True, row_columns=row_columns, aged=aged, scope=scope
+        )
         try:
             run(sql, binds(_EMBED_TEXT_CHARS))
             return []
@@ -6750,7 +7835,11 @@ class OracleMemoryProvider(MemoryProvider):
 
             if not is_shape_err and not self._is_onnx_transient(err_str):
                 self._onnx_mark_failed(err_str)
-                logger.warning("In-database ONNX %s failed (%s); external fallback is disabled", what, err_str)
+                logger.warning(
+                    "In-database ONNX %s failed (%s); external fallback is disabled",
+                    what,
+                    err_str,
+                )
                 raise RuntimeError(
                     f"In-database ONNX {what} failed ({err_str}); external fallback is disabled"
                 ) from e
@@ -6759,7 +7848,8 @@ class OracleMemoryProvider(MemoryProvider):
             #    transient server conditions: the rows must not be lost).
             logger.warning(
                 "In-database ONNX %s hit transient/shape error (%s); inserting with null embedding to prevent turn loss",
-                what, err_str,
+                what,
+                err_str,
             )
             try:
                 return insert_null()
@@ -6825,8 +7915,12 @@ class OracleMemoryProvider(MemoryProvider):
                 conn.commit()
 
         row = {
-            "memory_id": memory_id, "session_id": session_id, "role": role,
-            "content": content, "target": target, "metadata": metadata,
+            "memory_id": memory_id,
+            "session_id": session_id,
+            "role": role,
+            "content": content,
+            "target": target,
+            "metadata": metadata,
         }
         aged = age_secs is not None
         if agent_id:
@@ -6835,12 +7929,24 @@ class OracleMemoryProvider(MemoryProvider):
             row["age_secs"] = age_secs
         if not embed:
             run(
-                self._insert_sql(embed=False, row_columns=False, aged=aged, scope=scope),
-                [self._insert_binds(row, embed_chars=None, row_columns=False, scope=scope)],
+                self._insert_sql(
+                    embed=False, row_columns=False, aged=aged, scope=scope
+                ),
+                [
+                    self._insert_binds(
+                        row, embed_chars=None, row_columns=False, scope=scope
+                    )
+                ],
             )
             return
         pending = self._insert_rows(
-            [row], run, what="insert", row_columns=False, raise_duplicate=True, aged=aged, scope=scope,
+            [row],
+            run,
+            what="insert",
+            row_columns=False,
+            raise_duplicate=True,
+            aged=aged,
+            scope=scope,
         )
         if tx_conn is not None:
             return pending
@@ -6891,7 +7997,9 @@ class OracleMemoryProvider(MemoryProvider):
             tags_op = "SET '$.tags' = JSON(:tags)"
             meta_binds["tags"] = json.dumps(list(tags))
         meta_set = (
-            f", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')), {tags_op})" if tags_op else ""
+            f", metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')), {tags_op})"
+            if tags_op
+            else ""
         )
 
         def note_shape(cur: Any, n: int) -> None:
@@ -6979,9 +8087,13 @@ class OracleMemoryProvider(MemoryProvider):
                 # What failed, not why: the error is the database's to explain.
                 logger.warning(
                     "oracle_update: the stamped statement failed (%s); storing the new content "
-                    "without the host stamp -- %s", stamp_e, _NULL_EMBEDDING_FATE,
+                    "without the host stamp -- %s",
+                    stamp_e,
+                    _NULL_EMBEDDING_FATE,
                 )
-                cur.execute(null_upd_sql(meta_set), {"c": content, "t": txt, **meta_binds})
+                cur.execute(
+                    null_upd_sql(meta_set), {"c": content, "t": txt, **meta_binds}
+                )
 
         if self._onnx_in_cooldown():
             # Same fallback as an ONNX transient error: store the new content
@@ -7009,7 +8121,13 @@ class OracleMemoryProvider(MemoryProvider):
                         """  # nosec B608
                     cur.execute(
                         sql,
-                        {"c": content, "e": embed_txt, "t": txt, "m": self._onnx_model, **meta_binds},
+                        {
+                            "c": content,
+                            "e": embed_txt,
+                            "t": txt,
+                            "m": self._onnx_model,
+                            **meta_binds,
+                        },
                     )
                     succeeded = True
                 except Exception as e:
@@ -7023,7 +8141,16 @@ class OracleMemoryProvider(MemoryProvider):
                         for attempt in range(_EMBED_MAX_RETRIES):
                             try:
                                 time.sleep(0.05 * (attempt + 1))
-                                cur.execute(sql, {"c": content, "e": embed_txt, "t": txt, "m": self._onnx_model, **meta_binds})
+                                cur.execute(
+                                    sql,
+                                    {
+                                        "c": content,
+                                        "e": embed_txt,
+                                        "t": txt,
+                                        "m": self._onnx_model,
+                                        **meta_binds,
+                                    },
+                                )
                                 succeeded = True
                                 break
                             except Exception as retry_e:
@@ -7035,9 +8162,20 @@ class OracleMemoryProvider(MemoryProvider):
 
                     # 2. ORA-54401: retry with conservative token clamp
                     if not succeeded and is_54401:
-                        conservative_txt = self._safe_embed_text(content, _CONSERVATIVE_EMBED_CHARS)
+                        conservative_txt = self._safe_embed_text(
+                            content, _CONSERVATIVE_EMBED_CHARS
+                        )
                         try:
-                            cur.execute(sql, {"c": content, "e": conservative_txt, "t": txt, "m": self._onnx_model, **meta_binds})
+                            cur.execute(
+                                sql,
+                                {
+                                    "c": content,
+                                    "e": conservative_txt,
+                                    "t": txt,
+                                    "m": self._onnx_model,
+                                    **meta_binds,
+                                },
+                            )
                             succeeded = True
                         except Exception as retry_e:
                             err_str = str(retry_e)
@@ -7080,7 +8218,9 @@ class OracleMemoryProvider(MemoryProvider):
                 self._queue_embed_backfill(stored, content)
         return n
 
-    def _non_object_metadata(self, cur: Any, id_sql: str, id_binds: dict[str, Any]) -> str | None:
+    def _non_object_metadata(
+        self, cur: Any, id_sql: str, id_binds: dict[str, Any]
+    ) -> str | None:
         """The JSON type of the row's metadata when the column holds a
         document the tag operation cannot be applied to, and None when it
         holds an object -- or when the question could not be answered.
@@ -7136,7 +8276,9 @@ class OracleMemoryProvider(MemoryProvider):
         except Exception:
             return False
 
-    def _similar_rows(self, content: str, *, exclude_ids: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    def _similar_rows(
+        self, content: str, *, exclude_ids: tuple[str, ...] = ()
+    ) -> list[dict[str, Any]]:
         """Stored rows that say nearly what *content* says, nearest first: up
         to _ADD_SIMILAR_MAX search rows (see _fetch_rows) whose vector
         similarity, added as "similarity", is at or above the add_similar_min
@@ -7172,7 +8314,9 @@ class OracleMemoryProvider(MemoryProvider):
                 out.append({**r, "similarity": similarity})
         return out
 
-    def _similar_reply(self, rows: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    def _similar_reply(
+        self, rows: list[dict[str, Any]], text: str
+    ) -> list[dict[str, Any]]:
         """_similar_rows as oracle_add reports them: {"memory_id", "score",
         "content" (cut), "target"}, plus "tags" when the row has any and
         "identical": True when its whole text equals *text*."""
@@ -7182,7 +8326,11 @@ class OracleMemoryProvider(MemoryProvider):
             item: dict[str, Any] = {
                 "memory_id": self._show_id(r.get("memory_id")),
                 "score": r.get("similarity"),
-                "content": stored if len(stored) <= _ADD_SIMILAR_CHARS else stored[:_ADD_SIMILAR_CHARS] + "...",
+                "content": (
+                    stored
+                    if len(stored) <= _ADD_SIMILAR_CHARS
+                    else stored[:_ADD_SIMILAR_CHARS] + "..."
+                ),
                 "target": r.get("target") or "memory",
             }
             if r.get("tags"):
@@ -7240,7 +8388,11 @@ class OracleMemoryProvider(MemoryProvider):
         n = self._update_row(mid, content, tags=tags, shape_out=shape)
         refused = bool(n) and bool(shape.get("metadata_type"))
         if n:
-            out: dict[str, Any] = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
+            out: dict[str, Any] = {
+                "result": "Fact updated (upsert).",
+                "memory_id": mid,
+                "upserted": True,
+            }
         else:
             try:
                 self._insert(
@@ -7264,10 +8416,16 @@ class OracleMemoryProvider(MemoryProvider):
                     raise RuntimeError(
                         f"upsert of {mid} raced with a concurrent delete; nothing was written, retry"
                     ) from e
-                out = {"result": "Fact updated (upsert).", "memory_id": mid, "upserted": True}
+                out = {
+                    "result": "Fact updated (upsert).",
+                    "memory_id": mid,
+                    "upserted": True,
+                }
                 refused = bool(shape.get("metadata_type"))
         if refused:
-            out["result"] = _metadata_shape_refusal(mid, str(shape["metadata_type"]), content_stored=True)
+            out["result"] = _metadata_shape_refusal(
+                mid, str(shape["metadata_type"]), content_stored=True
+            )
         elif tags:
             out["tags"] = tags
         return out
@@ -7290,7 +8448,9 @@ class OracleMemoryProvider(MemoryProvider):
         where = ""
         binds: dict[str, Any] = {}
         if memory_ids and len(memory_ids) > _GET_MAX_LIMIT:
-            raise ValueError(f"oracle_get takes at most {_GET_MAX_LIMIT} memory_ids per call")
+            raise ValueError(
+                f"oracle_get takes at most {_GET_MAX_LIMIT} memory_ids per call"
+            )
         if memory_ids:
             names = []
             wanted = [stored for m in memory_ids for stored in self._lookup_ids(m)]
@@ -7312,7 +8472,9 @@ class OracleMemoryProvider(MemoryProvider):
             binds["tgt"] = target
         tag_sql, tag_binds = _tag_filter_sql(tags, tag_match)
         if not memory_ids and not tag_sql and not session_id:
-            raise ValueError("oracle_get needs memory_id, memory_ids, tags, or session_id")
+            raise ValueError(
+                "oracle_get needs memory_id, memory_ids, tags, or session_id"
+            )
         where += tag_sql
         binds.update(tag_binds)
         binds["lim"] = max(1, min(int(limit or _GET_DEFAULT_LIMIT), _GET_MAX_LIMIT))
@@ -7372,8 +8534,11 @@ class OracleMemoryProvider(MemoryProvider):
         self._require_ids_fit([r.get("memory_id") for r in rows])
 
         pending = self._insert_rows(
-            rows, lambda sql, binds_list: self._exec_insert(sql, binds_list, tx_conn),
-            what="insert_many", row_columns=True, raise_duplicate=False,
+            rows,
+            lambda sql, binds_list: self._exec_insert(sql, binds_list, tx_conn),
+            what="insert_many",
+            row_columns=True,
+            raise_duplicate=False,
         )
         if tx_conn is not None:
             return pending  # caller queues after its commit
@@ -7381,7 +8546,9 @@ class OracleMemoryProvider(MemoryProvider):
             self._queue_embed_backfill(mid, text)
         return []
 
-    def _exec_insert(self, sql: str, binds_list: list[Any], tx_conn: Any = None) -> None:
+    def _exec_insert(
+        self, sql: str, binds_list: list[Any], tx_conn: Any = None
+    ) -> None:
         """executemany on a fresh pooled connection (and commit), or inside the
         caller's open transaction on *tx_conn* (no commit; a failure is rolled
         back to a savepoint so earlier statements in that transaction survive).
@@ -7408,7 +8575,9 @@ class OracleMemoryProvider(MemoryProvider):
                 try:
                     cur.execute("ROLLBACK TO SAVEPOINT hermes_insert_many")
                 except Exception as rb_e:
-                    raise _TxAborted(f"{e} (rollback to savepoint failed: {rb_e})") from e
+                    raise _TxAborted(
+                        f"{e} (rollback to savepoint failed: {rb_e})"
+                    ) from e
                 raise
 
     _JUNK = (
@@ -7433,7 +8602,7 @@ class OracleMemoryProvider(MemoryProvider):
             first_w = q_stripped.split()[0] if q_stripped.split() else ""
             if len(q_stripped.split()) == 1 and first_w in _PREFIX_STOP_WORDS:
                 return False
-            rem = c_stripped[len(q_stripped):]
+            rem = c_stripped[len(q_stripped) :]
             if not rem or re.match(r"^[\s:;.,_\-—/\]\)#*]", rem):
                 return True
 
@@ -7444,12 +8613,14 @@ class OracleMemoryProvider(MemoryProvider):
         first_title = title_tokens[0]
 
         if c_stripped.startswith(first_title):
-            rem = c_stripped[len(first_title):]
+            rem = c_stripped[len(first_title) :]
             if not rem or re.match(r"^[\s:;.,_\-—/\]\)#*]", rem):
                 return True
         return False
 
-    def _fetch_rows(self, cur, sql: str, binds: dict, max_rows: int | None = None) -> list:
+    def _fetch_rows(
+        self, cur, sql: str, binds: dict, max_rows: int | None = None
+    ) -> list:
         """Run one search query and map its rows. *max_rows* is the most rows the
         statement can return (2 x k for the fused UNION ALL query); the fetch
         array covers it, plus one, so the whole result arrives with the execute
@@ -7492,7 +8663,9 @@ class OracleMemoryProvider(MemoryProvider):
                 out[-1]["tags"] = tags
         return out
 
-    def _fetch_rows_attempt(self, cur: Any, sql: str, binds: dict, attempt: int, max_rows: int | None = None) -> list:
+    def _fetch_rows_attempt(
+        self, cur: Any, sql: str, binds: dict, attempt: int, max_rows: int | None = None
+    ) -> list:
         """_fetch_rows for one attempt of an ORA-51815 retry loop: the first
         attempt uses *cur*, every re-execution of the same SQL a fresh cursor on
         the same connection, so a statement left in a bad state by the failed
@@ -7504,11 +8677,19 @@ class OracleMemoryProvider(MemoryProvider):
             return self._fetch_rows(fresh, sql, binds, max_rows=max_rows)
 
     _SEARCH_COLUMNS = "memory_id, session_id, agent_id, role, content, target"
-    _TAGS_COLUMN = "JSON_QUERY(metadata, '$.tags' RETURNING VARCHAR2(4000) NULL ON ERROR) AS tags"
+    _TAGS_COLUMN = (
+        "JSON_QUERY(metadata, '$.tags' RETURNING VARCHAR2(4000) NULL ON ERROR) AS tags"
+    )
 
     def _row_filters(
-        self, tgt: str = "any", *, session_id: Any = None, agent_id: Any = None,
-        tags: Any = None, tag_match: str = "all", skill_rows: str = "all",
+        self,
+        tgt: str = "any",
+        *,
+        session_id: Any = None,
+        agent_id: Any = None,
+        tags: Any = None,
+        tag_match: str = "all",
+        skill_rows: str = "all",
     ) -> tuple[str, dict]:
         """The predicates every search leg shares, as SQL (each starting with
         " AND") and its binds: junk rows out, then the target, session, agent
@@ -7584,22 +8765,36 @@ class OracleMemoryProvider(MemoryProvider):
             FETCH FIRST :k ROWS ONLY
         """  # nosec B608
 
-    def _build_text_search_sql(self, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any) -> tuple[str, dict]:
+    def _build_text_search_sql(
+        self, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any
+    ) -> tuple[str, dict]:
         where, binds = self._row_filters(tgt, **filters)
         binds.update({"q": contains_q, "k": fetch_k})
         return self._text_leg_sql(where), binds
 
-    def _build_vector_search_sql(self, query: str, fetch_k: int, tgt: str = "any", **filters: Any) -> tuple[str, dict]:
+    def _build_vector_search_sql(
+        self, query: str, fetch_k: int, tgt: str = "any", **filters: Any
+    ) -> tuple[str, dict]:
         where, binds = self._row_filters(tgt, **filters)
         binds.update({"qv": self._safe_embed_text(query), "k": fetch_k})
-        return self._vector_leg_sql(where, approx=self._tune("approx_vector_search")), binds
+        return (
+            self._vector_leg_sql(where, approx=self._tune("approx_vector_search")),
+            binds,
+        )
 
     def _build_hybrid_search_sql(
-        self, query: str, contains_q: str, fetch_k: int, tgt: str = "any", **filters: Any
+        self,
+        query: str,
+        contains_q: str,
+        fetch_k: int,
+        tgt: str = "any",
+        **filters: Any,
     ) -> tuple[str, dict]:
         """Both legs in one statement: up to :k vector rows and up to :k text rows."""
         where, binds = self._row_filters(tgt, **filters)
-        binds.update({"qv": self._safe_embed_text(query), "q": contains_q, "k": fetch_k})
+        binds.update(
+            {"qv": self._safe_embed_text(query), "q": contains_q, "k": fetch_k}
+        )
         columns = f"{self._SEARCH_COLUMNS}, txt_score, distance, created_at, tags"
         sql = f"""
             SELECT /*+ NO_PARALLEL */ {columns}
@@ -7611,9 +8806,19 @@ class OracleMemoryProvider(MemoryProvider):
         return sql, binds
 
     def _execute_hybrid_search(
-        self, cur: Any, query: str, contains_q: str, fetch_k: int, tgt: str = "any", *,
-        session_id: Any = None, agent_id: Any = None, timeout_s: float | None = None,
-        tags: Any = None, tag_match: str = "all", skill_rows: str = "all",
+        self,
+        cur: Any,
+        query: str,
+        contains_q: str,
+        fetch_k: int,
+        tgt: str = "any",
+        *,
+        session_id: Any = None,
+        agent_id: Any = None,
+        timeout_s: float | None = None,
+        tags: Any = None,
+        tag_match: str = "all",
+        skill_rows: str = "all",
     ) -> list:
         if timeout_s is None:
             timeout_s = self._search_secs
@@ -7631,7 +8836,9 @@ class OracleMemoryProvider(MemoryProvider):
             # optional rerank after them.
             return sorted(fused, key=lambda x: x["score"], reverse=True)
 
-        def text_only(rows: list, reason: str, err: Any = None, *, ran: bool = True) -> _SearchRows:
+        def text_only(
+            rows: list, reason: str, err: Any = None, *, ran: bool = True
+        ) -> _SearchRows:
             """A hybrid request answered without its vector leg (#70): the
             text leg's rows with the reason attached, so the reply says so.
             ran=False: the text leg did not run either."""
@@ -7641,10 +8848,18 @@ class OracleMemoryProvider(MemoryProvider):
         if self._onnx_in_cooldown():
             if not contains_q:
                 return text_only([], "cooldown", ran=False)
-            logger.info("ONNX model is in cooldown; executing text search for hybrid query")
+            logger.info(
+                "ONNX model is in cooldown; executing text search for hybrid query"
+            )
             try:
                 sql, binds = self._build_text_search_sql(
-                    contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                    contains_q,
+                    fetch_k,
+                    tgt,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    tags=tags,
+                    tag_match=tag_match,
                     skill_rows=skill_rows,
                 )
                 legs = self._fetch_rows(cur, sql, binds)
@@ -7669,23 +8884,40 @@ class OracleMemoryProvider(MemoryProvider):
             )
         if contains_q:
             fused_sql, fused_binds = self._build_hybrid_search_sql(
-                query, contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags,
-                tag_match=tag_match, skill_rows=skill_rows,
+                query,
+                contains_q,
+                fetch_k,
+                tgt,
+                session_id=session_id,
+                agent_id=agent_id,
+                tags=tags,
+                tag_match=tag_match,
+                skill_rows=skill_rows,
             )
             max_rows = 2 * fetch_k
         else:
             # No usable term for the text leg: the vector leg alone.
             fused_sql, fused_binds = self._build_vector_search_sql(
-                query, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                query,
+                fetch_k,
+                tgt,
+                session_id=session_id,
+                agent_id=agent_id,
+                tags=tags,
+                tag_match=tag_match,
                 skill_rows=skill_rows,
             )
             max_rows = fetch_k
 
         degraded_to_text = False
-        embed_err: Exception | None = None  # set when an embedding-side error sent the call to the text leg
+        embed_err: Exception | None = (
+            None  # set when an embedding-side error sent the call to the text leg
+        )
         for attempt in range(_51815_RETRIES):
             try:
-                legs = self._fetch_rows_attempt(cur, fused_sql, fused_binds, attempt, max_rows=max_rows)
+                legs = self._fetch_rows_attempt(
+                    cur, fused_sql, fused_binds, attempt, max_rows=max_rows
+                )
                 break
             except Exception as e:
                 err_str = str(e)
@@ -7700,8 +8932,12 @@ class OracleMemoryProvider(MemoryProvider):
                     degraded_to_text = True
                     break
 
-                is_text_err = any(code in err_str for code in ("DRG-", "ORA-29902", "ORA-30600"))
-                is_shape_err = any(code in err_str for code in ("ORA-54401", "ORA-51815"))
+                is_text_err = any(
+                    code in err_str for code in ("DRG-", "ORA-29902", "ORA-30600")
+                )
+                is_shape_err = any(
+                    code in err_str for code in ("ORA-54401", "ORA-51815")
+                )
                 is_timeout_err = _is_timeout_error(e)
                 if not is_text_err and not is_shape_err and not is_timeout_err:
                     self._onnx_mark_failed(err_str)
@@ -7725,10 +8961,18 @@ class OracleMemoryProvider(MemoryProvider):
                     for vec_attempt in range(_51815_RETRIES):
                         try:
                             vec_sql, vec_binds = self._build_vector_search_sql(
-                                query, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                                query,
+                                fetch_k,
+                                tgt,
+                                session_id=session_id,
+                                agent_id=agent_id,
+                                tags=tags,
+                                tag_match=tag_match,
                                 skill_rows=skill_rows,
                             )
-                            legs = self._fetch_rows_attempt(cur, vec_sql, vec_binds, vec_attempt)
+                            legs = self._fetch_rows_attempt(
+                                cur, vec_sql, vec_binds, vec_attempt
+                            )
                             vec_fallback_done = True
                             break
                         except Exception as vec_err:
@@ -7749,7 +8993,10 @@ class OracleMemoryProvider(MemoryProvider):
                                 "In-database ONNX vector fallback failed (%s); external fallback is disabled",
                                 vec_err,
                             )
-                            if not is_vec_timeout and not any(code in vec_err_str for code in ("ORA-54401", "ORA-51815")):
+                            if not is_vec_timeout and not any(
+                                code in vec_err_str
+                                for code in ("ORA-54401", "ORA-51815")
+                            ):
                                 self._onnx_mark_failed(vec_err)
                             if is_vec_timeout:
                                 raise TimeoutError(
@@ -7787,13 +9034,23 @@ class OracleMemoryProvider(MemoryProvider):
 
         if degraded_to_text:
             legs = []
-            reason, cause = ("embedding_error", embed_err) if embed_err is not None else ("index_snapshot", "ORA-51815")
+            reason, cause = (
+                ("embedding_error", embed_err)
+                if embed_err is not None
+                else ("index_snapshot", "ORA-51815")
+            )
             if not contains_q:
                 return text_only([], reason, cause, ran=False)
             text_ran = True
             try:
                 sql, binds = self._build_text_search_sql(
-                    contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                    contains_q,
+                    fetch_k,
+                    tgt,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    tags=tags,
+                    tag_match=tag_match,
                     skill_rows=skill_rows,
                 )
                 legs = self._fetch_rows(cur, sql, binds)
@@ -7815,17 +9072,24 @@ class OracleMemoryProvider(MemoryProvider):
                     # failure, as it was before the text leg was tried.
                     if _is_session_error(e):
                         raise
-                    logger.warning("Oracle hybrid text search after the embedding failure failed too: %s", e)
+                    logger.warning(
+                        "Oracle hybrid text search after the embedding failure failed too: %s",
+                        e,
+                    )
                     raise RuntimeError(
                         f"In-database ONNX hybrid search failed ({embed_err}); external fallback is disabled"
                     ) from embed_err
-                logger.warning("Oracle hybrid degraded text search encountered error: %s", e)
+                logger.warning(
+                    "Oracle hybrid degraded text search encountered error: %s", e
+                )
                 text_ran = False
             return text_only(ranked(legs), reason, cause, ran=text_ran)
 
         return ranked(legs)
 
-    def _apply_weights(self, rows: list[dict[str, Any]], cur: Any = None) -> list[dict[str, Any]]:
+    def _apply_weights(
+        self, rows: list[dict[str, Any]], cur: Any = None
+    ) -> list[dict[str, Any]]:
         """Apply retrieval weighting to candidate rows based on recency, role, telemetry, and length."""
         if not rows:
             return rows
@@ -7866,7 +9130,9 @@ class OracleMemoryProvider(MemoryProvider):
                         except Exception:
                             dt = None
                     elif isinstance(dt, date) and not isinstance(dt, datetime):
-                        dt = datetime.combine(dt, datetime.min.time(), tzinfo=timezone.utc)
+                        dt = datetime.combine(
+                            dt, datetime.min.time(), tzinfo=timezone.utc
+                        )
 
                     if isinstance(dt, datetime):
                         if dt.tzinfo is None:
@@ -7882,7 +9148,11 @@ class OracleMemoryProvider(MemoryProvider):
 
                 # 3. Telemetry multiplier
                 telemetry_mult = 1.0
-                if any(stripped_content.startswith(p) or stripped_content.lower().startswith(p.lower()) for p in _TELEMETRY_PREFIXES):
+                if any(
+                    stripped_content.startswith(p)
+                    or stripped_content.lower().startswith(p.lower())
+                    for p in _TELEMETRY_PREFIXES
+                ):
                     telemetry_mult = telemetry_weight
 
                 # 4. Short content multiplier (< 25 chars)
@@ -7890,7 +9160,10 @@ class OracleMemoryProvider(MemoryProvider):
                 if len(stripped_content) < _WEIGHT_SHORT_CHARS:
                     short_mult = _WEIGHT_SHORT_FACTOR
 
-                r["score"] = round(base_score * recency_mult * role_mult * telemetry_mult * short_mult, 4)
+                r["score"] = round(
+                    base_score * recency_mult * role_mult * telemetry_mult * short_mult,
+                    4,
+                )
 
             rows.sort(
                 key=lambda x: (x.get("score") or 0.0) if isinstance(x, dict) else 0.0,
@@ -7908,7 +9181,11 @@ class OracleMemoryProvider(MemoryProvider):
         skill can occupy every result slot purely on chunk multiplicity and crowd out
         unrelated facts. Rows with no conv_ref (facts, turns) are never capped.
         """
-        limit = self._tune("max_chunks_per_source") if max_per_source is None else max_per_source
+        limit = (
+            self._tune("max_chunks_per_source")
+            if max_per_source is None
+            else max_per_source
+        )
         if not limit or limit <= 0:
             return rows
         counts: dict[str, int] = {}
@@ -7939,7 +9216,10 @@ class OracleMemoryProvider(MemoryProvider):
                 raise  # the plugin's own refusal: no session to replace, nothing to retry
             if not (_is_session_error(e) or not _ORA_CODE_RE.search(str(e))):
                 raise
-            logger.warning("oracle search hit a session-level error (%s); retrying once on a fresh connection", e)
+            logger.warning(
+                "oracle search hit a session-level error (%s); retrying once on a fresh connection",
+                e,
+            )
             return self._search_once(query, *args, **kwargs)
 
     def _acquire_checked(self):
@@ -7971,7 +9251,10 @@ class OracleMemoryProvider(MemoryProvider):
                     try:
                         pool.drop(conn)
                         conn = None
-                        logger.info("oracle: dropped pooled connection after session-level error or timeout: %s", exc)
+                        logger.info(
+                            "oracle: dropped pooled connection after session-level error or timeout: %s",
+                            exc,
+                        )
                     except Exception as drop_e:
                         logger.debug("oracle pool drop failed: %s", drop_e)
                 raise
@@ -8016,7 +9299,9 @@ class OracleMemoryProvider(MemoryProvider):
         # whichever corpus happens to be densest in embedding space monopolise results
         # (the v1.0.9.6 starvation bug was the extreme case of this).
         pool_size = self._tune("min_candidate_pool")
-        fetch_k = max(top_k * 2, pool_size) if mode == "hybrid" else max(top_k, pool_size)
+        fetch_k = (
+            max(top_k * 2, pool_size) if mode == "hybrid" else max(top_k, pool_size)
+        )
         query_timeout_s = float(timeout) if timeout is not None else self._search_secs
         query_timeout_ms = int(query_timeout_s * 1000)
         with self._acquire_checked() as conn:
@@ -8028,7 +9313,13 @@ class OracleMemoryProvider(MemoryProvider):
                 if mode == "text":
                     try:
                         sql, binds = self._build_text_search_sql(
-                            contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                            contains_q,
+                            fetch_k,
+                            tgt,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            tags=tags,
+                            tag_match=tag_match,
                             skill_rows=skill_rows,
                         )
                         rows = self._fetch_rows(cur, sql, binds)
@@ -8060,15 +9351,26 @@ class OracleMemoryProvider(MemoryProvider):
                         )
                     try:
                         sql, binds = self._build_vector_search_sql(
-                            query, fetch_k, tgt, session_id=session_id, agent_id=agent_id, tags=tags, tag_match=tag_match,
+                            query,
+                            fetch_k,
+                            tgt,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            tags=tags,
+                            tag_match=tag_match,
                             skill_rows=skill_rows,
                         )
                         for attempt in range(_51815_RETRIES):
                             try:
-                                rows = self._fetch_rows_attempt(cur, sql, binds, attempt)
+                                rows = self._fetch_rows_attempt(
+                                    cur, sql, binds, attempt
+                                )
                                 break
                             except Exception as vec_fetch_e:
-                                if _is_51815(vec_fetch_e) and attempt < _51815_RETRIES - 1:
+                                if (
+                                    _is_51815(vec_fetch_e)
+                                    and attempt < _51815_RETRIES - 1
+                                ):
                                     time.sleep(_51815_BACKOFF_SECS * (attempt + 1))
                                     continue
                                 raise
@@ -8085,7 +9387,9 @@ class OracleMemoryProvider(MemoryProvider):
                         rows = sorted(rows, key=lambda x: x["score"], reverse=True)
                     except Exception as e:
                         err_str = str(e)
-                        is_shape_err = any(code in err_str for code in ("ORA-54401", "ORA-51815"))
+                        is_shape_err = any(
+                            code in err_str for code in ("ORA-54401", "ORA-51815")
+                        )
                         is_timeout_err = _is_timeout_error(e)
                         logger.warning(
                             "In-database ONNX vector search failed (%s); external fallback is disabled",
@@ -8102,8 +9406,17 @@ class OracleMemoryProvider(MemoryProvider):
                         ) from e
                 else:
                     rows = self._execute_hybrid_search(
-                        cur, query, contains_q, fetch_k, tgt, session_id=session_id, agent_id=agent_id,
-                        tags=tags, tag_match=tag_match, timeout_s=query_timeout_s, skill_rows=skill_rows,
+                        cur,
+                        query,
+                        contains_q,
+                        fetch_k,
+                        tgt,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        tags=tags,
+                        tag_match=tag_match,
+                        timeout_s=query_timeout_s,
+                        skill_rows=skill_rows,
                     )
                 # Set when the hybrid request was answered without its vector
                 # leg; weighting, rerank and the cut below build new lists.
@@ -8176,7 +9489,9 @@ class OracleMemoryProvider(MemoryProvider):
             _LOCAL_SKILLS_CACHE[key] = (now, names)
         return names
 
-    def _recall_rows(self, rows: list) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _recall_rows(
+        self, rows: list
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Split ranked search rows into what recall shows: up to
         _RECALL_MEMORIES memory rows, and up to _RECALL_SKILLS skills as
         {"name", "description", "score"}. A skill is taken from its meta row
@@ -8192,7 +9507,9 @@ class OracleMemoryProvider(MemoryProvider):
                 if len(memories) < _RECALL_MEMORIES:
                     memories.append(r)
                 continue
-            if len(skills) >= _RECALL_SKILLS or not _SKILL_META_ID_RE.search(str(r.get("memory_id") or "")):
+            if len(skills) >= _RECALL_SKILLS or not _SKILL_META_ID_RE.search(
+                str(r.get("memory_id") or "")
+            ):
                 continue
             content = str(r.get("content") or "")
             name = _source_key(r)
@@ -8203,11 +9520,13 @@ class OracleMemoryProvider(MemoryProvider):
                 local = self._local_skill_names()
             if name in local:
                 continue
-            skills.append({
-                "name": name,
-                "description": _extract_skill_description(content, name),
-                "score": r.get("score"),
-            })
+            skills.append(
+                {
+                    "name": name,
+                    "description": _extract_skill_description(content, name),
+                    "score": r.get("score"),
+                }
+            )
         return memories, skills
 
     @staticmethod
@@ -8215,7 +9534,9 @@ class OracleMemoryProvider(MemoryProvider):
         """Stored text as one line of at most *limit* characters, escaped so it
         cannot close its boundary tag or open another one. Cut before
         escaping, so no entity is cut in half."""
-        body = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", str(value or "").replace("\n", " ").strip())
+        body = re.sub(
+            r"[\x00-\x08\x0b-\x1f\x7f]", "", str(value or "").replace("\n", " ").strip()
+        )
         if len(body) > limit:
             body = body[: limit - 3] + "..."
         return html.escape(body, quote=False)
@@ -8253,7 +9574,9 @@ class OracleMemoryProvider(MemoryProvider):
         if target is not None:
             target._tools_state = state
 
-    def _render_recall(self, memories: list[dict[str, Any]], skills: list[dict[str, Any]]) -> str:
+    def _render_recall(
+        self, memories: list[dict[str, Any]], skills: list[dict[str, Any]]
+    ) -> str:
         def attr(value: Any) -> str:
             return html.escape(str(value), quote=True)
 
@@ -8266,12 +9589,18 @@ class OracleMemoryProvider(MemoryProvider):
         # command: it says once who can switch the tools back on, and where
         # that is written.
         state = self._tools_unreachable() if memories or skills else ""
-        pointer = _oracle_tools_fix(state, self._platform, audience="pointer") if state else ""
+        pointer = (
+            _oracle_tools_fix(state, self._platform, audience="pointer")
+            if state
+            else ""
+        )
         lines = []
         if state and memories:
             lines.append(
                 "(No Oracle memory tool is offered in this session: these rows are cut to a fixed length "
-                "and cannot be opened in full" + ("" if skills else f"; {pointer}") + ".)"
+                "and cannot be opened in full"
+                + ("" if skills else f"; {pointer}")
+                + ".)"
             )
         for r in memories:
             lines.append(
@@ -8285,7 +9614,9 @@ class OracleMemoryProvider(MemoryProvider):
                 f"loaded in this session; {pointer})"
             )
         elif skills:
-            lines.append("### Skills in the shared corpus that may apply (load one with oracle_load_skill)")
+            lines.append(
+                "### Skills in the shared corpus that may apply (load one with oracle_load_skill)"
+            )
         for sk in skills:
             lines.append(
                 f'<retrieved_skill name="{attr(sk["name"])}" score="{score(sk)}">'
@@ -8303,12 +9634,23 @@ class OracleMemoryProvider(MemoryProvider):
         was only used when the user sent the same message twice in a row."""
 
     def _start_prefetch(self, query: str) -> None:
-        if not isinstance(query, str) or not query or not self._pool or is_trivial_prompt(query):
+        if (
+            not isinstance(query, str)
+            or not query
+            or not self._pool
+            or is_trivial_prompt(query)
+        ):
             return
 
         def _run():
             try:
-                rows = self._search(query, top_k=_RECALL_POOL, mode="hybrid", rerank=False, skill_rows="meta")
+                rows = self._search(
+                    query,
+                    top_k=_RECALL_POOL,
+                    mode="hybrid",
+                    rerank=False,
+                    skill_rows="meta",
+                )
                 memories, skills = self._recall_rows(rows)
                 body = self._render_recall(memories, skills)
                 shown = len(memories) + len(skills)
@@ -8320,11 +9662,17 @@ class OracleMemoryProvider(MemoryProvider):
                         "oracle recall for this turn ran without the vector leg (%s%s): %s, %d row(s) recalled",
                         degraded.get("reason"),
                         f", {degraded['code']}" if degraded.get("code") else "",
-                        "text leg only" if degraded.get("answered_by") == "text" else "no leg ran",
+                        (
+                            "text leg only"
+                            if degraded.get("answered_by") == "text"
+                            else "no leg ran"
+                        ),
                         shown,
                     )
             except Exception as e:
-                logger.warning("oracle recall failed for this turn, nothing is recalled: %s", e)
+                logger.warning(
+                    "oracle recall failed for this turn, nothing is recalled: %s", e
+                )
                 body, shown = "", 0
             with self._lock:
                 if self._prefetch_query == query:
@@ -8403,7 +9751,11 @@ class OracleMemoryProvider(MemoryProvider):
             # Hermes names no caller on this hook, and a provider can be shared
             # by two callers of one session id: never store a turn for a user.
             return
-        if not isinstance(user_content, str) or _is_internal_gateway_turn(user_content) or is_trivial_prompt(user_content):
+        if (
+            not isinstance(user_content, str)
+            or _is_internal_gateway_turn(user_content)
+            or is_trivial_prompt(user_content)
+        ):
             return
         sid = session_id or self._session_id
         blob = f"USER: {user_content[:1500]}\nASSISTANT: {(assistant_content or '')[:1500]}"
@@ -8454,33 +9806,47 @@ class OracleMemoryProvider(MemoryProvider):
             # nothing queues nothing and is never a loss.
             stores = action != "remove" and isinstance(content, str) and bool(content)
             deletes = (
-                action != "add" and isinstance(previous, str) and bool(previous)
+                action != "add"
+                and isinstance(previous, str)
+                and bool(previous)
                 and not (action == "replace" and previous == content)
             )
             if action != "add" and not (isinstance(previous, str) and previous):
-                logger.debug("oracle on_memory_write %s without previous_content; old mirror kept", action)
+                logger.debug(
+                    "oracle on_memory_write %s without previous_content; old mirror kept",
+                    action,
+                )
             if not (stores or deletes):
                 return
             host = _bare_host_id()
-            self._queue_memory_mirror({
-                "action": action,
-                "target": tgt,
-                "session_id": self._session_id,
-                "host": host,
-                "insert": {
-                    "memory_id": f"md_{uuid.uuid4().hex[:16]}",
-                    "session_id": self._session_id,
-                    "role": "fact",
-                    "content": content,
+            self._queue_memory_mirror(
+                {
+                    "action": action,
                     "target": tgt,
-                    "metadata": {**meta, "kind": "builtin", "host": host},
-                } if stores else None,
-                "delete": previous if deletes else None,
-            })
+                    "session_id": self._session_id,
+                    "host": host,
+                    "insert": (
+                        {
+                            "memory_id": f"md_{uuid.uuid4().hex[:16]}",
+                            "session_id": self._session_id,
+                            "role": "fact",
+                            "content": content,
+                            "target": tgt,
+                            "metadata": {**meta, "kind": "builtin", "host": host},
+                        }
+                        if stores
+                        else None
+                    ),
+                    "delete": previous if deletes else None,
+                }
+            )
         except Exception as e:
             logger.warning(
                 "oracle memory mirror dropped: not queued (%s); kind=builtin action=%s target=%s session=%s",
-                _error_line(e), action, tgt, self._session_id or "-",
+                _error_line(e),
+                action,
+                tgt,
+                self._session_id or "-",
             )
             self._record_drop("background")
 
@@ -8499,13 +9865,22 @@ class OracleMemoryProvider(MemoryProvider):
                 "oracle memory mirror: a built-in memory write happened although oracle_only is on; "
                 "kind=builtin action=%s target=%s file=%s session=%s; the write is mirrored as before and is "
                 "not a lost write",
-                action, target, "USER.md" if target == "user" else "MEMORY.md", self._session_id or "-",
+                action,
+                target,
+                "USER.md" if target == "user" else "MEMORY.md",
+                self._session_id or "-",
             )
         except Exception as e:
-            logger.debug("oracle memory mirror: no report of a write under oracle_only: %s", e)
+            logger.debug(
+                "oracle memory mirror: no report of a write under oracle_only: %s", e
+            )
 
     def _delete_memory_mirror(
-        self, target: str, content: str, host: str | None = None, tx_conn: Any = None,
+        self,
+        target: str,
+        content: str,
+        host: str | None = None,
+        tx_conn: Any = None,
         scope: Any = _UNSET,
     ) -> int:
         """Delete this host's md_ mirror rows of one built-in memory entry. Rows
@@ -8528,8 +9903,10 @@ class OracleMemoryProvider(MemoryProvider):
               AND DBMS_LOB.COMPARE(content, TO_CLOB(:c)) = 0
         """  # nosec B608
         binds = {
-            "aid": self._agent_id, "tgt": target,
-            "host": _bare_host_id() if host is None else host, "c": content,
+            "aid": self._agent_id,
+            "tgt": target,
+            "host": _bare_host_id() if host is None else host,
+            "c": content,
         }
         eff_scope = self._scope_id if scope is _UNSET else scope
         if eff_scope is not None:
@@ -8559,13 +9936,17 @@ class OracleMemoryProvider(MemoryProvider):
         # handed over, or reported and counted, by _queue_background_insert.
         if not isinstance(messages, list) or not messages:
             return
-        if "session" not in self._tune("capture") or self._user_scoped():  # see sync_turn
+        if (
+            "session" not in self._tune("capture") or self._user_scoped()
+        ):  # see sync_turn
             return
         try:
             user_bits = [
                 (m.get("content") or "")[:400]
                 for m in messages
-                if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+                if isinstance(m, dict)
+                and m.get("role") == "user"
+                and isinstance(m.get("content"), str)
             ]
             sample = " | ".join(
                 b for b in user_bits[-4:] if b and not _is_internal_gateway_turn(b)
@@ -8587,7 +9968,8 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "oracle background insert dropped: session note not built (%s); "
                 "kind=session_end memory_id=- session=%s kept=no (not built)",
-                _error_line(e), self._session_id or "-",
+                _error_line(e),
+                self._session_id or "-",
             )
             self._record_drop("background")
 
@@ -8615,7 +9997,9 @@ class OracleMemoryProvider(MemoryProvider):
         if reset:
             self._tools_state = None  # a new session resolves its toolsets anew (#71)
 
-    def _live_provider_for(self, session_id: str = "", *, skill_events: bool = False) -> "OracleMemoryProvider | None":
+    def _live_provider_for(
+        self, session_id: str = "", *, skill_events: bool = False
+    ) -> "OracleMemoryProvider | None":
         """Self if usable, else a live provider in this process (prefer the one
         serving *session_id*). None when no provider has an open pool.
 
@@ -8629,14 +10013,23 @@ class OracleMemoryProvider(MemoryProvider):
         provider: while user-scoped it is not a target for a skill event
         either, however live it is (#66). The provider of the event's own
         session is found by _live_provider_of_session, not here."""
-        if self._pool is not None and not self._write_stop.is_set() and not (skill_events and self._user_scoped()):
+        if (
+            self._pool is not None
+            and not self._write_stop.is_set()
+            and not (skill_events and self._user_scoped())
+        ):
             return self
         with _LIVE_PROVIDERS_LOCK:
-            live = [p for p in _LIVE_PROVIDERS
-                    if p is not self and p._pool is not None and not p._write_stop.is_set()
-                    # a queued row is written with the scope of the provider that writes it
-                    and ((not skill_events and p._scope_id == self._scope_id)
-                         or (skill_events and not p._user_scoped()))]
+            live = [
+                p
+                for p in _LIVE_PROVIDERS
+                if p is not self and p._pool is not None and not p._write_stop.is_set()
+                # a queued row is written with the scope of the provider that writes it
+                and (
+                    (not skill_events and p._scope_id == self._scope_id)
+                    or (skill_events and not p._user_scoped())
+                )
+            ]
         if not live:
             return None
         if session_id:
@@ -8677,7 +10070,11 @@ class OracleMemoryProvider(MemoryProvider):
         # with, as the rules below are: a hook does not read the settings.
         listing = self._no_memory_listing
         by_platform = _no_memory_refusal(platform, listing) if listing else ""
-        if _no_memory_learn(session_id, kwargs.get("parent_session_id") or data.get("parent_session_id"), by_platform):
+        if _no_memory_learn(
+            session_id,
+            kwargs.get("parent_session_id") or data.get("parent_session_id"),
+            by_platform,
+        ):
             return None
         if kwargs.get("is_first_turn", data.get("is_first_turn", False)) is not True:
             return None
@@ -8692,9 +10089,13 @@ class OracleMemoryProvider(MemoryProvider):
         # With oracle_only the user's standing instructions go with the rules
         # on this path too (#72); "" otherwise.
         try:
-            standing = self._standing_for_session(kwargs.get("session_id") or data.get("session_id"))
+            standing = self._standing_for_session(
+                kwargs.get("session_id") or data.get("session_id")
+            )
         except Exception as e:
-            logger.debug("oracle standing instructions: not added to the rules digest: %s", e)
+            logger.debug(
+                "oracle standing instructions: not added to the rules digest: %s", e
+            )
             standing = ""
         if standing:
             rules = f"{rules}\n\n{standing}"
@@ -8712,7 +10113,9 @@ class OracleMemoryProvider(MemoryProvider):
             logger.warning(
                 "Oracle memory: the 'memory' toolset is gated off for platform %r and %s "
                 "— no oracle_* tool can reach this session (#38). Fix: %s.",
-                platform, reason, _oracle_tools_fix(state, platform),
+                platform,
+                reason,
+                _oracle_tools_fix(state, platform),
             )
             note = (
                 "WARNING: no oracle_* tool is offered in this session. The 'memory' toolset "
@@ -8854,8 +10257,14 @@ class OracleMemoryProvider(MemoryProvider):
             # while a corpus event -- the operator's data -- is routed and
             # reported as before. Neither is a loss of this provider's session.
             return
-        target = None if not_known else (
-            _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True))
+        target = (
+            None
+            if not_known
+            else (
+                _live_provider_of_session(sid)
+                or self._live_provider_for(sid, skill_events=True)
+            )
+        )
         # The session of the event is checked again where the event is carried
         # out, with the gate's own rule and report, and no pool is opened for
         # an event that is not stored.
@@ -8867,15 +10276,29 @@ class OracleMemoryProvider(MemoryProvider):
         elif outcome == _SKILL_EVENT_CARRIED and not_known:
             # The session is a served one: carry the event on.
             not_known, refusal = False, ""
-            target = _live_provider_of_session(sid) or self._live_provider_for(sid, skill_events=True)
+            target = _live_provider_of_session(sid) or self._live_provider_for(
+                sid, skill_events=True
+            )
         user_scoped = self._user_scoped()
-        if target is None and not not_known and not user_scoped and self._revive_with_last_config():
+        if (
+            target is None
+            and not not_known
+            and not user_scoped
+            and self._revive_with_last_config()
+        ):
             target = self
         if target is None:
-            if action in ("used", "loaded") and "skill_usage" not in self._tune("capture"):
+            if action in ("used", "loaded") and "skill_usage" not in self._tune(
+                "capture"
+            ):
                 return  # no provider of this process would have written a row for it (#96)
-            if (self._refused and not self._no_memory and sid and sid == self._session_id
-                    and action in ("used", "loaded")):
+            if (
+                self._refused
+                and not self._no_memory
+                and sid
+                and sid == self._session_id
+                and action in ("used", "loaded")
+            ):
                 # The skill-use row of this provider's own session, which was
                 # refused for its scope and has no memory to keep it in:
                 # skipped, as a user-scoped session's is (#66). No loss, so no
@@ -8884,11 +10307,16 @@ class OracleMemoryProvider(MemoryProvider):
                 return
             why = (
                 "this provider is user-scoped and no provider that writes skill events is live in this process"
-                if user_scoped else "no usable Oracle provider in this process"
+                if user_scoped
+                else "no usable Oracle provider in this process"
             )
-            if self._refused:  # an event this provider cannot pass on, and does not count
-                why = ("the provider this event reached serves a session without memory and no other provider "
-                       "is live in this process")
+            if (
+                self._refused
+            ):  # an event this provider cannot pass on, and does not count
+                why = (
+                    "the provider this event reached serves a session without memory and no other provider "
+                    "is live in this process"
+                )
             counted = self
             if not_known:
                 why = _not_known_why(refusal)
@@ -8897,7 +10325,12 @@ class OracleMemoryProvider(MemoryProvider):
                 # replies and when its session ends. This one may be retired
                 # or refused, and a refused provider counts nothing.
                 counted = self._live_provider_for(sid, skill_events=True) or self
-            logger.warning("on_skill_lifecycle: dropping %s event for skill '%s': %s", action or "?", skill_name or "?", why)
+            logger.warning(
+                "on_skill_lifecycle: dropping %s event for skill '%s': %s",
+                action or "?",
+                skill_name or "?",
+                why,
+            )
             counted._record_drop("lifecycle")
             return
         target._on_skill_lifecycle_impl(*args, **kwargs)
@@ -8937,8 +10370,14 @@ class OracleMemoryProvider(MemoryProvider):
         )
         with self._pool_lock:
             self._initialize_pool_locked(
-                password, fingerprint, pool_call_timeout, pool_wait_ms, pool_idle_s,
-                pool_min, pool_max, pool_increment,
+                password,
+                fingerprint,
+                pool_call_timeout,
+                pool_wait_ms,
+                pool_idle_s,
+                pool_min,
+                pool_max,
+                pool_increment,
             )
         return self._pool is not None and not self._write_stop.is_set()
 
@@ -8957,7 +10396,11 @@ class OracleMemoryProvider(MemoryProvider):
         action = kwargs.get("action") or data.get("action")
         if not action and args and isinstance(args[0], str):
             action = args[0]
-            if len(args) > 1 and isinstance(args[1], str) and "skill_name" not in kwargs:
+            if (
+                len(args) > 1
+                and isinstance(args[1], str)
+                and "skill_name" not in kwargs
+            ):
                 kwargs = dict(kwargs)
                 kwargs["skill_name"] = args[1]
 
@@ -9017,7 +10460,9 @@ class OracleMemoryProvider(MemoryProvider):
                 # dropped is reported by _queue_background_insert instead.
                 logger.warning(
                     "on_skill_lifecycle: dropping %s event for skill '%s': usage row not built: %s",
-                    action, skill_name, _error_line(exc),
+                    action,
+                    skill_name,
+                    _error_line(exc),
                 )
                 self._record_drop("lifecycle")
             return
@@ -9025,9 +10470,18 @@ class OracleMemoryProvider(MemoryProvider):
         # Content actions ingest the skill; "archived" retires this host's copy.
         # The caller (the skill tool) only schedules: file lookup, parsing, the
         # hash check and the write all run on the per-skill writer thread (#6).
-        if action in ("created", "edited", "patched", "installed", "restored", "archived"):
+        if action in (
+            "created",
+            "edited",
+            "patched",
+            "installed",
+            "restored",
+            "archived",
+        ):
             if not isinstance(skill_name, str) or not _SKILL_NAME_RE.match(skill_name):
-                logger.debug("on_skill_lifecycle: ignoring invalid skill name %r", skill_name)
+                logger.debug(
+                    "on_skill_lifecycle: ignoring invalid skill name %r", skill_name
+                )
                 return
             try:
                 # Resolved here: the Hermes home can be a context-local
@@ -9040,7 +10494,9 @@ class OracleMemoryProvider(MemoryProvider):
                 # copy stays as it is. Report and count it, never DEBUG (#64).
                 logger.warning(
                     "on_skill_lifecycle: dropping %s event for skill '%s': cannot resolve skill roots: %s",
-                    action, skill_name, _error_line(e),
+                    action,
+                    skill_name,
+                    _error_line(e),
                 )
                 self._record_drop("lifecycle")
                 return
@@ -9050,15 +10506,26 @@ class OracleMemoryProvider(MemoryProvider):
             sid = kwargs.get("session_id") or data.get("session_id") or ""
             sid = sid if isinstance(sid, str) else ""
             self._schedule_skill_lifecycle(
-                skill_name, "archive" if action == "archived" else "ingest", roots, host_id, (sid,)
+                skill_name,
+                "archive" if action == "archived" else "ingest",
+                roots,
+                host_id,
+                (sid,),
             )
             return
 
     def _lifecycle_key(self, skill_name: str) -> tuple[str, str, str]:
         return (self._pool_fingerprint, self._table, skill_name)
 
-    def _schedule_skill_lifecycle(self, skill_name: str, op: str, roots: list[Path], host_id: str,
-                                  sessions: tuple[str, ...] = (), _rerouted: bool = False) -> None:
+    def _schedule_skill_lifecycle(
+        self,
+        skill_name: str,
+        op: str,
+        roots: list[Path],
+        host_id: str,
+        sessions: tuple[str, ...] = (),
+        _rerouted: bool = False,
+    ) -> None:
         """Run *op* for *skill_name* on a writer thread, one writer per skill
         and database table in this process (whichever provider instance the
         event reached). An event for a skill whose writer is still busy is
@@ -9091,12 +10558,15 @@ class OracleMemoryProvider(MemoryProvider):
         with _LIFECYCLE_LOCK:
             if key in _LIFECYCLE_IN_FLIGHT:
                 pending = _LIFECYCLE_PENDING.get(key)
-                folded = _fold_skill_sessions(pending[4] if pending is not None else (), sessions)
+                folded = _fold_skill_sessions(
+                    pending[4] if pending is not None else (), sessions
+                )
                 _LIFECYCLE_PENDING[key] = (self, op, roots, host_id, folded)
                 return
             _LIFECYCLE_IN_FLIGHT.add(key)
         thread = _spawn_thread(
-            self._run_skill_lifecycle, args=(key, skill_name, op, roots, host_id, sessions),
+            self._run_skill_lifecycle,
+            args=(key, skill_name, op, roots, host_id, sessions),
             name=f"oracle-lifecycle-{skill_name}",
         )
         started = False
@@ -9105,7 +10575,9 @@ class OracleMemoryProvider(MemoryProvider):
             started = self._start_sync_thread(thread)
         except Exception as e:
             start_error = _error_line(e)
-            logger.debug("on_skill_lifecycle: cannot start writer for '%s': %s", skill_name, e)
+            logger.debug(
+                "on_skill_lifecycle: cannot start writer for '%s': %s", skill_name, e
+            )
         if not started:
             # A coalesced event supersedes the one being scheduled (the writer
             # re-reads the current file state); reroute whichever is latest.
@@ -9115,7 +10587,11 @@ class OracleMemoryProvider(MemoryProvider):
             reroute_op, reroute_roots, reroute_host = op, roots, host_id
             reroute_sessions = sessions
             if pending is not None:
-                reroute_op, reroute_roots, reroute_host = pending[1], pending[2], pending[3]
+                reroute_op, reroute_roots, reroute_host = (
+                    pending[1],
+                    pending[2],
+                    pending[3],
+                )
                 reroute_sessions = _fold_skill_sessions(reroute_sessions, pending[4])
             peer = None if _rerouted else _other_live_provider(self, skill_events=True)
             if peer is not None:
@@ -9127,8 +10603,14 @@ class OracleMemoryProvider(MemoryProvider):
                 if outcome == _SKILL_EVENT_REPORTED:
                     _report_not_known_event(self, reroute_op, skill_name, refusal)
                     return
-                peer._schedule_skill_lifecycle(skill_name, reroute_op, reroute_roots, reroute_host,
-                                               reroute_sessions, _rerouted=True)
+                peer._schedule_skill_lifecycle(
+                    skill_name,
+                    reroute_op,
+                    reroute_roots,
+                    reroute_host,
+                    reroute_sessions,
+                    _rerouted=True,
+                )
                 return
             # The session of the event is checked again where the event ends
             # because no provider can take it, with the gate's own rule.
@@ -9143,19 +10625,27 @@ class OracleMemoryProvider(MemoryProvider):
             if start_error is None:
                 logger.warning(
                     "on_skill_lifecycle: dropping %s of '%s': provider shutting down and no live peer to route to",
-                    reroute_op, skill_name,
+                    reroute_op,
+                    skill_name,
                 )
             else:
                 logger.warning(
                     "on_skill_lifecycle: dropping %s of '%s': "
                     "the writer thread could not be started (%s) and no live peer to route to",
-                    reroute_op, skill_name, start_error,
+                    reroute_op,
+                    skill_name,
+                    start_error,
                 )
             self._record_drop("lifecycle")
 
     def _run_skill_lifecycle(
-        self, key: tuple[str, str, str], skill_name: str, op: str, roots: list[Path], host_id: str,
-        sessions: tuple[str, ...] = ()
+        self,
+        key: tuple[str, str, str],
+        skill_name: str,
+        op: str,
+        roots: list[Path],
+        host_id: str,
+        sessions: tuple[str, ...] = (),
     ) -> None:
         """Writer loop for one skill. *key* is the one computed when the work
         was scheduled (the pool fingerprint can change before this thread
@@ -9174,7 +10664,9 @@ class OracleMemoryProvider(MemoryProvider):
                 self._skill_lifecycle_write(skill_name, op, roots, host_id, sessions)
             with _LIFECYCLE_LOCK:
                 nxt = _LIFECYCLE_PENDING.pop(key, None)
-                again = nxt is not None and nxt[0] is self and not self._write_stop.is_set()
+                again = (
+                    nxt is not None and nxt[0] is self and not self._write_stop.is_set()
+                )
                 if not again:
                     _LIFECYCLE_IN_FLIGHT.discard(key)
             if again and nxt is not None:
@@ -9189,7 +10681,9 @@ class OracleMemoryProvider(MemoryProvider):
                 if outcome == _SKILL_EVENT_REPORTED:
                     _report_not_known_event(self, nxt[1], skill_name, refusal)
                     return
-                nxt[0]._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], nxt[4])
+                nxt[0]._schedule_skill_lifecycle(
+                    skill_name, nxt[1], nxt[2], nxt[3], nxt[4]
+                )
             elif nxt is not None:
                 # This provider stopped while the coalesced event waited: route
                 # it once more through the live set before giving up (#40). The
@@ -9204,7 +10698,9 @@ class OracleMemoryProvider(MemoryProvider):
                     if outcome == _SKILL_EVENT_REPORTED:
                         _report_not_known_event(self, nxt[1], skill_name, refusal)
                         return
-                    peer._schedule_skill_lifecycle(skill_name, nxt[1], nxt[2], nxt[3], nxt[4], _rerouted=True)
+                    peer._schedule_skill_lifecycle(
+                        skill_name, nxt[1], nxt[2], nxt[3], nxt[4], _rerouted=True
+                    )
                 else:
                     # The session of the event is checked again where the event
                     # ends because no provider can take it, with the gate's rule.
@@ -9216,13 +10712,20 @@ class OracleMemoryProvider(MemoryProvider):
                         return
                     logger.warning(
                         "on_skill_lifecycle: provider shutting down; dropping coalesced %s of '%s'",
-                        nxt[1], skill_name,
+                        nxt[1],
+                        skill_name,
                     )
                     self._record_drop("lifecycle")
             return
 
-    def _skill_lifecycle_write(self, skill_name: str, op: str, roots: list[Path], host_id: str,
-                               sessions: tuple[str, ...] = ()) -> None:
+    def _skill_lifecycle_write(
+        self,
+        skill_name: str,
+        op: str,
+        roots: list[Path],
+        host_id: str,
+        sessions: tuple[str, ...] = (),
+    ) -> None:
         """Run one lifecycle write, retrying a transient lock or pool conflict
         through the bounded, jittered ladder (#41: a deadlock-victim ingest
         was logged and lost; the stored copy stayed stale until the next
@@ -9249,14 +10752,23 @@ class OracleMemoryProvider(MemoryProvider):
                     continue
                 logger.warning(
                     "on_skill_lifecycle: %s of '%s' failed: %s; host=%s attempt=%d/%d",
-                    op, skill_name, e, host_id, attempt, _SKILL_WRITE_ATTEMPTS,
+                    op,
+                    skill_name,
+                    e,
+                    host_id,
+                    attempt,
+                    _SKILL_WRITE_ATTEMPTS,
                 )
                 self._record_drop("lifecycle")
                 return
             if attempt > 1:
                 logger.info(
                     "oracle skill write retry: lifecycle %s of '%s' (host %s) succeeded on attempt %d/%d",
-                    op, skill_name, host_id, attempt, _SKILL_WRITE_ATTEMPTS,
+                    op,
+                    skill_name,
+                    host_id,
+                    attempt,
+                    _SKILL_WRITE_ATTEMPTS,
                 )
             return
 
@@ -9281,15 +10793,22 @@ class OracleMemoryProvider(MemoryProvider):
         for root in roots:
             if not root.is_dir():
                 continue
-            for cur_root, dirnames, _files in _sync_skills_module().walk_skill_tree(root):
+            for cur_root, dirnames, _files in _sync_skills_module().walk_skill_tree(
+                root
+            ):
                 if skill_name in dirnames:
                     sub = Path(cur_root) / skill_name / "SKILL.md"
                     if live(sub):
                         return sub
         return None
 
-    def _skill_ingest_once(self, skill_name: str, roots: list[Path], host_id: str,
-                           sessions: tuple[str, ...] = ()) -> None:
+    def _skill_ingest_once(
+        self,
+        skill_name: str,
+        roots: list[Path],
+        host_id: str,
+        sessions: tuple[str, ...] = (),
+    ) -> None:
         """Replace this host's copy of one skill (full mode) in one transaction;
         skip the write when the stored hash already matches the file.
 
@@ -9307,7 +10826,10 @@ class OracleMemoryProvider(MemoryProvider):
             return
         skill_file = self._find_skill_file(roots, skill_name)
         if skill_file is None:
-            logger.debug("on_skill_lifecycle: local SKILL.md not found for '%s'; skipping live ingest", skill_name)
+            logger.debug(
+                "on_skill_lifecycle: local SKILL.md not found for '%s'; skipping live ingest",
+                skill_name,
+            )
             return
         _sync = _sync_skills_module()
         skill_info = _sync.parse_skill_file(skill_file)
@@ -9315,20 +10837,31 @@ class OracleMemoryProvider(MemoryProvider):
             return
         name = str(getattr(skill_info, "name", "") or "")
         if not _SKILL_NAME_RE.match(name):
-            logger.warning("on_skill_lifecycle: skill '%s' has an invalid name %r; not stored", skill_name, name)
+            logger.warning(
+                "on_skill_lifecycle: skill '%s' has an invalid name %r; not stored",
+                skill_name,
+                name,
+            )
             return
         if name != skill_name:
-            logger.debug("on_skill_lifecycle: '%s' is stored as '%s' (its frontmatter name)", skill_name, name)
+            logger.debug(
+                "on_skill_lifecycle: '%s' is stored as '%s' (its frontmatter name)",
+                skill_name,
+                name,
+            )
         payload_rows = _sync.format_skill_payload(skill_info, mode="full", host=host_id)
         if not payload_rows:
             return
-        current_hash = getattr(skill_info, "hash", None) or getattr(skill_info, "content_hash", "")
+        current_hash = getattr(skill_info, "hash", None) or getattr(
+            skill_info, "content_hash", ""
+        )
         own_binds = _sync.own_skill_rows_binds(host_id, name)
         if self._pool is None:
             # The pool closed between scheduling and this writer running (#40):
             # report the drop every time; never skip it at INFO.
             logger.warning(
-                "on_skill_lifecycle: provider closed; dropping ingest of '%s' (no usable pool)", name
+                "on_skill_lifecycle: provider closed; dropping ingest of '%s' (no usable pool)",
+                name,
             )
             self._record_drop("lifecycle")
             return
@@ -9347,18 +10880,32 @@ class OracleMemoryProvider(MemoryProvider):
                     row = cur.fetchone()
                     stored_path = row[1] if row is not None and len(row) > 1 else None
                     # A meta-only copy (no total_chunks) is not current for this full write.
-                    stored_full = row is not None and (len(row) < 3 or row[2] is not None)
-                    if stored_full and _sync.copy_is_current(row[0], stored_path, current_hash, skill_info.path, roots):
-                        logger.debug("on_skill_lifecycle: skill '%s' unchanged (%s); skipping", name, current_hash)
+                    stored_full = row is not None and (
+                        len(row) < 3 or row[2] is not None
+                    )
+                    if stored_full and _sync.copy_is_current(
+                        row[0], stored_path, current_hash, skill_info.path, roots
+                    ):
+                        logger.debug(
+                            "on_skill_lifecycle: skill '%s' unchanged (%s); skipping",
+                            name,
+                            current_hash,
+                        )
                         return
                     if _sync.live_elsewhere(stored_path, skill_file, roots):
                         logger.warning(
                             "on_skill_lifecycle: skill '%s' of host '%s' is stored from %s, which still exists "
                             "outside this profile's skill dirs; not replacing it (the oracle_sync_skills "
-                            "tool's replace_foreign option replaces such copies)", name, host_id, stored_path,
+                            "tool's replace_foreign option replaces such copies)",
+                            name,
+                            host_id,
+                            stored_path,
                         )
                         return
-                    cur.execute(f"DELETE FROM {self._table} WHERE {_sync.OWN_SKILL_ROWS_SQL}", own_binds)
+                    cur.execute(
+                        f"DELETE FROM {self._table} WHERE {_sync.OWN_SKILL_ROWS_SQL}",
+                        own_binds,
+                    )
                 backfill = self._insert_many(payload_rows, tx_conn=conn)
                 conn.commit()
             except BaseException:
@@ -9369,10 +10916,19 @@ class OracleMemoryProvider(MemoryProvider):
                 raise
         for mid, cnt in backfill or []:
             self._queue_embed_backfill(mid, cnt)
-        logger.info("on_skill_lifecycle: ingested skill '%s' (%d chunks)", name, len(payload_rows))
+        logger.info(
+            "on_skill_lifecycle: ingested skill '%s' (%d chunks)",
+            name,
+            len(payload_rows),
+        )
 
-    def _skill_archive_once(self, skill_name: str, roots: list[Path], host_id: str,
-                            sessions: tuple[str, ...] = ()) -> None:
+    def _skill_archive_once(
+        self,
+        skill_name: str,
+        roots: list[Path],
+        host_id: str,
+        sessions: tuple[str, ...] = (),
+    ) -> None:
         """Delete this host's copy of an archived skill, unless a SKILL.md for
         it is still live under the roots. The copy is found by its id
         (skill:<host>:<name>:c0) or by its stored path (.../<name>/SKILL.md,
@@ -9402,7 +10958,8 @@ class OracleMemoryProvider(MemoryProvider):
             # The pool closed between scheduling and this writer running (#40):
             # the stale copy stays until a prune, so report the drop.
             logger.warning(
-                "on_skill_lifecycle: provider closed; dropping archive of '%s' (no usable pool)", skill_name
+                "on_skill_lifecycle: provider closed; dropping archive of '%s' (no usable pool)",
+                skill_name,
             )
             self._record_drop("lifecycle")
             return
@@ -9420,7 +10977,10 @@ class OracleMemoryProvider(MemoryProvider):
                         {
                             "own": _sync.like_escape(f"skill:{host_id}:") + "%",
                             "c0": f"skill:{host_id}:{skill_name}:c0",
-                            "tail": "%" + _sync.like_escape(f"{os.sep}{skill_name}{os.sep}SKILL.md"),
+                            "tail": "%"
+                            + _sync.like_escape(
+                                f"{os.sep}{skill_name}{os.sep}SKILL.md"
+                            ),
                         },
                     )
                     candidates = list(cur.fetchall() or [])
@@ -9433,7 +10993,9 @@ class OracleMemoryProvider(MemoryProvider):
                             sname = m.group(1) if m else ""
                         if not _SKILL_NAME_RE.match(sname):
                             continue
-                        if _sync.is_live_skill_file(spath) and not _sync.archived_link_target(spath, roots, skill_name):
+                        if _sync.is_live_skill_file(
+                            spath
+                        ) and not _sync.archived_link_target(spath, roots, skill_name):
                             kept.append(f"{sname} ({spath})")
                             continue
                         cur.execute(
@@ -9444,7 +11006,10 @@ class OracleMemoryProvider(MemoryProvider):
                         removed.append(sname)
                     if not candidates:
                         # No meta row (partial legacy write): clear any chunk rows under the id.
-                        cur.execute(f"DELETE FROM {self._table} WHERE {_sync.OWN_SKILL_ROWS_SQL}", own_binds)  # nosec B608
+                        cur.execute(
+                            f"DELETE FROM {self._table} WHERE {_sync.OWN_SKILL_ROWS_SQL}",
+                            own_binds,
+                        )  # nosec B608
                         deleted += cur.rowcount or 0
                 conn.commit()
             except BaseException:
@@ -9455,19 +11020,32 @@ class OracleMemoryProvider(MemoryProvider):
                 raise
         logger.info(
             "on_skill_lifecycle: archived skill '%s': removed %d rows of host '%s' (%s)%s",
-            skill_name, deleted, host_id, ", ".join(removed) or "no copy",
+            skill_name,
+            deleted,
+            host_id,
+            ", ".join(removed) or "no copy",
             f"; kept, SKILL.md still exists: {', '.join(kept)}" if kept else "",
         )
 
-    def _load_skill_fetch(self, skill_name: str, path: str = "", variant: int | None = None, host: str = "") -> str:
+    def _load_skill_fetch(
+        self,
+        skill_name: str,
+        path: str = "",
+        variant: int | None = None,
+        host: str = "",
+    ) -> str:
         """Load and reconstruct a skill document from its constituent chunks in the shared corpus.
         Copies are keyed by (host, path); the DB fetch is bounded per copy."""
         skill_name = (skill_name or "").strip()
         if not skill_name or not re.match(r"^[A-Za-z0-9._-]+$", skill_name):
-            return tool_error(f"Invalid skill name '{skill_name}'. Skill name must match ^[A-Za-z0-9._-]+$")
+            return tool_error(
+                f"Invalid skill name '{skill_name}'. Skill name must match ^[A-Za-z0-9._-]+$"
+            )
 
         if not self._pool:
-            return tool_error(f"Oracle memory not initialized: {self._init_error or self.unavailable_reason()}")
+            return tool_error(
+                f"Oracle memory not initialized: {self._init_error or self.unavailable_reason()}"
+            )
 
         try:
             # At most _SKILL_FETCH_MAX_CHUNKS + 2 rows per copy (c0, the cap and
@@ -9510,20 +11088,45 @@ class OracleMemoryProvider(MemoryProvider):
                     rows = _fetch_skill_rows(conn)
             except Exception as e:
                 err_str = str(e).upper()
-                if any(k in err_str for k in ("ORA-02396", "DPY-3015", "DPY-4024", "ORA-03113", "ORA-03114", "ORA-03135", "ORA-01012", "NOT CONNECTED", "SESSION KILLED")):
-                    logger.warning("Stale connection during skill fetch (%s); closing, re-acquiring and retrying once", e)
+                if any(
+                    k in err_str
+                    for k in (
+                        "ORA-02396",
+                        "DPY-3015",
+                        "DPY-4024",
+                        "ORA-03113",
+                        "ORA-03114",
+                        "ORA-03135",
+                        "ORA-01012",
+                        "NOT CONNECTED",
+                        "SESSION KILLED",
+                    )
+                ):
+                    logger.warning(
+                        "Stale connection during skill fetch (%s); closing, re-acquiring and retrying once",
+                        e,
+                    )
                     with self._pool.acquire() as conn2:
                         rows = _fetch_skill_rows(conn2)
                 else:
                     raise
 
             if not rows:
-                return tool_error(f"skill '{skill_name}' not in corpus — use action=list to search")
+                return tool_error(
+                    f"skill '{skill_name}' not in corpus — use action=list to search"
+                )
 
             variants_map: dict[tuple[str, str], dict[str, Any]] = {}
             parsed_rows = []
             for r in rows:
-                idx, content, ref, total, md_raw, mid = r[0], r[1], r[2], r[3], r[4], r[5]
+                idx, content, ref, total, md_raw, mid = (
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    r[5],
+                )
                 if not re.search(r":c\d+$", str(mid or "")):
                     idx = None
                 md = _metadata_dict(md_raw)
@@ -9540,14 +11143,16 @@ class OracleMemoryProvider(MemoryProvider):
                     content = content.decode("utf-8", "replace")
                 elif content is not None and not isinstance(content, str):
                     content = _lob_text(content)
-                parsed_rows.append({
-                    "idx": idx,
-                    "content": content or "",
-                    "ref": ref,
-                    "total": total,
-                    "metadata": md,
-                    "memory_id": mid,
-                })
+                parsed_rows.append(
+                    {
+                        "idx": idx,
+                        "content": content or "",
+                        "ref": ref,
+                        "total": total,
+                        "metadata": md,
+                        "memory_id": mid,
+                    }
+                )
 
             # Variants in a stable order: (host, path); legacy (host-less) first.
             unique_variants = [variants_map[k] for k in sorted(variants_map)]
@@ -9555,11 +11160,16 @@ class OracleMemoryProvider(MemoryProvider):
                 selected: dict[str, Any] | None = None
                 if path or host:
                     matching = [
-                        v for v in unique_variants
-                        if (not path or v["path"] == path) and (not host or v["host"] == host)
+                        v
+                        for v in unique_variants
+                        if (not path or v["path"] == path)
+                        and (not host or v["host"] == host)
                     ]
                     if not matching:
-                        avail = ", ".join(f"{v['host'] or '(shared)'}:{v['path']}" for v in unique_variants)
+                        avail = ", ".join(
+                            f"{v['host'] or '(shared)'}:{v['path']}"
+                            for v in unique_variants
+                        )
                         return tool_error(
                             f"No variant of skill '{skill_name}' matches path='{path}' host='{host}'. Available: {avail}"
                         )
@@ -9571,21 +11181,33 @@ class OracleMemoryProvider(MemoryProvider):
                     selected = matching[0]
                 elif variant is not None:
                     if not (0 <= variant < len(unique_variants)):
-                        return tool_error(f"Variant index {variant} out of range (0-{len(unique_variants)-1}) for skill '{skill_name}'")
+                        return tool_error(
+                            f"Variant index {variant} out of range (0-{len(unique_variants)-1}) for skill '{skill_name}'"
+                        )
                     selected = unique_variants[variant]
                 else:
-                    return json.dumps({
-                        "status": "multiple_variants",
-                        "skill": skill_name,
-                        "variants": [
-                            {"variant": i, "host": v["host"], "path": v["path"], "hash": v["hash"], "mtime": v["mtime"]}
-                            for i, v in enumerate(unique_variants)
-                        ],
-                        "message": f"Multiple variants exist for skill '{skill_name}'. Please specify 'variant' (or 'path' and 'host') to select one.",
-                    }, default=_json_default)
+                    return json.dumps(
+                        {
+                            "status": "multiple_variants",
+                            "skill": skill_name,
+                            "variants": [
+                                {
+                                    "variant": i,
+                                    "host": v["host"],
+                                    "path": v["path"],
+                                    "hash": v["hash"],
+                                    "mtime": v["mtime"],
+                                }
+                                for i, v in enumerate(unique_variants)
+                            ],
+                            "message": f"Multiple variants exist for skill '{skill_name}'. Please specify 'variant' (or 'path' and 'host') to select one.",
+                        },
+                        default=_json_default,
+                    )
                 if selected is not None:
                     parsed_rows = [
-                        r for r in parsed_rows
+                        r
+                        for r in parsed_rows
                         if r["metadata"].get("path") == selected["path"]
                         and (r["metadata"].get("host") or "") == selected["host"]
                     ]
@@ -9612,36 +11234,47 @@ class OracleMemoryProvider(MemoryProvider):
             for ref in ref_chunks:
                 ref_chunks[ref].sort(key=lambda x: x[0])
 
-            total_retrieved_chunks = len(body_chunks) + sum(len(c) for c in ref_chunks.values())
+            total_retrieved_chunks = len(body_chunks) + sum(
+                len(c) for c in ref_chunks.values()
+            )
             status = "ok"
 
             if total_retrieved_chunks > self._tune("skill_fetch_max_chunks"):
                 status = "truncated"
-                body_chunks = body_chunks[:self._tune("skill_fetch_max_chunks")]
+                body_chunks = body_chunks[: self._tune("skill_fetch_max_chunks")]
 
             meta_md = meta_row["metadata"] if meta_row else {}
-            category = meta_md.get("category") or (parsed_rows[0]["metadata"].get("category") if parsed_rows else "general")
-            source_path = meta_md.get("path") or (parsed_rows[0]["metadata"].get("path") if parsed_rows else "")
+            category = meta_md.get("category") or (
+                parsed_rows[0]["metadata"].get("category") if parsed_rows else "general"
+            )
+            source_path = meta_md.get("path") or (
+                parsed_rows[0]["metadata"].get("path") if parsed_rows else ""
+            )
             meta_hash = meta_md.get("hash") or ""
             mtime_iso = meta_md.get("mtime") or ""
-            total_chunks_decl = int(meta_md.get("total_chunks") or (len(body_chunks) + 1))
+            total_chunks_decl = int(
+                meta_md.get("total_chunks") or (len(body_chunks) + 1)
+            )
 
             if not body_chunks and not ref_chunks:
                 status = "meta_only"
                 meta_text = meta_row["content"] if meta_row else ""
-                return json.dumps({
-                    "status": status,
-                    "skill": skill_name,
-                    "category": category,
-                    "source_host_path": source_path,
-                    "total_chunks": 1,
-                    "chunk_count": 1,
-                    "word_count": 0,
-                    "markdown": meta_text,
-                    "references": {},
-                    "content_hash": meta_hash,
-                    "mtime": mtime_iso,
-                }, default=_json_default)
+                return json.dumps(
+                    {
+                        "status": status,
+                        "skill": skill_name,
+                        "category": category,
+                        "source_host_path": source_path,
+                        "total_chunks": 1,
+                        "chunk_count": 1,
+                        "word_count": 0,
+                        "markdown": meta_text,
+                        "references": {},
+                        "content_hash": meta_hash,
+                        "mtime": mtime_iso,
+                    },
+                    default=_json_default,
+                )
 
             raw_body_chunks = [c[1] for c in body_chunks]
             markdown = reassemble_chunks(raw_body_chunks)
@@ -9651,19 +11284,22 @@ class OracleMemoryProvider(MemoryProvider):
                 raw_ref_chunks = [c[1] for c in chunks_list]
                 references[ref_path] = reassemble_chunks(raw_ref_chunks)
 
-            return json.dumps({
-                "status": status,
-                "skill": skill_name,
-                "category": category,
-                "source_host_path": source_path,
-                "total_chunks": total_chunks_decl,
-                "chunk_count": total_retrieved_chunks,
-                "word_count": len(markdown.split()),
-                "markdown": markdown,
-                "references": references,
-                "content_hash": meta_hash,
-                "mtime": mtime_iso,
-            }, default=_json_default)
+            return json.dumps(
+                {
+                    "status": status,
+                    "skill": skill_name,
+                    "category": category,
+                    "source_host_path": source_path,
+                    "total_chunks": total_chunks_decl,
+                    "chunk_count": total_retrieved_chunks,
+                    "word_count": len(markdown.split()),
+                    "markdown": markdown,
+                    "references": references,
+                    "content_hash": meta_hash,
+                    "mtime": mtime_iso,
+                },
+                default=_json_default,
+            )
         except Exception as e:
             logger.exception("oracle_load_skill fetch failed: %s", e)
             return tool_error(f"Failed to fetch skill '{skill_name}': {e}")
@@ -9673,10 +11309,16 @@ class OracleMemoryProvider(MemoryProvider):
         description, triggers) best matches *query*, one entry per skill name."""
         query = query.strip() if isinstance(query, str) else ""
         if not query:
-            return tool_error("oracle_load_skill search needs 'query': a few words on what the skill should do")
+            return tool_error(
+                "oracle_load_skill search needs 'query': a few words on what the skill should do"
+            )
         try:
             rows = self._search(
-                query, top_k=_SKILL_SEARCH_POOL, mode="hybrid", rerank=False, skill_rows="meta_only"
+                query,
+                top_k=_SKILL_SEARCH_POOL,
+                mode="hybrid",
+                rerank=False,
+                skill_rows="meta_only",
             )
         except Exception as e:
             logger.warning("oracle_load_skill search failed: %s", e)
@@ -9688,23 +11330,31 @@ class OracleMemoryProvider(MemoryProvider):
             if not name or name in seen:
                 continue
             seen.add(name)
-            skills.append({
-                "name": name,
-                "description": _extract_skill_description(str(r.get("content") or ""), name),
-                "score": r.get("score"),
-            })
+            skills.append(
+                {
+                    "name": name,
+                    "description": _extract_skill_description(
+                        str(r.get("content") or ""), name
+                    ),
+                    "score": r.get("score"),
+                }
+            )
             if len(skills) >= _SKILL_SEARCH_MAX:
                 break
         found: dict[str, Any] = {"count": len(skills), "skills": skills}
         degraded = getattr(rows, "degraded", None)
         if degraded:
-            found["degraded"] = degraded  # this hybrid search ran without its vector leg (#70)
+            found["degraded"] = (
+                degraded  # this hybrid search ran without its vector leg (#70)
+            )
         return json.dumps(found, default=_json_default)
 
     def _load_skill_list(self, filter_str: str = "", offset: int = 0) -> str:
         """List skills from the shared Oracle skill corpus with substring filtering and pagination."""
         if not self._pool:
-            return tool_error(f"Oracle memory not initialized: {self._init_error or self.unavailable_reason()}")
+            return tool_error(
+                f"Oracle memory not initialized: {self._init_error or self.unavailable_reason()}"
+            )
 
         offset = max(0, int(offset or 0))
         page_size = _SKILL_LIST_PAGE
@@ -9767,20 +11417,39 @@ class OracleMemoryProvider(MemoryProvider):
                     if isinstance(copies, (int, float)) and copies > 1:
                         item["copies"] = int(copies)
                     skills_out.append(item)
-                return json.dumps({
-                    "count_in_page": len(skills_out),
-                    "offset": offset,
-                    "more": more,
-                    "skills": skills_out,
-                }, default=_json_default)
+                return json.dumps(
+                    {
+                        "count_in_page": len(skills_out),
+                        "offset": offset,
+                        "more": more,
+                        "skills": skills_out,
+                    },
+                    default=_json_default,
+                )
 
             try:
                 with self._pool.acquire() as conn:
                     return _run_list(conn)
             except Exception as e:
                 err_str = str(e).upper()
-                if any(k in err_str for k in ("ORA-02396", "DPY-3015", "DPY-4024", "ORA-03113", "ORA-03114", "ORA-03135", "ORA-01012", "NOT CONNECTED", "SESSION KILLED")):
-                    logger.warning("Stale connection during skill list (%s); closing, re-acquiring and retrying once", e)
+                if any(
+                    k in err_str
+                    for k in (
+                        "ORA-02396",
+                        "DPY-3015",
+                        "DPY-4024",
+                        "ORA-03113",
+                        "ORA-03114",
+                        "ORA-03135",
+                        "ORA-01012",
+                        "NOT CONNECTED",
+                        "SESSION KILLED",
+                    )
+                ):
+                    logger.warning(
+                        "Stale connection during skill list (%s); closing, re-acquiring and retrying once",
+                        e,
+                    )
                     with self._pool.acquire() as conn2:
                         return _run_list(conn2)
                 else:
@@ -9799,7 +11468,9 @@ class OracleMemoryProvider(MemoryProvider):
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         offered = [
-            s for s in TOOL_SCHEMAS if s.get("name") != "oracle_sync_skills" or self._sync_tool_offered()
+            s
+            for s in TOOL_SCHEMAS
+            if s.get("name") != "oracle_sync_skills" or self._sync_tool_offered()
         ]
         if not self._user_scoped():
             return offered
@@ -9823,7 +11494,11 @@ class OracleMemoryProvider(MemoryProvider):
         if not self._id_prefix():
             return rows
         return [
-            {**r, "memory_id": self._show_id(r.get("memory_id"))} if isinstance(r, dict) else r
+            (
+                {**r, "memory_id": self._show_id(r.get("memory_id"))}
+                if isinstance(r, dict)
+                else r
+            )
             for r in rows
         ]
 
@@ -9911,7 +11586,11 @@ class OracleMemoryProvider(MemoryProvider):
         refusal = self._caller_refusal(kwargs)
         if not refusal and self._user_scoped():
             refusal = _SCOPED_TOOL_REFUSALS.get(tool_name, "")
-        if not refusal and tool_name == "oracle_sync_skills" and not self._sync_tool_offered():
+        if (
+            not refusal
+            and tool_name == "oracle_sync_skills"
+            and not self._sync_tool_offered()
+        ):
             refusal = _SYNC_TOOL_NOT_OFFERED
         if refusal:
             return tool_error(refusal)
@@ -9962,12 +11641,17 @@ class OracleMemoryProvider(MemoryProvider):
                         else "neither search leg ran"
                     )
                     return json.dumps(
-                        {"result": f"No relevant memories found ({how}).", "count": 0, "degraded": degraded}
+                        {
+                            "result": f"No relevant memories found ({how}).",
+                            "count": 0,
+                            "degraded": degraded,
+                        }
                     )
-                return json.dumps(
-                    {"result": "No relevant memories found.", "count": 0}
-                )
-            return json.dumps(_search_tool_payload(self._show_rows(rows), degraded), default=_json_default)
+                return json.dumps({"result": "No relevant memories found.", "count": 0})
+            return json.dumps(
+                _search_tool_payload(self._show_rows(rows), degraded),
+                default=_json_default,
+            )
         except Exception as e:
             is_timeout = _is_timeout_error(e) or "TimeoutError" in str(e)
             if is_timeout:
@@ -9992,7 +11676,9 @@ class OracleMemoryProvider(MemoryProvider):
         if target not in ("memory", "user"):
             target = "memory"
         # `facts` first; `content` takes the same shapes and is the fallback.
-        facts_to_add = _fact_list(raw_facts) or _fact_list(args.get("content"), scalar=True)
+        facts_to_add = _fact_list(raw_facts) or _fact_list(
+            args.get("content"), scalar=True
+        )
         if not facts_to_add:
             return tool_error("Missing required parameter: content or facts")
         if len(facts_to_add) > _ADD_MAX_FACTS:
@@ -10009,7 +11695,9 @@ class OracleMemoryProvider(MemoryProvider):
         try:
             add_tags = _normalize_tags(args.get("tags"))
             req_mid = args.get("memory_id")
-            req_mid = _normalize_memory_id(req_mid) if req_mid not in (None, "") else None
+            req_mid = (
+                _normalize_memory_id(req_mid) if req_mid not in (None, "") else None
+            )
         except ValueError as ve:
             return tool_error(str(ve))
         # #133: the writing host's id, under the key and from the source the
@@ -10034,11 +11722,16 @@ class OracleMemoryProvider(MemoryProvider):
             )
         if req_mid is not None:
             if len(facts_to_add) != 1:
-                return tool_error(f"memory_id can only be used with a single fact (got {len(facts_to_add)})")
+                return tool_error(
+                    f"memory_id can only be used with a single fact (got {len(facts_to_add)})"
+                )
             # A caller-chosen id is always written; rows under other ids that
             # say the same are reported with it.
             similar = self._similar_reply(
-                self._similar_rows(facts_to_add[0], exclude_ids=tuple(self._lookup_ids(req_mid))), facts_to_add[0]
+                self._similar_rows(
+                    facts_to_add[0], exclude_ids=tuple(self._lookup_ids(req_mid))
+                ),
+                facts_to_add[0],
             )
             out = self._upsert_fact(
                 req_mid,
@@ -10058,14 +11751,16 @@ class OracleMemoryProvider(MemoryProvider):
             near = self._similar_rows(facts_to_add[0])
             copy = self._stored_copy(near, facts_to_add[0], target, add_tags)
             if copy is not None:
-                return json.dumps({
-                    "result": (
-                        "This fact is already stored, by this session, with the same target and tags; "
-                        "nothing was added."
-                    ),
-                    "memory_id": self._show_id(copy.get("memory_id")),
-                    "duplicate": True,
-                })
+                return json.dumps(
+                    {
+                        "result": (
+                            "This fact is already stored, by this session, with the same target and tags; "
+                            "nothing was added."
+                        ),
+                        "memory_id": self._show_id(copy.get("memory_id")),
+                        "duplicate": True,
+                    }
+                )
             similar = self._similar_reply(near, facts_to_add[0])
             mid = f"fact_{uuid.uuid4().hex[:16]}"
             self._insert(
@@ -10089,17 +11784,19 @@ class OracleMemoryProvider(MemoryProvider):
             # One array insert, committed once: either every fact is
             # stored (and its id returned) or none is.
             mids = [f"fact_{uuid.uuid4().hex[:16]}" for _ in facts_to_add]
-            self._insert_many([
-                {
-                    "memory_id": mid,
-                    "session_id": self._session_id,
-                    "role": "fact",
-                    "content": f,
-                    "target": target,
-                    "metadata": add_meta,
-                }
-                for mid, f in zip(mids, facts_to_add)
-            ])
+            self._insert_many(
+                [
+                    {
+                        "memory_id": mid,
+                        "session_id": self._session_id,
+                        "role": "fact",
+                        "content": f,
+                        "target": target,
+                        "metadata": add_meta,
+                    }
+                    for mid, f in zip(mids, facts_to_add)
+                ]
+            )
             out = {
                 "result": f"Batch facts stored ({len(mids)}).",
                 "memory_ids": mids,
@@ -10107,7 +11804,9 @@ class OracleMemoryProvider(MemoryProvider):
             }
             if add_tags:
                 out["tags"] = add_tags
-            note = _embed_window_note_for_lengths([len(f) for f in facts_to_add], "facts")
+            note = _embed_window_note_for_lengths(
+                [len(f) for f in facts_to_add], "facts"
+            )
             if note:
                 out[_EMBED_WINDOW_FIELD] = note
             return json.dumps(out)
@@ -10120,7 +11819,9 @@ class OracleMemoryProvider(MemoryProvider):
         if not mid or (not content and not has_tags):
             return tool_error("memory_id and content (or tags) required")
         if len(content) > _MAX_FACT_CHARS:
-            return tool_error(f"content is {len(content)} characters (max {_MAX_FACT_CHARS})")
+            return tool_error(
+                f"content is {len(content)} characters (max {_MAX_FACT_CHARS})"
+            )
         if mid.lower().startswith(_SKILL_ID_PREFIX):
             return tool_error(_SKILL_ROW_READONLY)
         try:
@@ -10140,7 +11841,9 @@ class OracleMemoryProvider(MemoryProvider):
             return tool_error(f"Memory not found: {mid}")
         if shape.get("metadata_type"):
             return tool_error(
-                _metadata_shape_refusal(mid, str(shape["metadata_type"]), content_stored=bool(content))
+                _metadata_shape_refusal(
+                    mid, str(shape["metadata_type"]), content_stored=bool(content)
+                )
             )
         upd_out: dict[str, Any] = {"result": "updated", "memory_id": mid}
         if upd_tags is not None:
@@ -10156,7 +11859,9 @@ class OracleMemoryProvider(MemoryProvider):
         """oracle_get: Exact read by memory_id(s) and/or tags."""
         try:
             ids: list[str] = []
-            raw_ids = ([args["memory_id"]] if args.get("memory_id") else []) + _id_list(args.get("memory_ids"))
+            raw_ids = ([args["memory_id"]] if args.get("memory_id") else []) + _id_list(
+                args.get("memory_ids")
+            )
             for raw in raw_ids:
                 norm_id = _normalize_memory_id(raw)
                 if norm_id not in ids:
@@ -10166,7 +11871,9 @@ class OracleMemoryProvider(MemoryProvider):
             get_tags = _normalize_tags(args.get("tags"))
             # memory_id is unique, so an id lookup never needs more than len(ids) rows.
             default_limit = len(ids) if ids else _GET_DEFAULT_LIMIT
-            eff_limit = max(1, min(int(args.get("limit") or default_limit), _GET_MAX_LIMIT))
+            eff_limit = max(
+                1, min(int(args.get("limit") or default_limit), _GET_MAX_LIMIT)
+            )
             rows = self._get_rows(
                 memory_ids=ids or None,
                 tags=get_tags or None,
@@ -10198,7 +11905,9 @@ class OracleMemoryProvider(MemoryProvider):
         if not mid and not sid:
             return tool_error("memory_id or session_id required")
         if mid and sid:
-            return tool_error("pass memory_id OR session_id, not both (session_id purges a whole thread)")
+            return tool_error(
+                "pass memory_id OR session_id, not both (session_id purges a whole thread)"
+            )
         if sid and sid.lower() in _RESERVED_SESSION_IDS:
             return tool_error(
                 f"session_id '{sid}' is shared by unrelated rows (skill corpus / rows without a "
@@ -10215,9 +11924,13 @@ class OracleMemoryProvider(MemoryProvider):
                 if isinstance(raw_max, str) and raw_max.strip().isdigit():
                     raw_max, ok = int(raw_max.strip()), True
                 if not ok or not 1 <= raw_max <= _PURGE_HARD_MAX_ROWS:
-                    return tool_error(f"max_rows must be between 1 and {_PURGE_HARD_MAX_ROWS}")
+                    return tool_error(
+                        f"max_rows must be between 1 and {_PURGE_HARD_MAX_ROWS}"
+                    )
                 max_rows = raw_max
-            return self._purge_session(sid, dry_run=_as_bool(args.get("dry_run", False)), max_rows=max_rows)
+            return self._purge_session(
+                sid, dry_run=_as_bool(args.get("dry_run", False)), max_rows=max_rows
+            )
         with self._acquire_checked() as conn:
             with conn.cursor() as cur:
                 # Skill-corpus rows (any id) belong to the skill sync, not the generic tools.
@@ -10240,11 +11953,15 @@ class OracleMemoryProvider(MemoryProvider):
         content = (args.get("content") or "").strip()
         file_path = (args.get("file_path") or args.get("path") or "").strip()
         if file_path and self._user_scoped():
-            return tool_error("oracle_chunk reads no file in a user-scoped session; pass the text as content")
+            return tool_error(
+                "oracle_chunk reads no file in a user-scoped session; pass the text as content"
+            )
         if not content and not file_path:
             return tool_error("Missing required parameter: content or file_path")
         try:
-            max_words, overlap = _chunk_params(args.get("max_words"), args.get("overlap"))
+            max_words, overlap = _chunk_params(
+                args.get("max_words"), args.get("overlap")
+            )
         except ValueError as ve:
             return tool_error(str(ve))
         if file_path:
@@ -10295,19 +12012,30 @@ class OracleMemoryProvider(MemoryProvider):
                                         header_parts.append(f"Summary: {summary}")
                                     _add_turn("", "\n\n".join(header_parts), title)
 
-                                if "conversations" in item and isinstance(item["conversations"], list):
+                                if "conversations" in item and isinstance(
+                                    item["conversations"], list
+                                ):
                                     for sub in item["conversations"]:
                                         if isinstance(sub, dict):
                                             val = _extract_turn_text(sub)
-                                            sender = sub.get("from") or sub.get("role") or ""
+                                            sender = (
+                                                sub.get("from") or sub.get("role") or ""
+                                            )
                                             _add_turn(sender, val, title)
                                         elif isinstance(sub, str) and sub.strip():
                                             _add_turn("", sub.strip(), title)
-                                elif "chat_messages" in item and isinstance(item["chat_messages"], list):
+                                elif "chat_messages" in item and isinstance(
+                                    item["chat_messages"], list
+                                ):
                                     for sub in item["chat_messages"]:
                                         if isinstance(sub, dict):
                                             val = _extract_turn_text(sub)
-                                            sender = sub.get("sender") or sub.get("from") or sub.get("role") or ""
+                                            sender = (
+                                                sub.get("sender")
+                                                or sub.get("from")
+                                                or sub.get("role")
+                                                or ""
+                                            )
                                             _add_turn(sender, val, title)
                                         elif isinstance(sub, str) and sub.strip():
                                             _add_turn("", sub.strip(), title)
@@ -10321,7 +12049,9 @@ class OracleMemoryProvider(MemoryProvider):
                     structured_turns = []
 
                 if structured_turns and not content:
-                    ids = self._chunk_and_store("", max_words, overlap, turns=structured_turns)
+                    ids = self._chunk_and_store(
+                        "", max_words, overlap, turns=structured_turns
+                    )
                     out = {"result": "chunked", "count": len(ids), "memory_ids": ids}
                     note = _chunk_window_note(ids)
                     if note:
@@ -10358,7 +12088,9 @@ class OracleMemoryProvider(MemoryProvider):
             # ('~/x' -> '/', i.e. a walk of the whole filesystem).
             txt = raw_dirs.strip()
             try:
-                raw_dirs = json.loads(txt) if txt.startswith("[") else ([txt] if txt else [])
+                raw_dirs = (
+                    json.loads(txt) if txt.startswith("[") else ([txt] if txt else [])
+                )
             except ValueError:
                 return tool_error("dirs: invalid JSON array")
         dirs: list[str | Path] | None = None
@@ -10372,7 +12104,9 @@ class OracleMemoryProvider(MemoryProvider):
                 dp = Path(os.path.expanduser(os.path.expandvars(str(d)))).resolve()
                 # Refuse broad roots: "/", $HOME and any ancestor of it, system/credential dirs.
                 if _is_broad_scan_root(dp):
-                    return tool_error(f"refusing to scan {d}: pass a specific skills directory")
+                    return tool_error(
+                        f"refusing to scan {d}: pass a specific skills directory"
+                    )
                 if not dp.is_dir():
                     return tool_error(f"not a directory: {d}")
                 dirs.append(dp)
@@ -10387,8 +12121,13 @@ class OracleMemoryProvider(MemoryProvider):
         if not 1 <= prune_limit <= 500:
             return tool_error("prune_limit must be between 1 and 500")
         res = self.sync_skills(
-            mode=mode, force=force, dirs=dirs, batch_size=batch_size,
-            prune=prune, prune_limit=prune_limit, dry_run=dry_run,
+            mode=mode,
+            force=force,
+            dirs=dirs,
+            batch_size=batch_size,
+            prune=prune,
+            prune_limit=prune_limit,
+            dry_run=dry_run,
             replace_foreign=_as_bool(args.get("replace_foreign", False)),
         )
         return json.dumps(res)
@@ -10414,7 +12153,9 @@ class OracleMemoryProvider(MemoryProvider):
                     variant = None
             return self._load_skill_fetch(skill, path=path, variant=variant, host=host)
         else:
-            return tool_error(f"Invalid action '{action}' for oracle_load_skill. Expected 'fetch', 'list' or 'search'.")
+            return tool_error(
+                f"Invalid action '{action}' for oracle_load_skill. Expected 'fetch', 'list' or 'search'."
+            )
 
     def _purge_session(self, sid: str, *, dry_run: bool, max_rows: int) -> str:
         """oracle_delete(session_id=...): delete the non-skill rows of one
@@ -10437,20 +12178,29 @@ class OracleMemoryProvider(MemoryProvider):
 
         with self._acquire_checked() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {self._table} WHERE {where}", binds)  # nosec B608
+                cur.execute(
+                    f"SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {self._table} WHERE {where}",
+                    binds,
+                )  # nosec B608
                 row = cur.fetchone()
                 count = int(row[0]) if row else 0
                 if dry_run:
-                    return json.dumps({"result": "dry_run", "session_id": sid, "would_delete": count})
+                    return json.dumps(
+                        {"result": "dry_run", "session_id": sid, "would_delete": count}
+                    )
                 if count > max_rows:
                     return too_many(count)
-                cur.execute(f"DELETE /*+ NO_PARALLEL */ FROM {self._table} WHERE {where}", binds)  # nosec B608
+                cur.execute(
+                    f"DELETE /*+ NO_PARALLEL */ FROM {self._table} WHERE {where}", binds
+                )  # nosec B608
                 n = cur.rowcount
                 if n > max_rows:  # rows were added after the count
                     conn.rollback()
                     return too_many(n)
                 conn.commit()
-        return json.dumps({"result": "thread_deleted", "session_id": sid, "deleted_count": n})
+        return json.dumps(
+            {"result": "thread_deleted", "session_id": sid, "deleted_count": n}
+        )
 
     def _chunk_text(self, text: str, max_words: int, overlap: int) -> list:
         """Split one text unit into chunks (UTL_TO_CHUNKS in-DB, local fallback)."""
@@ -10563,32 +12313,38 @@ class OracleMemoryProvider(MemoryProvider):
                 mid = f"chk_{uuid.uuid4().hex[:16]}"
                 if len(ch) > _EMBED_TEXT_CHARS:
                     over_window += 1
-                    longest_uncovered = max(longest_uncovered, len(ch) - _EMBED_TEXT_CHARS)
-                rows.append({
-                    "memory_id": mid,
-                    "session_id": self._session_id,
-                    "role": "chunk",
-                    "content": ch,
-                    "target": "memory",
-                    "metadata": {
-                        "kind": "chunk",
-                        "host": chunk_host,
-                        "index": t_index,
+                    longest_uncovered = max(
+                        longest_uncovered, len(ch) - _EMBED_TEXT_CHARS
+                    )
+                rows.append(
+                    {
+                        "memory_id": mid,
+                        "session_id": self._session_id,
+                        "role": "chunk",
+                        "content": ch,
+                        "target": "memory",
+                        "metadata": {
+                            "kind": "chunk",
+                            "host": chunk_host,
+                            "index": t_index,
+                            "chunk_index": c_index,
+                            "turn_id": turn_id,
+                            "conv_ref": conv_ref,
+                            "sender": sender or None,
+                        },
+                        "turn_index": t_index,
                         "chunk_index": c_index,
                         "turn_id": turn_id,
                         "conv_ref": conv_ref,
-                        "sender": sender or None,
-                    },
-                    "turn_index": t_index,
-                    "chunk_index": c_index,
-                    "turn_id": turn_id,
-                    "conv_ref": conv_ref,
-                })
+                    }
+                )
                 ids.append(mid)
 
         if rows:
             self._insert_many(rows)
-        return _ChunkIds(ids, over_window=over_window, longest_uncovered=longest_uncovered)
+        return _ChunkIds(
+            ids, over_window=over_window, longest_uncovered=longest_uncovered
+        )
 
     def sync_skills(
         self,
@@ -10607,12 +12363,22 @@ class OracleMemoryProvider(MemoryProvider):
         host's copies stored from SKILL.md files outside the profile's roots."""
         if not self._pool:
             raise RuntimeError(
-                self._init_error or self.unavailable_reason() or "Oracle memory pool not initialized"
+                self._init_error
+                or self.unavailable_reason()
+                or "Oracle memory pool not initialized"
             )
         sync = _sync_skills_module()
         return sync.sync_skills_library(
-            provider=self, mode=mode, force=force, dirs=dirs, dry_run=dry_run, batch_size=batch_size,
-            prune=prune, prune_limit=prune_limit, replace_foreign=replace_foreign, host_tag=get_host_id(),
+            provider=self,
+            mode=mode,
+            force=force,
+            dirs=dirs,
+            dry_run=dry_run,
+            batch_size=batch_size,
+            prune=prune,
+            prune_limit=prune_limit,
+            replace_foreign=replace_foreign,
+            host_tag=get_host_id(),
         )
 
     def shutdown(self) -> None:
@@ -10692,7 +12458,11 @@ class OracleMemoryProvider(MemoryProvider):
                 len(busy),
             )
             pool = self._pool
-            _spawn_thread(self._finish_shutdown_when_idle, args=(busy, pool), name="oracle-shutdown-finish").start()
+            _spawn_thread(
+                self._finish_shutdown_when_idle,
+                args=(busy, pool),
+                name="oracle-shutdown-finish",
+            ).start()
             return
         with self._pool_lock:
             pool, self._pool = self._pool, None
@@ -10740,11 +12510,16 @@ class OracleMemoryProvider(MemoryProvider):
             if mirror is not None:
                 logger.warning(
                     "oracle memory mirror dropped: %s; kind=builtin action=%s target=%s memory_id=%s session=%s",
-                    "writer never started", mirror.get("action"), mirror.get("target"),
-                    (mirror.get("insert") or {}).get("memory_id") or "-", mirror.get("session_id") or "-",
+                    "writer never started",
+                    mirror.get("action"),
+                    mirror.get("target"),
+                    (mirror.get("insert") or {}).get("memory_id") or "-",
+                    mirror.get("session_id") or "-",
                 )
             else:
-                kind = (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                kind = (
+                    (item.get("metadata") or {}).get("kind") or item.get("role") or "?"
+                )
                 # #131: keep the leftover row through the path a dropped row uses,
                 # within the shutdown keep budget; the report says whether it was.
                 # _keep_row never raises on its own; if it ever did, the row falls
@@ -10755,19 +12530,30 @@ class OracleMemoryProvider(MemoryProvider):
                         kept = self._keep_row(item, "dropped", "writer never started")
                     except Exception as e:
                         logger.debug(
-                            "oracle write backlog: keeping a leftover row failed: %s", type(e).__name__,
+                            "oracle write backlog: keeping a leftover row failed: %s",
+                            type(e).__name__,
                         )
                 logger.warning(
                     "oracle background insert dropped: %s; kind=%s memory_id=%s session=%s kept=%s",
-                    "writer never started", kind, item.get("memory_id"), item.get("session_id") or "-", kept,
+                    "writer never started",
+                    kind,
+                    item.get("memory_id"),
+                    item.get("session_id") or "-",
+                    kept,
                 )
             self._record_drop("background")
 
-    def _finish_shutdown_when_idle(self, threads: list[threading.Thread], pool: Any) -> None:
+    def _finish_shutdown_when_idle(
+        self, threads: list[threading.Thread], pool: Any
+    ) -> None:
         """Deferred end of a busy shutdown(): wait for the busy workers (bounded
         by the longest call budget), then close the pool unless initialize()
         re-armed this provider with it in the meantime."""
-        budget = max(_SEARCH_TIMEOUT_SECS, _ingest_timeout_secs()) + _pool_wait_timeout_ms() / 1000.0 + 30.0
+        budget = (
+            max(_SEARCH_TIMEOUT_SECS, _ingest_timeout_secs())
+            + _pool_wait_timeout_ms() / 1000.0
+            + 30.0
+        )
         deadline = time.monotonic() + budget
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -10776,7 +12562,9 @@ class OracleMemoryProvider(MemoryProvider):
         if any(t.is_alive() for t in threads):
             # Still holding a connection past every call budget: never close
             # the pool under it; process exit releases it.
-            logger.warning("oracle shutdown: worker still busy after %.0fs; pool left open", budget)
+            logger.warning(
+                "oracle shutdown: worker still busy after %.0fs; pool left open", budget
+            )
             return
         with self._pool_lock:
             if not self._write_stop.is_set() or pool is None or self._pool is not pool:
@@ -10859,7 +12647,9 @@ def register(ctx) -> None:
                     schema=schema,
                     handler=_make_registry_tool_handler(name),
                     check_fn=(
-                        _registry_sync_tool_check_fn if name == "oracle_sync_skills" else _registry_tool_check_fn
+                        _registry_sync_tool_check_fn
+                        if name == "oracle_sync_skills"
+                        else _registry_tool_check_fn
                     ),
                     description="Oracle 26ai memory tool (oracle toolset, independent of the 'memory' toolset).",
                 )
@@ -10872,7 +12662,9 @@ def register(ctx) -> None:
             logger.warning(
                 "Oracle memory: %d of %d registry tools failed to register (%s); those "
                 "oracle_* tools stay unavailable until the next process start (#38)",
-                len(failed), len(TOOL_SCHEMAS), ", ".join(failed),
+                len(failed),
+                len(TOOL_SCHEMAS),
+                ", ".join(failed),
             )
     if hasattr(ctx, "register_skill"):
         try:
@@ -10886,7 +12678,9 @@ def register(ctx) -> None:
         except Exception as exc:
             logger.debug("Failed to register oracle-import skill: %s", exc)
         try:
-            skill_path = Path(__file__).parent / "skills" / "oracle-skill-corpus" / "SKILL.md"
+            skill_path = (
+                Path(__file__).parent / "skills" / "oracle-skill-corpus" / "SKILL.md"
+            )
             if skill_path.exists():
                 ctx.register_skill(
                     "oracle-skill-corpus",
@@ -10896,7 +12690,9 @@ def register(ctx) -> None:
         except Exception as exc:
             logger.debug("Failed to register oracle-skill-corpus skill: %s", exc)
         try:
-            skill_path = Path(__file__).parent / "skills" / "oracle-write-audit" / "SKILL.md"
+            skill_path = (
+                Path(__file__).parent / "skills" / "oracle-write-audit" / "SKILL.md"
+            )
             if skill_path.exists():
                 ctx.register_skill(
                     "oracle-write-audit",

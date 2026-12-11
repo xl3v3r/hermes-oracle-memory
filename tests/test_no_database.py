@@ -15,8 +15,12 @@ import __init__ as oracle_plugin  # noqa: E402
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 LEAKED = {
-    "OCI_DB_USER": "LIVE_USER", "OCI_DB_PASSWORD": "live-password", "OCI_DB_DSN": "live.example.com:1522/prod",
-    "OCI_WALLET_LOCATION": "/live/wallet", "OCI_WALLET_PASSWORD": "wp", "TNS_ADMIN": "/live/tns",
+    "OCI_DB_USER": "LIVE_USER",
+    "OCI_DB_PASSWORD": "live-password",
+    "OCI_DB_DSN": "live.example.com:1522/prod",
+    "OCI_WALLET_LOCATION": "/live/wallet",
+    "OCI_WALLET_PASSWORD": "wp",
+    "TNS_ADMIN": "/live/tns",
 }
 PROBE = (
     "import os, sys, tests.conftest, oracledb\n"
@@ -35,24 +39,41 @@ PROBE = (
 def _probe(extra_env):
     # Only LEAKED and *extra_env* reach the child: the caller's own database
     # and cloud settings (and its live-run switch) are not handed on (#51).
-    env = {k: v for k, v in os.environ.items()
-           if k != "HERMES_ORACLE_LIVE_TESTS" and not k.startswith("OCI_") and k != "TNS_ADMIN"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "HERMES_ORACLE_LIVE_TESTS"
+        and not k.startswith("OCI_")
+        and k != "TNS_ADMIN"
+    }
     env.update(LEAKED)
     env.update(extra_env)
-    proc = subprocess.run([sys.executable, "-c", PROBE], cwd=str(CHECKOUT), env=env,
-                          capture_output=True, text=True, timeout=120, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-c", PROBE],
+        cwd=str(CHECKOUT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
     assert proc.returncode == 0, proc.stderr
     kept, how = proc.stdout.strip().split("|")
     return [k for k in kept.split(",") if k], how
 
 
 class TestNoDatabaseInUnitTests(unittest.TestCase):
-    @unittest.skipIf(os.environ.get("HERMES_ORACLE_LIVE_TESTS") == "1", "live run: the driver is not guarded")
+    @unittest.skipIf(
+        os.environ.get("HERMES_ORACLE_LIVE_TESTS") == "1",
+        "live run: the driver is not guarded",
+    )
     def test_driver_connect_functions_refuse(self):
         import oracledb
 
         for fn in ("connect", "create_pool"):
-            with self.assertRaisesRegex(AssertionError, "tried to connect to a database"):
+            with self.assertRaisesRegex(
+                AssertionError, "tried to connect to a database"
+            ):
                 getattr(oracledb, fn)(user="u", password="p", dsn="127.0.0.1:1/none")
 
     @unittest.skipIf(os.environ.get("HERMES_ORACLE_LIVE_TESTS") == "1", "live run")
@@ -61,9 +82,17 @@ class TestNoDatabaseInUnitTests(unittest.TestCase):
         # with a connection.
         from unittest.mock import patch
 
-        settings = {"OCI_DB_USER": "u", "OCI_DB_PASSWORD": "p", "OCI_DB_DSN": "127.0.0.1:1/none"}
+        settings = {
+            "OCI_DB_USER": "u",
+            "OCI_DB_PASSWORD": "p",
+            "OCI_DB_DSN": "127.0.0.1:1/none",
+        }
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: settings.get(k, d)):
+        with patch.object(
+            oracle_plugin,
+            "get_secret",
+            side_effect=lambda k, d=None: settings.get(k, d),
+        ):
             p.initialize("s")
         self.assertIsNone(p._pool)
         self.assertIn("tried to connect to a database", p._init_error)

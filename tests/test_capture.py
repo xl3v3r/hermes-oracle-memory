@@ -15,7 +15,9 @@ import __init__ as oracle_plugin  # noqa: E402
 
 NAME = "HERMES_ORACLE_CAPTURE"
 USER = "what is the schedule of the billing export"
-MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+MESSAGES = [
+    {"role": "user", "content": "a message long enough to be kept as session notes"}
+]
 
 
 def _provider(capture=None):
@@ -24,13 +26,19 @@ def _provider(capture=None):
     p._session_id = "sess-1"
     p._agent_context = "primary"
     if capture is not None:
-        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture))
+        p._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True),
+            capture=frozenset(capture),
+        )
     p._queue_background_insert = MagicMock()
     return p
 
 
 def _roles(p):
-    return [(c.kwargs["role"], (c.kwargs.get("metadata") or {}).get("kind")) for c in p._queue_background_insert.call_args_list]
+    return [
+        (c.kwargs["role"], (c.kwargs.get("metadata") or {}).get("kind"))
+        for c in p._queue_background_insert.call_args_list
+    ]
 
 
 def _all_three(p):
@@ -65,33 +73,60 @@ class TestParse(unittest.TestCase):
     def test_an_unknown_name_captures_less_not_more(self):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
             self.assertEqual(oracle_plugin._parse_capture("turns"), frozenset())
-            self.assertEqual(oracle_plugin._parse_capture("turn, sessions"), frozenset({"turn"}))
+            self.assertEqual(
+                oracle_plugin._parse_capture("turn, sessions"), frozenset({"turn"})
+            )
         self.assertIn(NAME, logs.output[0])
         self.assertIn("turns", logs.output[0])
 
     def test_setting_is_read_per_profile(self):
-        for value, want in ((None, {"turn", "session"}), ("none", set()), ("all", {"turn", "session", "skill_usage"})):
+        for value, want in (
+            (None, {"turn", "session"}),
+            ("none", set()),
+            ("all", {"turn", "session", "skill_usage"}),
+        ):
             env = {} if value is None else {NAME: value}
-            with patch.object(oracle_plugin, "get_secret", return_value=None), patch.dict(os.environ, env):
+            with (
+                patch.object(oracle_plugin, "get_secret", return_value=None),
+                patch.dict(os.environ, env),
+            ):
                 if value is None:
                     os.environ.pop(NAME, None)
-                self.assertEqual(oracle_plugin._read_tuning()["capture"], frozenset(want), value)
-        with patch.object(oracle_plugin, "get_secret", side_effect={NAME: "session"}.get), patch.dict(os.environ, {NAME: "all"}):
-            self.assertEqual(oracle_plugin._read_tuning()["capture"], frozenset({"session"}))
+                self.assertEqual(
+                    oracle_plugin._read_tuning()["capture"], frozenset(want), value
+                )
+        with (
+            patch.object(
+                oracle_plugin, "get_secret", side_effect={NAME: "session"}.get
+            ),
+            patch.dict(os.environ, {NAME: "all"}),
+        ):
+            self.assertEqual(
+                oracle_plugin._read_tuning()["capture"], frozenset({"session"})
+            )
 
 
 class TestWhatIsWritten(unittest.TestCase):
     def test_default_writes_turn_and_session_rows_only(self):
-        self.assertEqual(_all_three(_provider({"turn", "session"})), [("turn", "turn"), ("session", "session_end")])
-        self.assertEqual(oracle_plugin._parse_capture(""), frozenset({"turn", "session"}))
+        self.assertEqual(
+            _all_three(_provider({"turn", "session"})),
+            [("turn", "turn"), ("session", "session_end")],
+        )
+        self.assertEqual(
+            oracle_plugin._parse_capture(""), frozenset({"turn", "session"})
+        )
 
     def test_nothing(self):
         self.assertEqual(_all_three(_provider(())), [])
 
     def test_each_kind_alone(self):
         self.assertEqual(_all_three(_provider({"turn"})), [("turn", "turn")])
-        self.assertEqual(_all_three(_provider({"session"})), [("session", "session_end")])
-        self.assertEqual(_all_three(_provider({"skill_usage"})), [("fact", "skill_usage")])
+        self.assertEqual(
+            _all_three(_provider({"session"})), [("session", "session_end")]
+        )
+        self.assertEqual(
+            _all_three(_provider({"skill_usage"})), [("fact", "skill_usage")]
+        )
 
     def test_all(self):
         self.assertEqual(
@@ -106,9 +141,13 @@ class TestWhatIsWritten(unittest.TestCase):
 
     def test_a_skill_event_without_a_usage_row_still_empties_the_names_cache(self):
         p = _provider(())
-        with patch.object(oracle_plugin, "_LOCAL_SKILLS_CACHE", {"x": (0.0, frozenset())}) as cache:
+        with patch.object(
+            oracle_plugin, "_LOCAL_SKILLS_CACHE", {"x": (0.0, frozenset())}
+        ) as cache:
             p._on_skill_lifecycle_impl(action="used", skill_name="pdf")
-            self.assertEqual(cache, {})  # a skill event still empties the local-names cache
+            self.assertEqual(
+                cache, {}
+            )  # a skill event still empties the local-names cache
         p._queue_background_insert.assert_not_called()
 
     def test_explicit_writes_do_not_depend_on_the_setting(self):

@@ -19,7 +19,9 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 _CHECKOUT_IN_TMP = CHECKOUT.is_relative_to(Path(tempfile.gettempdir()).resolve())
 
 
-@unittest.skipIf(_CHECKOUT_IN_TMP, "the checkout lies in the temp dir, so it is no outside target")
+@unittest.skipIf(
+    _CHECKOUT_IN_TMP, "the checkout lies in the temp dir, so it is no outside target"
+)
 class TestRuntimeLinkGuard(unittest.TestCase):
     def test_guard_installed(self):
         self.assertTrue(getattr(os.symlink, "_hom_link_guard", False))
@@ -80,7 +82,9 @@ class TestRuntimeLinkGuard(unittest.TestCase):
         except (ImportError, KeyError):
             self.skipTest("no passwd entry")
         with tempfile.TemporaryDirectory() as td:
-            with unittest.mock.patch("tempfile.gettempdir", return_value=os.path.dirname(real_home) or "/"):
+            with unittest.mock.patch(
+                "tempfile.gettempdir", return_value=os.path.dirname(real_home) or "/"
+            ):
                 with self.assertRaisesRegex(AssertionError, "contains the home"):
                     guard.check_link_paths(os.path.join(td, "t"), os.path.join(td, "l"))
 
@@ -95,7 +99,9 @@ class TestRuntimeLinkGuard(unittest.TestCase):
             for tmp in (hermes, os.path.join(hermes, "plugins", "oracle")):
                 with unittest.mock.patch("tempfile.gettempdir", return_value=tmp):
                     with self.assertRaisesRegex(AssertionError, "plugin"):
-                        guard.check_link_paths(os.path.join(td, "t"), os.path.join(td, "l"))
+                        guard.check_link_paths(
+                            os.path.join(td, "t"), os.path.join(td, "l")
+                        )
 
     def test_plugin_dir_compared_after_resolving_links(self):
         from tests.test_skill_ownership import _link_in_tmp
@@ -106,8 +112,12 @@ class TestRuntimeLinkGuard(unittest.TestCase):
             (home / ".hermes").mkdir(parents=True)
             (root / "elsewhere").mkdir()
             _link_in_tmp(home / ".hermes" / "plugins", root / "elsewhere")
-            with unittest.mock.patch.object(guard, "_real_home", return_value=home), \
-                    unittest.mock.patch("tempfile.gettempdir", return_value=str(root / "elsewhere" / "x")):
+            with (
+                unittest.mock.patch.object(guard, "_real_home", return_value=home),
+                unittest.mock.patch(
+                    "tempfile.gettempdir", return_value=str(root / "elsewhere" / "x")
+                ),
+            ):
                 with self.assertRaisesRegex(AssertionError, "plugin"):
                     guard.check_link_paths(str(root / "t"), str(root / "l"))
 
@@ -115,8 +125,12 @@ class TestRuntimeLinkGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             hh = root / "hh"
-            with unittest.mock.patch.dict(os.environ, {"HERMES_HOME": str(hh)}), \
-                    unittest.mock.patch("tempfile.gettempdir", return_value=str(hh / "plugins" / "x")):
+            with (
+                unittest.mock.patch.dict(os.environ, {"HERMES_HOME": str(hh)}),
+                unittest.mock.patch(
+                    "tempfile.gettempdir", return_value=str(hh / "plugins" / "x")
+                ),
+            ):
                 with self.assertRaisesRegex(AssertionError, "plugin"):
                     guard.check_link_paths(str(root / "t"), str(root / "l"))
 
@@ -126,13 +140,19 @@ class TestRuntimeLinkGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / "hh" / "plugins").mkdir(parents=True)
-            with unittest.mock.patch.dict(os.environ, {"HERMES_HOME": str(root / "hh")}):
-                guard.check_link_paths(str(root / "t"), str(root / "hh" / "plugins" / "l"))
+            with unittest.mock.patch.dict(
+                os.environ, {"HERMES_HOME": str(root / "hh")}
+            ):
+                guard.check_link_paths(
+                    str(root / "t"), str(root / "hh" / "plugins" / "l")
+                )
 
     def test_pathlib_accessor_guarded_when_present(self):
         import pathlib
 
-        acc = getattr(pathlib, "_normal_accessor", None)  # Python 3.10 keeps its own os.symlink / os.link
+        acc = getattr(
+            pathlib, "_normal_accessor", None
+        )  # Python 3.10 keeps its own os.symlink / os.link
         if acc is None:
             self.skipTest("pathlib calls os.symlink / os.link directly")
         self.assertTrue(getattr(acc.symlink, "_hom_link_guard", False))
@@ -157,8 +177,12 @@ class TestInheritedHermesHome(unittest.TestCase):
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
-            cwd=str(CHECKOUT), env=dict(os.environ, HERMES_HOME=hermes_home),
-            capture_output=True, text=True, timeout=120, check=False,
+            cwd=str(CHECKOUT),
+            env=dict(os.environ, HERMES_HOME=hermes_home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.splitlines()[:2]
@@ -186,8 +210,12 @@ class TestInheritedHermesHome(unittest.TestCase):
             )
             proc = subprocess.run(
                 [sys.executable, "-c", code, td],
-                cwd=str(CHECKOUT), env=dict(os.environ, HERMES_HOME=td),
-                capture_output=True, text=True, timeout=120, check=False,
+                cwd=str(CHECKOUT),
+                env=dict(os.environ, HERMES_HOME=td),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), "True True")
@@ -200,17 +228,31 @@ class TestInheritedHermesHome(unittest.TestCase):
             root = Path(td).resolve()
             hh = root / "srv" / "hermes"
             (hh / "plugins").mkdir(parents=True)
-            with unittest.mock.patch.object(guard, "_INHERITED_HERMES_HOME", str(hh), create=True), \
-                    unittest.mock.patch("tempfile.gettempdir", return_value=str(root / "srv")):
+            with (
+                unittest.mock.patch.object(
+                    guard, "_INHERITED_HERMES_HOME", str(hh), create=True
+                ),
+                unittest.mock.patch(
+                    "tempfile.gettempdir", return_value=str(root / "srv")
+                ),
+            ):
                 with self.assertRaisesRegex(AssertionError, "plugin"):
-                    guard.check_link_paths(str(root / "srv" / "t"), str(root / "srv" / "l"))
+                    guard.check_link_paths(
+                        str(root / "srv" / "t"), str(root / "srv" / "l")
+                    )
 
     def test_temp_dir_inside_inherited_plugin_dir_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             hh = root / "hh"
-            with unittest.mock.patch.object(guard, "_INHERITED_HERMES_HOME", str(hh), create=True), \
-                    unittest.mock.patch("tempfile.gettempdir", return_value=str(hh / "plugins" / "x")):
+            with (
+                unittest.mock.patch.object(
+                    guard, "_INHERITED_HERMES_HOME", str(hh), create=True
+                ),
+                unittest.mock.patch(
+                    "tempfile.gettempdir", return_value=str(hh / "plugins" / "x")
+                ),
+            ):
                 with self.assertRaisesRegex(AssertionError, "plugin"):
                     guard.check_link_paths(str(root / "t"), str(root / "l"))
 
@@ -219,8 +261,14 @@ class TestInheritedHermesHome(unittest.TestCase):
             root = Path(td).resolve()
             (root / "hh" / "plugins").mkdir(parents=True)
             (root / "tmp").mkdir()
-            with unittest.mock.patch.object(guard, "_INHERITED_HERMES_HOME", str(root / "hh"), create=True), \
-                    unittest.mock.patch("tempfile.gettempdir", return_value=str(root / "tmp")):
+            with (
+                unittest.mock.patch.object(
+                    guard, "_INHERITED_HERMES_HOME", str(root / "hh"), create=True
+                ),
+                unittest.mock.patch(
+                    "tempfile.gettempdir", return_value=str(root / "tmp")
+                ),
+            ):
                 guard.check_link_paths(str(root / "tmp" / "t"), str(root / "tmp" / "l"))
 
     def test_docstring_names_the_hermes_home_check(self):

@@ -37,7 +37,9 @@ from scripts import sync_skills as ss  # noqa: E402
 Provider = oracle_plugin.OracleMemoryProvider
 IDENTITY_VARS = ("HERMES_HOST_ID", "HOSTNAME", "HERMES_HOME")
 USER = "what is the schedule of the billing export"
-MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+MESSAGES = [
+    {"role": "user", "content": "a message long enough to be kept as session notes"}
+]
 LIMIT = oracle_plugin._BACKFILL_STARTUP_LIMIT
 
 HOST_TAG = "JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host')"
@@ -52,7 +54,11 @@ SCAN_SQL = (
     + SCAN_TAIL
 )
 # The statement before #69: two conditions, both with the profile's own id.
-OLD_SCAN_SQL = SCAN_HEAD + f"(memory_id LIKE :skill_pfx ESCAPE '\\' OR {HOST_TAG} = :host)" + SCAN_TAIL
+OLD_SCAN_SQL = (
+    SCAN_HEAD
+    + f"(memory_id LIKE :skill_pfx ESCAPE '\\' OR {HOST_TAG} = :host)"
+    + SCAN_TAIL
+)
 
 
 def _provider():
@@ -85,9 +91,11 @@ def _identity(hostname="TestBox.example.net", profile=None, explicit=None):
             env["HERMES_HOME"] = str(home)
         if explicit:
             env["HERMES_HOST_ID"] = explicit
-        with patch.dict(os.environ, env, clear=True), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch("pathlib.Path.home", return_value=root):
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch("pathlib.Path.home", return_value=root),
+        ):
             yield
 
 
@@ -114,13 +122,17 @@ def _mirror_row(p, text="likes tea"):
 def _skill_row(host):
     """The row a skill is stored as under *host*; no host is the host-less
     legacy corpus."""
-    return ss.format_skill_payload(ss.SkillInfo(name="pdf", description="Reads PDF files"), "meta", host)[0]
+    return ss.format_skill_payload(
+        ss.SkillInfo(name="pdf", description="Reads PDF files"), "meta", host
+    )[0]
 
 
 def _capture_rows(p):
     """The three rows the provider writes on its own (#28), unembedded."""
-    p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True),
-                     capture=frozenset({"turn", "session", "skill_usage"}))
+    p._tuning = dict(
+        oracle_plugin._read_tuning(use_module_values=True),
+        capture=frozenset({"turn", "session", "skill_usage"}),
+    )
     with patch.object(p, "_queue_background_insert") as queued:
         p.sync_turn(USER, "it runs nightly")
         p.on_session_end(MESSAGES)
@@ -154,16 +166,25 @@ def _claims(sql, binds, row):
     host = (row.get("metadata") or {}).get("host")
 
     def holds(condition):
-        like = re.fullmatch(r"memory_id LIKE (?::(\w+)|'([^']*)') ESCAPE '\\'", condition)
+        like = re.fullmatch(
+            r"memory_id LIKE (?::(\w+)|'([^']*)') ESCAPE '\\'", condition
+        )
         if like:
-            return _like(binds[like.group(1)] if like.group(1) else like.group(2), row["memory_id"])
+            return _like(
+                binds[like.group(1)] if like.group(1) else like.group(2),
+                row["memory_id"],
+            )
         tag = re.fullmatch(r"HOST_TAG = :(\w+)", condition)
         if tag:
-            return host is not None and host == binds[tag.group(1)]  # NULL equals nothing
+            return (
+                host is not None and host == binds[tag.group(1)]
+            )  # NULL equals nothing
         raise AssertionError(f"unknown condition in the scan statement: {condition}")
 
     alternatives = where.group(1).replace(HOST_TAG, "HOST_TAG").split(" OR ")
-    return any(all(holds(c) for c in alt.strip("()").split(" AND ")) for alt in alternatives)
+    return any(
+        all(holds(c) for c in alt.strip("()").split(" AND ")) for alt in alternatives
+    )
 
 
 class TestStatementAndBinds(unittest.TestCase):
@@ -183,9 +204,15 @@ class TestStatementAndBinds(unittest.TestCase):
             binds = _scan_binds(p, cur)
             mirror = _mirror_row(p)
             self.assertEqual(oracle_plugin.get_host_id(), "testbox-work")
-        self.assertEqual(binds, {
-            "n": LIMIT, "skill_pfx": "skill:testbox-work:%", "host": "testbox-work", "bare_host": "testbox",
-        })
+        self.assertEqual(
+            binds,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:testbox-work:%",
+                "host": "testbox-work",
+                "bare_host": "testbox",
+            },
+        )
         # The bare id the scan asks for is the id the profile's mirror rows carry.
         self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
@@ -194,25 +221,53 @@ class TestStatementAndBinds(unittest.TestCase):
         with _identity():
             binds = _scan_binds(p, cur)
             mirror = _mirror_row(p)
-        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:testbox:%", "host": "testbox", "bare_host": "testbox"})
+        self.assertEqual(
+            binds,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:testbox:%",
+                "host": "testbox",
+                "bare_host": "testbox",
+            },
+        )
         self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
-    def test_explicit_host_id_is_bound_verbatim_for_all_three_under_a_named_profile(self):
+    def test_explicit_host_id_is_bound_verbatim_for_all_three_under_a_named_profile(
+        self,
+    ):
         p, _, cur = _provider()
         with _identity(hostname="Other", profile="work", explicit="Box-1"):
             binds = _scan_binds(p, cur)
             mirror = _mirror_row(p)
-        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:Box-1:%", "host": "Box-1", "bare_host": "Box-1"})
+        self.assertEqual(
+            binds,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:Box-1:%",
+                "host": "Box-1",
+                "bare_host": "Box-1",
+            },
+        )
         self.assertEqual(binds["bare_host"], mirror["metadata"]["host"])
 
     def test_ids_handed_in_are_bound_as_given(self):
         # The start-up scan hands in both ids, resolved where it was
         # scheduled; neither is resolved again.
         p, _, cur = _provider()
-        with patch.object(oracle_plugin, "get_host_id") as profile_id, \
-                patch.object(oracle_plugin, "_bare_host_id") as bare_id:
+        with (
+            patch.object(oracle_plugin, "get_host_id") as profile_id,
+            patch.object(oracle_plugin, "_bare_host_id") as bare_id,
+        ):
             binds = _scan_binds(p, cur, host_id="hosta-work", bare_host_id="hosta")
-        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:hosta-work:%", "host": "hosta-work", "bare_host": "hosta"})
+        self.assertEqual(
+            binds,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:hosta-work:%",
+                "host": "hosta-work",
+                "bare_host": "hosta",
+            },
+        )
         profile_id.assert_not_called()
         bare_id.assert_not_called()
 
@@ -220,21 +275,45 @@ class TestStatementAndBinds(unittest.TestCase):
         # One id says nothing about the other: a caller that names only the
         # profile's id does not get it as the bare id, and the other way round.
         p, _, cur = _provider()
-        with patch.object(oracle_plugin, "get_host_id", return_value="hostb-dev"), \
-                patch.object(oracle_plugin, "_bare_host_id", return_value="hostb"):
+        with (
+            patch.object(oracle_plugin, "get_host_id", return_value="hostb-dev"),
+            patch.object(oracle_plugin, "_bare_host_id", return_value="hostb"),
+        ):
             only_profile = _scan_binds(p, cur, host_id="hosta-work")
             only_bare = _scan_binds(p, cur, bare_host_id="hosta")
         self.assertEqual(
-            only_profile, {"n": LIMIT, "skill_pfx": "skill:hosta-work:%", "host": "hosta-work", "bare_host": "hostb"})
+            only_profile,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:hosta-work:%",
+                "host": "hosta-work",
+                "bare_host": "hostb",
+            },
+        )
         self.assertEqual(
-            only_bare, {"n": LIMIT, "skill_pfx": "skill:hostb-dev:%", "host": "hostb-dev", "bare_host": "hosta"})
+            only_bare,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:hostb-dev:%",
+                "host": "hostb-dev",
+                "bare_host": "hosta",
+            },
+        )
 
     def test_wildcards_are_escaped_in_the_prefix_and_left_alone_in_the_tags(self):
         # The prefix is a LIKE pattern, the tags are equalities: an explicit
         # HERMES_HOST_ID is used verbatim, so only the pattern needs escaping.
         p, _, cur = _provider()
         binds = _scan_binds(p, cur, host_id="Box%1_a", bare_host_id="Box%1_a")
-        self.assertEqual(binds, {"n": LIMIT, "skill_pfx": "skill:Box\\%1\\_a:%", "host": "Box%1_a", "bare_host": "Box%1_a"})
+        self.assertEqual(
+            binds,
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:Box\\%1\\_a:%",
+                "host": "Box%1_a",
+                "bare_host": "Box%1_a",
+            },
+        )
 
     def test_the_mirror_condition_names_the_prefix_mirror_ids_are_built_with(self):
         # on_memory_write builds the id, _delete_memory_mirror finds mirrors
@@ -246,9 +325,14 @@ class TestStatementAndBinds(unittest.TestCase):
         self.assertRegex(mirror["memory_id"], r"\Amd_[0-9a-f]{16}\Z")
         self.assertIn("memory_id LIKE 'md\\_%' ESCAPE '\\'", sql)
         self.assertTrue(_like("md\\_%", mirror["memory_id"]))
-        self.assertFalse(_like("md\\_%", "mdx" + mirror["memory_id"][3:]))  # the underscore is literal
+        self.assertFalse(
+            _like("md\\_%", "mdx" + mirror["memory_id"][3:])
+        )  # the underscore is literal
         p._delete_memory_mirror("memory", "likes tea", host="testbox")
-        self.assertIn("memory_id LIKE 'md\\_%' ESCAPE '\\'", " ".join(cur.execute.call_args[0][0].split()))
+        self.assertIn(
+            "memory_id LIKE 'md\\_%' ESCAPE '\\'",
+            " ".join(cur.execute.call_args[0][0].split()),
+        )
 
 
 class TestWhichRowsEachProfileClaims(unittest.TestCase):
@@ -279,54 +363,98 @@ class TestWhichRowsEachProfileClaims(unittest.TestCase):
             # row written since carries metadata.host and is claimed by its own
             # host (see tests/test_tool_fact_requeue.py).
             "fact stored by a tool before the host stamp": {
-                "memory_id": "fact_0123456789abcdef", "metadata": {"kind": "tool"}},
+                "memory_id": "fact_0123456789abcdef",
+                "metadata": {"kind": "tool"},
+            },
             "row under a caller-chosen id that begins like a mirror id, before the host stamp": {
-                "memory_id": "md_notes", "metadata": {"kind": "tool", "tags": ["notes"]}},
+                "memory_id": "md_notes",
+                "metadata": {"kind": "tool", "tags": ["notes"]},
+            },
             "row outside the corpus tagged with the bare id": {
-                "memory_id": "fact_aaaaaaaaaaaaaaaa", "metadata": {"host": "testbox"}},
+                "memory_id": "fact_aaaaaaaaaaaaaaaa",
+                "metadata": {"host": "testbox"},
+            },
             "row outside the corpus tagged with the id of work": {
-                "memory_id": "fact_bbbbbbbbbbbbbbbb", "metadata": {"host": "testbox-work"}},
+                "memory_id": "fact_bbbbbbbbbbbbbbbb",
+                "metadata": {"host": "testbox-work"},
+            },
         }
         self.assertEqual(len(capture), 3)
-        rows.update({f"capture row {i} ({c['metadata']['kind']})": c for i, c in enumerate(capture)})
+        rows.update(
+            {
+                f"capture row {i} ({c['metadata']['kind']})": c
+                for i, c in enumerate(capture)
+            }
+        )
         return rows
 
-    def _claimed(self, rows, profile=None, explicit=None, hostname="TestBox.example.net"):
+    def _claimed(
+        self, rows, profile=None, explicit=None, hostname="TestBox.example.net"
+    ):
         """(names claimed by the statement the scan sends, names claimed by
         the statement of before #69 with the binds it had)."""
         p, _, cur = _provider()
         with _identity(hostname=hostname, profile=profile, explicit=explicit):
             sql, binds = _scan(p, cur)
-        old_binds = {"n": binds["n"], "skill_pfx": binds["skill_pfx"], "host": binds["host"]}
+        old_binds = {
+            "n": binds["n"],
+            "skill_pfx": binds["skill_pfx"],
+            "host": binds["host"],
+        }
         return (
             {name for name, row in rows.items() if _claims(sql, binds, row)},
-            {name for name, row in rows.items() if _claims(OLD_SCAN_SQL, old_binds, row)},
+            {
+                name
+                for name, row in rows.items()
+                if _claims(OLD_SCAN_SQL, old_binds, row)
+            },
         )
 
     def test_the_rows_are_what_the_writers_store(self):
         rows = self._rows()
-        self.assertEqual(rows["mirror row written under the profile work"]["metadata"]["host"], "testbox")
-        self.assertEqual(rows["mirror row of another machine"]["metadata"]["host"], "otherbox")
+        self.assertEqual(
+            rows["mirror row written under the profile work"]["metadata"]["host"],
+            "testbox",
+        )
+        self.assertEqual(
+            rows["mirror row of another machine"]["metadata"]["host"], "otherbox"
+        )
         default_skill = rows["skill row of the default profile"]
-        self.assertEqual((default_skill["memory_id"], default_skill["metadata"]["host"]), ("skill:testbox:pdf:c0", "testbox"))
+        self.assertEqual(
+            (default_skill["memory_id"], default_skill["metadata"]["host"]),
+            ("skill:testbox:pdf:c0", "testbox"),
+        )
         work_skill = rows["skill row of the profile work"]
-        self.assertEqual((work_skill["memory_id"], work_skill["metadata"]["host"]), ("skill:testbox-work:pdf:c0", "testbox-work"))
+        self.assertEqual(
+            (work_skill["memory_id"], work_skill["metadata"]["host"]),
+            ("skill:testbox-work:pdf:c0", "testbox-work"),
+        )
         legacy = rows["skill row of the host-less legacy corpus"]
-        self.assertEqual((legacy["memory_id"], "host" in legacy["metadata"]), ("skill:pdf:c0", False))
+        self.assertEqual(
+            (legacy["memory_id"], "host" in legacy["metadata"]), ("skill:pdf:c0", False)
+        )
 
-    def test_a_named_profile_claims_its_skill_rows_and_the_mirror_rows_under_the_bare_id(self):
+    def test_a_named_profile_claims_its_skill_rows_and_the_mirror_rows_under_the_bare_id(
+        self,
+    ):
         new, old = self._claimed(self._rows(), profile="work")
-        self.assertEqual(new, {
-            "mirror row written under the default profile",
-            "mirror row written under the profile work",
-            "skill row of the profile work",
-            "row outside the corpus tagged with the id of work",
-        })
+        self.assertEqual(
+            new,
+            {
+                "mirror row written under the default profile",
+                "mirror row written under the profile work",
+                "skill row of the profile work",
+                "row outside the corpus tagged with the id of work",
+            },
+        )
         # What #69 adds for a named profile: the mirror rows, and only them.
-        self.assertEqual(new - old, {
-            "mirror row written under the default profile",
-            "mirror row written under the profile work",
-        })
+        self.assertEqual(
+            new - old,
+            {
+                "mirror row written under the default profile",
+                "mirror row written under the profile work",
+            },
+        )
         self.assertEqual(old - new, set())
 
     def test_a_named_profile_does_not_claim_the_default_profiles_skill_rows(self):
@@ -338,42 +466,66 @@ class TestWhichRowsEachProfileClaims(unittest.TestCase):
             self.assertNotIn("skill row of the default profile", new)
             self.assertNotIn("row outside the corpus tagged with the bare id", new)
             self.assertIn("mirror row written under the default profile", new)
-        self.assertNotIn("skill row of the profile work", self._claimed(rows, profile="dev")[0])
+        self.assertNotIn(
+            "skill row of the profile work", self._claimed(rows, profile="dev")[0]
+        )
 
     def test_the_default_profile_claims_what_it_claimed(self):
         new, old = self._claimed(self._rows())
         self.assertEqual(new, old)
-        self.assertEqual(new, {
-            "mirror row written under the default profile",
-            "mirror row written under the profile work",
-            "skill row of the default profile",
-            "row outside the corpus tagged with the bare id",
-        })
+        self.assertEqual(
+            new,
+            {
+                "mirror row written under the default profile",
+                "mirror row written under the profile work",
+                "skill row of the default profile",
+                "row outside the corpus tagged with the bare id",
+            },
+        )
 
     def test_an_explicit_host_id_claims_what_it_claimed(self):
         p, _, _ = _provider()
         with _identity(hostname="Other", profile="work", explicit="Box-1"):
             mirror = _mirror_row(p)
-        rows = dict(self._rows(), **{
-            "mirror row under the explicit id": mirror,
-            "skill row under the explicit id": _skill_row("Box-1"),
-            "skill row of the machine's own name": _skill_row("other"),
-        })
-        new, old = self._claimed(rows, hostname="Other", profile="work", explicit="Box-1")
+        rows = dict(
+            self._rows(),
+            **{
+                "mirror row under the explicit id": mirror,
+                "skill row under the explicit id": _skill_row("Box-1"),
+                "skill row of the machine's own name": _skill_row("other"),
+            },
+        )
+        new, old = self._claimed(
+            rows, hostname="Other", profile="work", explicit="Box-1"
+        )
         self.assertEqual(new, old)
-        self.assertEqual(new, {"mirror row under the explicit id", "skill row under the explicit id"})
+        self.assertEqual(
+            new, {"mirror row under the explicit id", "skill row under the explicit id"}
+        )
 
     def test_no_profile_claims_less_than_before(self):
         rows = self._rows()
-        for profile, explicit in ((None, None), ("work", None), ("dev", None), (None, "Box-1"), ("work", "testbox")):
+        for profile, explicit in (
+            (None, None),
+            ("work", None),
+            ("dev", None),
+            (None, "Box-1"),
+            ("work", "testbox"),
+        ):
             with self.subTest(profile=profile, explicit=explicit):
                 new, old = self._claimed(rows, profile=profile, explicit=explicit)
                 self.assertEqual(old - new, set())
 
     def test_rows_without_a_host_tag_are_claimed_by_no_profile(self):
         rows = self._rows()
-        untagged = {name for name, row in rows.items() if "host" not in (row.get("metadata") or {})}
-        self.assertEqual(len(untagged), 7)  # three capture rows, the old mirror, the legacy skill, two pre-stamp tool rows
+        untagged = {
+            name
+            for name, row in rows.items()
+            if "host" not in (row.get("metadata") or {})
+        }
+        self.assertEqual(
+            len(untagged), 7
+        )  # three capture rows, the old mirror, the legacy skill, two pre-stamp tool rows
         for profile, explicit in ((None, None), ("work", None), ("work", "Box-1")):
             with self.subTest(profile=profile, explicit=explicit):
                 new, _ = self._claimed(rows, profile=profile, explicit=explicit)
@@ -393,10 +545,15 @@ class TestCaptureRowsMatchNoCondition(unittest.TestCase):
                 with _identity(profile=profile, explicit=explicit):
                     sql, binds = _scan(p, cur)
                     rows = _capture_rows(p)
-                self.assertEqual(sorted(r["metadata"]["kind"] for r in rows), ["session_end", "skill_usage", "turn"])
+                self.assertEqual(
+                    sorted(r["metadata"]["kind"] for r in rows),
+                    ["session_end", "skill_usage", "turn"],
+                )
                 # The pattern is the literal prefix and one trailing wildcard.
                 prefix = binds["skill_pfx"][:-1]
-                self.assertTrue(prefix.startswith("skill:") and prefix.endswith(":"), prefix)
+                self.assertTrue(
+                    prefix.startswith("skill:") and prefix.endswith(":"), prefix
+                )
                 self.assertNotIn("%", prefix)
                 for row in rows:
                     self.assertFalse(row["embed"], row)
@@ -415,7 +572,9 @@ class TestCaptureRowsMatchNoCondition(unittest.TestCase):
             sql, binds = _scan(p, cur)
             row = _mirror_row(p)
         self.assertTrue(row["memory_id"].startswith("md_"))
-        self.assertEqual(row["metadata"], {"kind": "builtin", "host": binds["bare_host"]})
+        self.assertEqual(
+            row["metadata"], {"kind": "builtin", "host": binds["bare_host"]}
+        )
         self.assertNotIn("embed", row)
         self.assertTrue(_claims(sql, binds, row))
 
@@ -438,16 +597,20 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
 
     def _forget(self):
         with oracle_plugin._BACKFILL_SCANNED_LOCK:
-            for key in [k for k in oracle_plugin._BACKFILL_SCANNED if self.fingerprint in k[0]]:
+            for key in [
+                k for k in oracle_plugin._BACKFILL_SCANNED if self.fingerprint in k[0]
+            ]:
                 oracle_plugin._BACKFILL_SCANNED.discard(key)
 
     def _start(self, scan, host_id, bare_host_id, fingerprint=None):
         """One provider's _start_backfill_scan under the given ids; returns
         once its scan thread, if one was started, has finished."""
         p = _scan_provider(fingerprint or self.fingerprint)
-        with patch.object(oracle_plugin, "get_host_id", return_value=host_id), \
-                patch.object(oracle_plugin, "_bare_host_id", return_value=bare_host_id), \
-                patch.object(p, "_requeue_null_embeddings", scan):
+        with (
+            patch.object(oracle_plugin, "get_host_id", return_value=host_id),
+            patch.object(oracle_plugin, "_bare_host_id", return_value=bare_host_id),
+            patch.object(p, "_requeue_null_embeddings", scan),
+        ):
             p._start_backfill_scan()
             if p._backfill_scan_thread is not None:
                 p._backfill_scan_thread.join(5)
@@ -460,19 +623,25 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
         second = self._start(scan, "testbox-dev", "testbox")
         self.assertIsNotNone(first._backfill_scan_thread)
         self.assertIsNotNone(second._backfill_scan_thread)
-        self.assertEqual([c.kwargs for c in scan.call_args_list], [
-            {"host_id": "testbox-work", "bare_host_id": "testbox"},
-            {"host_id": "testbox-dev", "bare_host_id": "testbox"},
-        ])
+        self.assertEqual(
+            [c.kwargs for c in scan.call_args_list],
+            [
+                {"host_id": "testbox-work", "bare_host_id": "testbox"},
+                {"host_id": "testbox-dev", "bare_host_id": "testbox"},
+            ],
+        )
 
     def test_a_named_profile_after_the_default_profile_gets_its_scan(self):
         scan = MagicMock(return_value=0)
         self._start(scan, "testbox", "testbox")
         self._start(scan, "testbox-work", "testbox")
-        self.assertEqual([c.kwargs for c in scan.call_args_list], [
-            {"host_id": "testbox", "bare_host_id": "testbox"},
-            {"host_id": "testbox-work", "bare_host_id": "testbox"},
-        ])
+        self.assertEqual(
+            [c.kwargs for c in scan.call_args_list],
+            [
+                {"host_id": "testbox", "bare_host_id": "testbox"},
+                {"host_id": "testbox-work", "bare_host_id": "testbox"},
+            ],
+        )
 
     def test_a_second_provider_of_the_same_profile_does_not_scan_again(self):
         scan = MagicMock(return_value=0)
@@ -485,9 +654,11 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
     def test_the_same_provider_does_not_scan_twice(self):
         scan = MagicMock(return_value=0)
         p = _scan_provider(self.fingerprint)
-        with patch.object(oracle_plugin, "get_host_id", return_value="testbox-work"), \
-                patch.object(oracle_plugin, "_bare_host_id", return_value="testbox"), \
-                patch.object(p, "_requeue_null_embeddings", scan):
+        with (
+            patch.object(oracle_plugin, "get_host_id", return_value="testbox-work"),
+            patch.object(oracle_plugin, "_bare_host_id", return_value="testbox"),
+            patch.object(p, "_requeue_null_embeddings", scan),
+        ):
             p._start_backfill_scan()
             thread = p._backfill_scan_thread
             self.assertIsNotNone(thread)
@@ -499,7 +670,12 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
     def test_another_pool_configuration_is_another_scan_for_the_same_profile(self):
         scan = MagicMock(return_value=0)
         self._start(scan, "testbox-work", "testbox")
-        self._start(scan, "testbox-work", "testbox", fingerprint=self.fingerprint + "-other-table")
+        self._start(
+            scan,
+            "testbox-work",
+            "testbox",
+            fingerprint=self.fingerprint + "-other-table",
+        )
         self.assertEqual(scan.call_count, 2)
 
     def test_subagents_and_providers_without_a_model_never_scan(self):
@@ -508,9 +684,11 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
             p = _scan_provider(self.fingerprint)
             for name, value in change.items():
                 setattr(p, name, value)
-            with patch.object(oracle_plugin, "get_host_id", return_value="testbox-work"), \
-                    patch.object(oracle_plugin, "_bare_host_id", return_value="testbox"), \
-                    patch.object(p, "_requeue_null_embeddings", scan):
+            with (
+                patch.object(oracle_plugin, "get_host_id", return_value="testbox-work"),
+                patch.object(oracle_plugin, "_bare_host_id", return_value="testbox"),
+                patch.object(p, "_requeue_null_embeddings", scan),
+            ):
                 p._start_backfill_scan()
             self.assertIsNone(p._backfill_scan_thread)
         scan.assert_not_called()
@@ -540,9 +718,11 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
             release.wait(5)
             return run(**kwargs)
 
-        with patch.object(oracle_plugin, "get_host_id", profile_id), \
-                patch.object(oracle_plugin, "_bare_host_id", bare_id), \
-                patch.object(p, "_requeue_null_embeddings", held):
+        with (
+            patch.object(oracle_plugin, "get_host_id", profile_id),
+            patch.object(oracle_plugin, "_bare_host_id", bare_id),
+            patch.object(p, "_requeue_null_embeddings", held),
+        ):
             p._start_backfill_scan()
             scheduled = list(resolved_on)
             release.set()
@@ -552,15 +732,23 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
         here = threading.current_thread()
         self.assertEqual(sorted(scheduled), sorted([("profile", here), ("bare", here)]))
         self.assertEqual(resolved_on, scheduled)  # nothing resolved on the scan thread
-        self.assertEqual(cur.execute.call_args[0][1], {
-            "n": LIMIT, "skill_pfx": "skill:testbox-work:%", "host": "testbox-work", "bare_host": "testbox",
-        })
+        self.assertEqual(
+            cur.execute.call_args[0][1],
+            {
+                "n": LIMIT,
+                "skill_pfx": "skill:testbox-work:%",
+                "host": "testbox-work",
+                "bare_host": "testbox",
+            },
+        )
 
     def test_one_scan_for_each_profile_under_a_race(self):
         ids = {"work": ("testbox-work", "testbox"), "dev": ("testbox-dev", "testbox")}
         gate = threading.Barrier(8)
         scans, scans_lock = [], threading.Lock()
-        providers = [(_scan_provider(self.fingerprint), name) for name in ("work", "dev") * 4]
+        providers = [
+            (_scan_provider(self.fingerprint), name) for name in ("work", "dev") * 4
+        ]
 
         def profile_id():
             return ids[threading.current_thread().name.split(":")[1]][0]
@@ -577,10 +765,15 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
             gate.wait(5)
             p._start_backfill_scan()
 
-        with patch.object(oracle_plugin, "get_host_id", profile_id), \
-                patch.object(oracle_plugin, "_bare_host_id", bare_id), \
-                patch.object(Provider, "_requeue_null_embeddings", record):
-            threads = [threading.Thread(target=start, args=(p,), name=f"start:{name}") for p, name in providers]
+        with (
+            patch.object(oracle_plugin, "get_host_id", profile_id),
+            patch.object(oracle_plugin, "_bare_host_id", bare_id),
+            patch.object(Provider, "_requeue_null_embeddings", record),
+        ):
+            threads = [
+                threading.Thread(target=start, args=(p,), name=f"start:{name}")
+                for p, name in providers
+            ]
             for t in threads:
                 t.start()
             for t in threads:
@@ -588,9 +781,13 @@ class TestOnceForEachPoolConfigurationAndHostId(unittest.TestCase):
             for p, _ in providers:
                 if p._backfill_scan_thread is not None:
                     p._backfill_scan_thread.join(5)
-        self.assertEqual(sorted(s["host_id"] for s in scans), ["testbox-dev", "testbox-work"])
+        self.assertEqual(
+            sorted(s["host_id"] for s in scans), ["testbox-dev", "testbox-work"]
+        )
         self.assertEqual({s["bare_host_id"] for s in scans}, {"testbox"})
-        self.assertEqual(sum(p._backfill_scan_thread is not None for p, _ in providers), 2)
+        self.assertEqual(
+            sum(p._backfill_scan_thread is not None for p, _ in providers), 2
+        )
 
 
 class TestEveryProfileAProcessStartsGetsItsScan(unittest.TestCase):
@@ -600,10 +797,15 @@ class TestEveryProfileAProcessStartsGetsItsScan(unittest.TestCase):
 
     def setUp(self):
         self.secrets = {
-            "OCI_DB_USER": "ADMIN", "OCI_DB_PASSWORD": "first-secret",
+            "OCI_DB_USER": "ADMIN",
+            "OCI_DB_PASSWORD": "first-secret",
             "OCI_DB_DSN": "dsn_scan_profiles_%d" % id(self),
         }
-        get_secret = patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: self.secrets.get(k, d))
+        get_secret = patch.object(
+            oracle_plugin,
+            "get_secret",
+            side_effect=lambda k, d=None: self.secrets.get(k, d),
+        )
         get_secret.start()
         self.addCleanup(get_secret.stop)
         oracle_plugin._reset_pool_registry()
@@ -614,7 +816,11 @@ class TestEveryProfileAProcessStartsGetsItsScan(unittest.TestCase):
         with oracle_plugin._LIVE_PROVIDERS_LOCK:
             oracle_plugin._LIVE_PROVIDERS.clear()
         with oracle_plugin._BACKFILL_SCANNED_LOCK:
-            for key in [k for k in oracle_plugin._BACKFILL_SCANNED if self.secrets["OCI_DB_DSN"] in k[0]]:
+            for key in [
+                k
+                for k in oracle_plugin._BACKFILL_SCANNED
+                if self.secrets["OCI_DB_DSN"] in k[0]
+            ]:
                 oracle_plugin._BACKFILL_SCANNED.discard(key)
 
     def test_two_profiles_one_pool_two_scans(self):
@@ -631,18 +837,32 @@ class TestEveryProfileAProcessStartsGetsItsScan(unittest.TestCase):
             started.append(p)
             return p
 
-        with patch("oracledb.SessionPool", return_value=raw) as session_pool, \
-                patch.object(Provider, "_ensure_schema", autospec=True), \
-                patch.object(Provider, "_requeue_null_embeddings", autospec=True, return_value=0) as scan:
-            work, dev, default, work_again = start("work"), start("dev"), start(None), start("work")
-        self.assertTrue(all(p._initialized for p in started), [p._init_error for p in started])
+        with (
+            patch("oracledb.SessionPool", return_value=raw) as session_pool,
+            patch.object(Provider, "_ensure_schema", autospec=True),
+            patch.object(
+                Provider, "_requeue_null_embeddings", autospec=True, return_value=0
+            ) as scan,
+        ):
+            work, dev, default, work_again = (
+                start("work"),
+                start("dev"),
+                start(None),
+                start("work"),
+            )
+        self.assertTrue(
+            all(p._initialized for p in started), [p._init_error for p in started]
+        )
         self.assertEqual(session_pool.call_count, 1)  # one pool configuration, one pool
         self.assertEqual(len({p._pool_fingerprint for p in started}), 1)
-        self.assertEqual([(c.args[0], c.kwargs) for c in scan.call_args_list], [
-            (work, {"host_id": "testbox-work", "bare_host_id": "testbox"}),
-            (dev, {"host_id": "testbox-dev", "bare_host_id": "testbox"}),
-            (default, {"host_id": "testbox", "bare_host_id": "testbox"}),
-        ])
+        self.assertEqual(
+            [(c.args[0], c.kwargs) for c in scan.call_args_list],
+            [
+                (work, {"host_id": "testbox-work", "bare_host_id": "testbox"}),
+                (dev, {"host_id": "testbox-dev", "bare_host_id": "testbox"}),
+                (default, {"host_id": "testbox", "bare_host_id": "testbox"}),
+            ],
+        )
         self.assertIsNone(work_again._backfill_scan_thread)
 
 

@@ -51,9 +51,13 @@ def run_cli(argv, provider=None, env=None):
     (exit code, stdout, stderr, provider, the arguments _provider got)."""
     provider = provider if provider is not None else provider_mock()
     out, err = io.StringIO(), io.StringIO()
-    with patch.object(cli, "_provider", return_value=provider) as start, \
-            patch.object(sys, "argv", ["memory_cli.py", *argv]), patch.dict(os.environ, env or {}), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with (
+        patch.object(cli, "_provider", return_value=provider) as start,
+        patch.object(sys, "argv", ["memory_cli.py", *argv]),
+        patch.dict(os.environ, env or {}),
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+    ):
         try:
             cli.main()
         except SystemExit as exc:
@@ -73,39 +77,80 @@ class TestCommands(unittest.TestCase):
         return provider.handle_tool_call.call_args.args
 
     def test_add(self):
-        self.assertEqual(self._one_call(["add", "The deploy window is Tuesday"]),
-                         ("oracle_add", {"content": "The deploy window is Tuesday"}))
+        self.assertEqual(
+            self._one_call(["add", "The deploy window is Tuesday"]),
+            ("oracle_add", {"content": "The deploy window is Tuesday"}),
+        )
 
     def test_add_with_every_option(self):
-        args = self._one_call(["add", "a fact", "--memory-id", "handoff:x:y", "--tags", "handoff, project:x,,",
-                               "--target", "user"])
-        self.assertEqual(args, ("oracle_add", {
-            "content": "a fact", "memory_id": "handoff:x:y", "tags": ["handoff", "project:x"], "target": "user",
-        }))
+        args = self._one_call(
+            [
+                "add",
+                "a fact",
+                "--memory-id",
+                "handoff:x:y",
+                "--tags",
+                "handoff, project:x,,",
+                "--target",
+                "user",
+            ]
+        )
+        self.assertEqual(
+            args,
+            (
+                "oracle_add",
+                {
+                    "content": "a fact",
+                    "memory_id": "handoff:x:y",
+                    "tags": ["handoff", "project:x"],
+                    "target": "user",
+                },
+            ),
+        )
 
     def test_search(self):
-        self.assertEqual(self._one_call(["search", "deploy window"]), ("oracle_search", {"query": "deploy window"}))
+        self.assertEqual(
+            self._one_call(["search", "deploy window"]),
+            ("oracle_search", {"query": "deploy window"}),
+        )
 
     def test_search_with_every_option(self):
-        args = self._one_call(["search", "deploy window", "--top-k", "3", "--mode", "text"])
-        self.assertEqual(args, ("oracle_search", {"query": "deploy window", "top_k": 3, "mode": "text"}))
+        args = self._one_call(
+            ["search", "deploy window", "--top-k", "3", "--mode", "text"]
+        )
+        self.assertEqual(
+            args,
+            ("oracle_search", {"query": "deploy window", "top_k": 3, "mode": "text"}),
+        )
 
     def test_get_by_id(self):
-        self.assertEqual(self._one_call(["get", "--memory-id", "fact_1"]), ("oracle_get", {"memory_id": "fact_1"}))
+        self.assertEqual(
+            self._one_call(["get", "--memory-id", "fact_1"]),
+            ("oracle_get", {"memory_id": "fact_1"}),
+        )
 
     def test_get_by_tags_with_a_limit(self):
         args = self._one_call(["get", "--tags", "handoff,project:x", "--limit", "5"])
-        self.assertEqual(args, ("oracle_get", {"tags": ["handoff", "project:x"], "limit": 5}))
+        self.assertEqual(
+            args, ("oracle_get", {"tags": ["handoff", "project:x"], "limit": 5})
+        )
 
     def test_get_delete(self):
         args = self._one_call(["get", "--memory-id", "fact_1", "--delete"])
         self.assertEqual(args, ("oracle_delete", {"memory_id": "fact_1"}))
 
     def test_get_delete_never_reads_and_takes_the_id_alone(self):
-        code, _, _, provider, _ = run_cli(["get", "--memory-id", "fact_1", "--tags", "a", "--limit", "9", "--delete"])
+        code, _, _, provider, _ = run_cli(
+            ["get", "--memory-id", "fact_1", "--tags", "a", "--limit", "9", "--delete"]
+        )
         self.assertEqual(code, 0)
-        self.assertEqual([c.args[0] for c in provider.handle_tool_call.call_args_list], ["oracle_delete"])
-        self.assertEqual(provider.handle_tool_call.call_args.args[1], {"memory_id": "fact_1"})
+        self.assertEqual(
+            [c.args[0] for c in provider.handle_tool_call.call_args_list],
+            ["oracle_delete"],
+        )
+        self.assertEqual(
+            provider.handle_tool_call.call_args.args[1], {"memory_id": "fact_1"}
+        )
 
     def test_split_tags(self):
         self.assertIsNone(cli._split_tags(None))
@@ -116,12 +161,19 @@ class TestCommands(unittest.TestCase):
 
 class TestExitCodes(unittest.TestCase):
     def test_the_reply_is_printed_as_the_tool_gave_it(self):
-        code, out, err, _, _ = run_cli(["get", "--memory-id", "fact_1"], provider_mock('{"results": [], "count": 0}'))
+        code, out, err, _, _ = run_cli(
+            ["get", "--memory-id", "fact_1"],
+            provider_mock('{"results": [], "count": 0}'),
+        )
         self.assertEqual((code, out, err), (0, '{"results": [], "count": 0}\n', ""))
 
     def test_a_tool_error_is_exit_1(self):
-        for command in (["add", "x"], ["search", "x"], ["get", "--memory-id", "x"],
-                        ["get", "--memory-id", "x", "--delete"]):
+        for command in (
+            ["add", "x"],
+            ["search", "x"],
+            ["get", "--memory-id", "x"],
+            ["get", "--memory-id", "x", "--delete"],
+        ):
             with self.subTest(command=command):
                 reply = json.dumps({"error": "Oracle memory not initialized"})
                 code, out, _, provider, _ = run_cli(command, provider_mock(reply))
@@ -130,7 +182,12 @@ class TestExitCodes(unittest.TestCase):
                 provider.shutdown.assert_called_once_with()
 
     def test_a_reply_that_only_mentions_an_error_is_not_one(self):
-        for reply in ('{"result": "no error"}', '["error"]', '"error"', "not json: error"):
+        for reply in (
+            '{"result": "no error"}',
+            '["error"]',
+            '"error"',
+            "not json: error",
+        ):
             with self.subTest(reply=reply):
                 self.assertEqual(run_cli(["search", "x"], provider_mock(reply))[0], 0)
 
@@ -150,8 +207,15 @@ class TestExitCodes(unittest.TestCase):
 
 class TestUsage(unittest.TestCase):
     def test_usage_errors_are_exit_2_and_start_no_provider(self):
-        for argv in ([], ["bogus"], ["add"], ["search"], ["search", "x", "--top-k", "many"],
-                     ["get", "--limit", "x"], ["add", "x", "--no-such-option"]):
+        for argv in (
+            [],
+            ["bogus"],
+            ["add"],
+            ["search"],
+            ["search", "x", "--top-k", "many"],
+            ["get", "--limit", "x"],
+            ["add", "x", "--no-such-option"],
+        ):
             with self.subTest(argv=argv):
                 code, out, err, provider, start = run_cli(argv)
                 self.assertEqual(code, 2, out + err)
@@ -171,7 +235,9 @@ class TestUsage(unittest.TestCase):
                 provider.handle_tool_call.assert_not_called()
 
     def test_the_table_option_reaches_the_provider(self):
-        _, _, _, _, start = run_cli(["--table", "scratch_table", "get", "--memory-id", "x"])
+        _, _, _, _, start = run_cli(
+            ["--table", "scratch_table", "get", "--memory-id", "x"]
+        )
         start.assert_called_once_with("scratch_table")
         _, _, _, _, start = run_cli(["get", "--memory-id", "x"])
         start.assert_called_once_with(None)
@@ -188,21 +254,37 @@ class TestUsage(unittest.TestCase):
             os.environ.pop("HOM_CLI_TEST_KEY", None)
             env_file = Path(td) / "env"
             env_file.write_text("HOM_CLI_TEST_KEY=from-the-file\n", encoding="utf-8")
-            with patch.object(cli, "_provider", side_effect=start), \
-                    patch.object(sys, "argv", ["memory_cli.py", "--env-file", str(env_file), "search", "x"]), \
-                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as done:
+            with (
+                patch.object(cli, "_provider", side_effect=start),
+                patch.object(
+                    sys,
+                    "argv",
+                    ["memory_cli.py", "--env-file", str(env_file), "search", "x"],
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(SystemExit) as done,
+            ):
                 cli.main()
         self.assertEqual(done.exception.code, 0)
         self.assertEqual(seen["value"], "from-the-file")
 
     def test_help_documents_the_four_uses(self):
         doc = cli.__doc__
-        for use in ('add "fact"', 'search "query"', "get --memory-id ID", "get --memory-id ID --delete"):
+        for use in (
+            'add "fact"',
+            'search "query"',
+            "get --memory-id ID",
+            "get --memory-id ID --delete",
+        ):
             self.assertIn(f"scripts/memory_cli.py {use}", doc)
         for document in ("README.md", "INSTALL.md"):
             text = (REPO / document).read_text(encoding="utf-8")
             for use in (" add ", " search ", " get --memory-id ", " --delete"):
-                self.assertRegex(text, rf"scripts/memory_cli\.py [^\n]*{use.strip()}", f"{document}: {use}")
+                self.assertRegex(
+                    text,
+                    rf"scripts/memory_cli\.py [^\n]*{use.strip()}",
+                    f"{document}: {use}",
+                )
 
 
 class TestProviderStart(unittest.TestCase):
@@ -212,24 +294,36 @@ class TestProviderStart(unittest.TestCase):
     def _fake_plugin(self):
         plugin = types.ModuleType("fake_oracle_plugin")
         instance = provider_mock()
-        plugin.OracleMemoryProvider = create_autospec(oracle_plugin.OracleMemoryProvider, return_value=instance)
+        plugin.OracleMemoryProvider = create_autospec(
+            oracle_plugin.OracleMemoryProvider, return_value=instance
+        )
         return plugin, instance
 
     def test_it_initializes_one_provider_under_the_active_hermes_home(self):
         plugin, instance = self._fake_plugin()
-        with tempfile.TemporaryDirectory() as td, patch.object(common, "load_plugin", return_value=plugin), \
-                patch.dict(os.environ, {"HERMES_HOME": td}):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(common, "load_plugin", return_value=plugin),
+            patch.dict(os.environ, {"HERMES_HOME": td}),
+        ):
             got = cli._provider(None)
             self.assertIs(got, instance)
             plugin.OracleMemoryProvider.assert_called_once_with()
-            instance.initialize.assert_called_once_with("memory-cli", hermes_home=Path(td))
+            instance.initialize.assert_called_once_with(
+                "memory-cli", hermes_home=Path(td)
+            )
             self.assertNotIn("HERMES_ORACLE_TABLE", os.environ)
 
     def test_the_table_is_set_before_the_provider_reads_it(self):
         plugin, instance = self._fake_plugin()
         seen = {}
-        instance.initialize.side_effect = lambda *a, **k: seen.update(table=os.environ.get("HERMES_ORACLE_TABLE"))
-        with patch.object(common, "load_plugin", return_value=plugin), patch.dict(os.environ):
+        instance.initialize.side_effect = lambda *a, **k: seen.update(
+            table=os.environ.get("HERMES_ORACLE_TABLE")
+        )
+        with (
+            patch.object(common, "load_plugin", return_value=plugin),
+            patch.dict(os.environ),
+        ):
             os.environ.pop("HERMES_ORACLE_TABLE", None)
             cli._provider("scratch_table")
         self.assertEqual(seen, {"table": "scratch_table"})
@@ -238,24 +332,43 @@ class TestProviderStart(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider
 
         def shape(fn):
-            return [(p.name, p.kind.name, p.default is inspect.Parameter.empty)
-                    for p in inspect.signature(fn).parameters.values()]
+            return [
+                (p.name, p.kind.name, p.default is inspect.Parameter.empty)
+                for p in inspect.signature(fn).parameters.values()
+            ]
 
-        self.assertEqual(shape(provider.initialize), [
-            ("self", "POSITIONAL_OR_KEYWORD", True), ("session_id", "POSITIONAL_OR_KEYWORD", True),
-            ("kwargs", "VAR_KEYWORD", True),
-        ])
-        self.assertEqual(shape(provider.handle_tool_call), [
-            ("self", "POSITIONAL_OR_KEYWORD", True), ("tool_name", "POSITIONAL_OR_KEYWORD", True),
-            ("args", "POSITIONAL_OR_KEYWORD", True), ("kwargs", "VAR_KEYWORD", True),
-        ])
-        self.assertEqual(shape(provider.shutdown), [("self", "POSITIONAL_OR_KEYWORD", True)])
-        self.assertEqual(shape(provider.__init__)[1:], [])  # the script creates it without arguments
+        self.assertEqual(
+            shape(provider.initialize),
+            [
+                ("self", "POSITIONAL_OR_KEYWORD", True),
+                ("session_id", "POSITIONAL_OR_KEYWORD", True),
+                ("kwargs", "VAR_KEYWORD", True),
+            ],
+        )
+        self.assertEqual(
+            shape(provider.handle_tool_call),
+            [
+                ("self", "POSITIONAL_OR_KEYWORD", True),
+                ("tool_name", "POSITIONAL_OR_KEYWORD", True),
+                ("args", "POSITIONAL_OR_KEYWORD", True),
+                ("kwargs", "VAR_KEYWORD", True),
+            ],
+        )
+        self.assertEqual(
+            shape(provider.shutdown), [("self", "POSITIONAL_OR_KEYWORD", True)]
+        )
+        self.assertEqual(
+            shape(provider.__init__)[1:], []
+        )  # the script creates it without arguments
 
     def test_the_calls_the_script_makes_fit_those_signatures(self):
         provider = oracle_plugin.OracleMemoryProvider
-        inspect.signature(provider.initialize).bind(object(), "memory-cli", hermes_home=Path("."))
-        inspect.signature(provider.handle_tool_call).bind(object(), "oracle_add", {"content": "x"})
+        inspect.signature(provider.initialize).bind(
+            object(), "memory-cli", hermes_home=Path(".")
+        )
+        inspect.signature(provider.handle_tool_call).bind(
+            object(), "oracle_add", {"content": "x"}
+        )
         inspect.signature(provider.shutdown).bind(object())
 
     def test_the_handler_reads_the_home_from_the_keyword_the_script_passes(self):
@@ -266,7 +379,9 @@ class TestProviderStart(unittest.TestCase):
 
     def test_the_tools_the_script_calls_exist(self):
         offered = {schema["name"] for schema in oracle_plugin.TOOL_SCHEMAS}
-        self.assertLessEqual({"oracle_add", "oracle_search", "oracle_get", "oracle_delete"}, offered)
+        self.assertLessEqual(
+            {"oracle_add", "oracle_search", "oracle_get", "oracle_delete"}, offered
+        )
         by_name = {schema["name"]: schema for schema in oracle_plugin.TOOL_SCHEMAS}
         sent = {
             "oracle_add": {"content", "memory_id", "tags", "target"},
@@ -281,11 +396,19 @@ class TestProviderStart(unittest.TestCase):
 
 class TestNothingSecretIsPrinted(unittest.TestCase):
     def test_no_setting_value_reaches_the_output_or_the_tool_arguments(self):
-        for argv in (["add", "x"], ["search", "x"], ["get", "--memory-id", "x"],
-                     ["get", "--memory-id", "x", "--delete"], ["get", "--delete"], []):
+        for argv in (
+            ["add", "x"],
+            ["search", "x"],
+            ["get", "--memory-id", "x"],
+            ["get", "--memory-id", "x", "--delete"],
+            ["get", "--delete"],
+            [],
+        ):
             with self.subTest(argv=argv):
                 _, out, err, provider, _ = run_cli(argv, env=SECRETS)
-                sent = json.dumps([list(c.args) for c in provider.handle_tool_call.call_args_list])
+                sent = json.dumps(
+                    [list(c.args) for c in provider.handle_tool_call.call_args_list]
+                )
                 for secret in SECRETS.values():
                     self.assertNotIn(secret, out + err + sent)
 
@@ -294,7 +417,10 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
             for name in SECRETS:
                 os.environ.pop(name, None)
             env_file = Path(td) / "env"
-            env_file.write_text("".join(f'export {k}="{v}"\n' for k, v in SECRETS.items()), encoding="utf-8")
+            env_file.write_text(
+                "".join(f'export {k}="{v}"\n' for k, v in SECRETS.items()),
+                encoding="utf-8",
+            )
             code, out, err, _, _ = run_cli(["--env-file", str(env_file), "search", "x"])
         self.assertEqual(code, 0)
         for secret in SECRETS.values():

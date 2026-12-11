@@ -33,12 +33,24 @@ REPO = Path(root_dir)
 # Values no output may ever carry. They look like what an operator has.
 SECRET_USER = "DOCTOR_TEST_USER_9f3a"
 SECRET_PASSWORD = "doctor-test-password-7c1e"
-SECRET_DSN = "(DESCRIPTION=(ADDRESS=(PROTOCOL=tcps)(HOST=db.doctor-test.invalid)(PORT=1522)))"
+SECRET_DSN = (
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=tcps)(HOST=db.doctor-test.invalid)(PORT=1522)))"
+)
 SECRET_WALLET = "/srv/doctor-test/wallet-5b2d"
-SECRETS = (SECRET_USER, SECRET_PASSWORD, SECRET_DSN, "db.doctor-test.invalid", SECRET_WALLET, "wallet-5b2d")
+SECRETS = (
+    SECRET_USER,
+    SECRET_PASSWORD,
+    SECRET_DSN,
+    "db.doctor-test.invalid",
+    SECRET_WALLET,
+    "wallet-5b2d",
+)
 SETTINGS = {
-    "OCI_DB_USER": SECRET_USER, "OCI_DB_PASSWORD": SECRET_PASSWORD, "OCI_DB_DSN": SECRET_DSN,
-    "OCI_WALLET_LOCATION": SECRET_WALLET, "OCI_WALLET_PASSWORD": SECRET_PASSWORD,
+    "OCI_DB_USER": SECRET_USER,
+    "OCI_DB_PASSWORD": SECRET_PASSWORD,
+    "OCI_DB_DSN": SECRET_DSN,
+    "OCI_WALLET_LOCATION": SECRET_WALLET,
+    "OCI_WALLET_PASSWORD": SECRET_PASSWORD,
 }
 
 # The default toolsets of the fake's platforms. `webhook` has no `memory`
@@ -49,7 +61,12 @@ DEFAULTS = {
     "webhook": {"terminal", "oracle"},
 }
 _HERMES_MODULES = (
-    "hermes_cli", "hermes_cli.config", "hermes_cli.tools_config", "plugins", "plugins.memory", "tools.memory_tool",
+    "hermes_cli",
+    "hermes_cli.config",
+    "hermes_cli.tools_config",
+    "plugins",
+    "plugins.memory",
+    "tools.memory_tool",
 )
 
 
@@ -62,7 +79,14 @@ def _truthy(value, default=True):
 
 
 @contextlib.contextmanager
-def fake_hermes(config=None, *, provider="default", load_config_raises=None, platforms=None, calls=None):
+def fake_hermes(
+    config=None,
+    *,
+    provider="default",
+    load_config_raises=None,
+    platforms=None,
+    calls=None,
+):
     """Hermes as the doctor asks it: load_config, the platform registry, the
     toolset resolution, the loader of a memory provider and the reader of the
     built-in memory switches. *provider* is what load_memory_provider returns
@@ -79,40 +103,60 @@ def fake_hermes(config=None, *, provider="default", load_config_raises=None, pla
     def _get_platform_tools(cfg, platform, include_default_mcp_servers=True):
         saved = (cfg.get("platform_toolsets") or {}).get(platform)
         off = set((cfg.get("agent") or {}).get("disabled_toolsets") or [])
-        base = set(saved) if isinstance(saved, list) else set(DEFAULTS.get(platform, {"terminal"}))
+        base = (
+            set(saved)
+            if isinstance(saved, list)
+            else set(DEFAULTS.get(platform, {"terminal"}))
+        )
         return base - off
 
     def load_memory_provider(name, **kwargs):
         calls.append(("load_memory_provider", name))
-        return oracle_plugin.OracleMemoryProvider() if provider == "default" else provider
+        return (
+            oracle_plugin.OracleMemoryProvider() if provider == "default" else provider
+        )
 
     def get_builtin_memory_store_flags(cfg=None):
         section = (cfg or {}).get("memory") or {}
-        return tuple(_truthy(section.get(k)) for k in ("memory_enabled", "user_profile_enabled"))
+        return tuple(
+            _truthy(section.get(k)) for k in ("memory_enabled", "user_profile_enabled")
+        )
 
     mods = {name: types.ModuleType(name) for name in _HERMES_MODULES}
     mods["hermes_cli.config"].load_config = load_config
     mods["hermes_cli.tools_config"]._get_platform_tools = _get_platform_tools
     mods["hermes_cli.tools_config"].PLATFORMS = {p: {} for p in (platforms or DEFAULTS)}
     mods["plugins.memory"].load_memory_provider = load_memory_provider
-    mods["tools.memory_tool"].get_builtin_memory_store_flags = get_builtin_memory_store_flags
-    with patch.dict(sys.modules, mods), patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-            patch.object(doctor.common, "load_plugin", return_value=oracle_plugin):
+    mods["tools.memory_tool"].get_builtin_memory_store_flags = (
+        get_builtin_memory_store_flags
+    )
+    with (
+        patch.dict(sys.modules, mods),
+        patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+        patch.object(doctor.common, "load_plugin", return_value=oracle_plugin),
+    ):
         yield config
 
 
 @contextlib.contextmanager
 def no_hermes():
     """An interpreter that is not the one Hermes runs on: the import fails."""
-    with patch.dict(sys.modules, {name: None for name in _HERMES_MODULES}), \
-            patch.object(doctor.common, "load_plugin", return_value=oracle_plugin):
+    with (
+        patch.dict(sys.modules, {name: None for name in _HERMES_MODULES}),
+        patch.object(doctor.common, "load_plugin", return_value=oracle_plugin),
+    ):
         yield
 
 
-def run_doctor(argv=(), env=SETTINGS, probe=(True, "SELECT 1 ok"), driver=(True, "imports")):
+def run_doctor(
+    argv=(), env=SETTINGS, probe=(True, "SELECT 1 ok"), driver=(True, "imports")
+):
     """Run the doctor's main() and return (exit code, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
-    patches = [patch.dict(os.environ, env), patch.object(sys, "argv", ["doctor.py", *argv])]
+    patches = [
+        patch.dict(os.environ, env),
+        patch.object(sys, "argv", ["doctor.py", *argv]),
+    ]
     if probe is not None:
         patches.append(patch.object(doctor, "_probe", return_value=probe))
     if driver is not None:
@@ -145,9 +189,19 @@ def toolset_config(memory, oracle, saved):
     """A configuration in which `cli` has the toolsets asked for: through a
     saved list, or (no saved list) through agent.disabled_toolsets."""
     if saved:
-        chosen = ["terminal"] + (["memory"] if memory else []) + (["oracle"] if oracle else [])
+        chosen = (
+            ["terminal"]
+            + (["memory"] if memory else [])
+            + (["oracle"] if oracle else [])
+        )
         return {"platform_toolsets": {"cli": chosen}}
-    return {"agent": {"disabled_toolsets": [t for t, on in (("memory", memory), ("oracle", oracle)) if not on]}}
+    return {
+        "agent": {
+            "disabled_toolsets": [
+                t for t, on in (("memory", memory), ("oracle", oracle)) if not on
+            ]
+        }
+    }
 
 
 class TestToolsetsPerPlatform(unittest.TestCase):
@@ -166,25 +220,37 @@ class TestToolsetsPerPlatform(unittest.TestCase):
             for memory, oracle, reach, verdict in self.CASES:
                 with self.subTest(saved=saved, memory=memory, oracle=oracle):
                     # `webhook`, which has no `memory` toolset of its own, has its tests below
-                    with fake_hermes(toolset_config(memory, oracle, saved), platforms=("cli", "telegram")):
+                    with fake_hermes(
+                        toolset_config(memory, oracle, saved),
+                        platforms=("cli", "telegram"),
+                    ):
                         code, out, err = run_doctor()
                     line = line_of(out, "platform cli ")
                     self.assertIn("(saved list" if saved else "(no saved list", line)
-                    self.assertIn(f"memory {'on' if memory else 'off'}, oracle {'on' if oracle else 'off'}", line)
-                    self.assertTrue(line.endswith(f"the oracle_* tools reach it: {reach}"), line)
+                    self.assertIn(
+                        f"memory {'on' if memory else 'off'}, oracle {'on' if oracle else 'off'}",
+                        line,
+                    )
+                    self.assertTrue(
+                        line.endswith(f"the oracle_* tools reach it: {reach}"), line
+                    )
                     self.assertEqual(code, 0, out + err)
                     self.assertEqual(err, "")
                     self.assertTrue(last_line(out).startswith(verdict), last_line(out))
                     if verdict == "doctor: OK":
                         self.assertEqual(last_line(out), "doctor: OK")
 
-    def test_a_platform_without_tools_is_named_in_the_last_line_and_is_not_a_plain_ok(self):
+    def test_a_platform_without_tools_is_named_in_the_last_line_and_is_not_a_plain_ok(
+        self,
+    ):
         with fake_hermes(toolset_config(False, False, saved=True)):
             code, out, _ = run_doctor()
         self.assertEqual(code, 0)
         verdict = last_line(out)
         self.assertNotIn("doctor: OK", out)
-        self.assertRegex(verdict, r"^doctor: ATTENTION: no oracle_\* tool reaches cli\b")
+        self.assertRegex(
+            verdict, r"^doctor: ATTENTION: no oracle_\* tool reaches cli\b"
+        )
         # the other platforms of the fake have their defaults, and their tools
         self.assertNotIn("telegram", verdict)
         self.assertNotIn("webhook", verdict)
@@ -194,7 +260,10 @@ class TestToolsetsPerPlatform(unittest.TestCase):
             _, out, _ = run_doctor()
         fix = oracle_plugin._oracle_tools_fix("disabled", "cli")
         self.assertIn("platform_toolsets.cli", fix)
-        self.assertEqual(line_of(out, "to get the tools back on "), f"to get the tools back on cli: {fix}")
+        self.assertEqual(
+            line_of(out, "to get the tools back on "),
+            f"to get the tools back on cli: {fix}",
+        )
 
     def test_several_platforms_without_tools_share_one_fix_line(self):
         with fake_hermes(toolset_config(False, False, saved=False)):
@@ -202,7 +271,10 @@ class TestToolsetsPerPlatform(unittest.TestCase):
         fix = oracle_plugin._oracle_tools_fix("disabled")
         self.assertIn("platform_toolsets.<platform>", fix)
         # `webhook` is on the plugin's no-memory list: it is not a platform the tools do not reach
-        self.assertEqual(line_of(out, "to get the tools back on "), f"to get the tools back on cli, telegram: {fix}")
+        self.assertEqual(
+            line_of(out, "to get the tools back on "),
+            f"to get the tools back on cli, telegram: {fix}",
+        )
         self.assertEqual(
             last_line(out),
             "doctor: ATTENTION: no oracle_* tool reaches cli, telegram; everything else that was checked is fine",
@@ -218,19 +290,33 @@ class TestToolsetsPerPlatform(unittest.TestCase):
         with fake_hermes({"platform_toolsets": {"cli": ["terminal"]}}):
             _, out, _ = run_doctor()
         self.assertIn("(no saved list)", line_of(out, "platform telegram "))
-        self.assertTrue(line_of(out, "platform telegram ").endswith("memory on, oracle on; the oracle_* tools reach it: yes"))
+        self.assertTrue(
+            line_of(out, "platform telegram ").endswith(
+                "memory on, oracle on; the oracle_* tools reach it: yes"
+            )
+        )
         self.assertIn("(saved list", line_of(out, "platform cli "))
 
-    def test_every_platform_hermes_knows_is_listed_and_so_is_one_that_only_has_a_saved_list(self):
+    def test_every_platform_hermes_knows_is_listed_and_so_is_one_that_only_has_a_saved_list(
+        self,
+    ):
         with fake_hermes({"platform_toolsets": {"matrix": ["terminal", "memory"]}}):
             _, out, _ = run_doctor()
         listed = re.findall(r"(?m)^platform (\S+) ", out)
         # and every platform of the plugin's no-memory list, which Hermes's registry need not hold
-        self.assertEqual(listed, ["cli", "matrix", "msgraph_webhook", "telegram", "webhook"])
-        self.assertTrue(line_of(out, "platform matrix ").endswith("memory on, oracle off; the oracle_* tools reach it: yes"))
+        self.assertEqual(
+            listed, ["cli", "matrix", "msgraph_webhook", "telegram", "webhook"]
+        )
+        self.assertTrue(
+            line_of(out, "platform matrix ").endswith(
+                "memory on, oracle off; the oracle_* tools reach it: yes"
+            )
+        )
 
     def test_a_key_of_the_saved_lists_that_is_no_platform_name_is_not_echoed(self):
-        with fake_hermes({"platform_toolsets": {"cli; rm -rf": ["terminal"], 7: ["terminal"]}}):
+        with fake_hermes(
+            {"platform_toolsets": {"cli; rm -rf": ["terminal"], 7: ["terminal"]}}
+        ):
             code, out, err = run_doctor()
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("rm -rf", out + err)
@@ -244,36 +330,66 @@ class TestToolsetsPerPlatform(unittest.TestCase):
 
     def test_a_saved_tui_list_does_not_decide_what_a_tui_session_gets(self):
         # Hermes gives a terminal-UI session the `cli` toolsets, so that is what the line says.
-        config = {"platform_toolsets": {"cli": ["terminal"], "tui": ["terminal", "memory", "oracle"]}}
+        config = {
+            "platform_toolsets": {
+                "cli": ["terminal"],
+                "tui": ["terminal", "memory", "oracle"],
+            }
+        }
         with fake_hermes(config):
             _, out, _ = run_doctor()
-        self.assertTrue(line_of(out, "platform tui ").endswith("memory off, oracle off; the oracle_* tools reach it: no"))
+        self.assertTrue(
+            line_of(out, "platform tui ").endswith(
+                "memory off, oracle off; the oracle_* tools reach it: no"
+            )
+        )
         self.assertIn("(saved list)", line_of(out, "platform tui "))
 
     def test_a_tui_line_says_whether_the_list_it_runs_on_is_saved(self):
         config = {"platform_toolsets": {"cli": ["terminal", "memory"]}}
         with fake_hermes(config, platforms=("cli", "tui")):
             _, out, _ = run_doctor()
-        self.assertEqual(line_of(out, "platform tui "),
-                         "platform tui (saved list): memory on, oracle off; the oracle_* tools reach it: yes")
+        self.assertEqual(
+            line_of(out, "platform tui "),
+            "platform tui (saved list): memory on, oracle off; the oracle_* tools reach it: yes",
+        )
 
     def test_the_toolset_that_did_not_register_counts_as_off(self):
-        with fake_hermes(toolset_config(False, True, saved=True), platforms=("cli", "telegram")):
+        with fake_hermes(
+            toolset_config(False, True, saved=True), platforms=("cli", "telegram")
+        ):
             with patch.object(oracle_plugin, "_TOOLSET_REGISTERED", False):
                 code, out, _ = run_doctor()
-        self.assertTrue(line_of(out, "platform cli ").endswith("memory off, oracle off; the oracle_* tools reach it: no"))
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith(
+                "memory off, oracle off; the oracle_* tools reach it: no"
+            )
+        )
         self.assertIn("did not register", line_of(out, "oracle toolset: "))
         fix = oracle_plugin._oracle_tools_fix("unregistered", "cli")
         self.assertIn("hermes tools enable memory --platform cli", fix)
-        self.assertEqual(line_of(out, "to get the tools back on "), f"to get the tools back on cli: {fix}")
-        self.assertRegex(last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches cli\b")
+        self.assertEqual(
+            line_of(out, "to get the tools back on "),
+            f"to get the tools back on cli: {fix}",
+        )
+        self.assertRegex(
+            last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches cli\b"
+        )
         self.assertEqual(code, 0)
 
-    def test_with_memory_on_the_tools_reach_a_platform_without_the_registered_toolset(self):
-        with fake_hermes(toolset_config(True, True, saved=True), platforms=("cli", "telegram")):
+    def test_with_memory_on_the_tools_reach_a_platform_without_the_registered_toolset(
+        self,
+    ):
+        with fake_hermes(
+            toolset_config(True, True, saved=True), platforms=("cli", "telegram")
+        ):
             with patch.object(oracle_plugin, "_TOOLSET_REGISTERED", False):
                 code, out, _ = run_doctor()
-        self.assertTrue(line_of(out, "platform cli ").endswith("memory on, oracle off; the oracle_* tools reach it: yes"))
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith(
+                "memory on, oracle off; the oracle_* tools reach it: yes"
+            )
+        )
         self.assertEqual(last_line(out), "doctor: OK")
         self.assertEqual(code, 0)
 
@@ -295,9 +411,15 @@ class TestWhereThePluginAnswersDifferently(unittest.TestCase):
     def test_the_facts_are_what_hermes_resolves(self):
         with fake_hermes({}):
             code, out, _ = run_doctor(env=self.ENV)
-            self.assertFalse(oracle_plugin._toolset_off("webhook", "memory"))  # the plugin: not off
+            self.assertFalse(
+                oracle_plugin._toolset_off("webhook", "memory")
+            )  # the plugin: not off
         line = line_of(out, "platform webhook ")
-        self.assertTrue(line.endswith("memory off, oracle on; the oracle_* tools reach it: only through the tool catalog"))
+        self.assertTrue(
+            line.endswith(
+                "memory off, oracle on; the oracle_* tools reach it: only through the tool catalog"
+            )
+        )
         self.assertEqual(last_line(out), "doctor: OK")
         self.assertEqual(code, 0)
 
@@ -306,22 +428,38 @@ class TestWhereThePluginAnswersDifferently(unittest.TestCase):
             _, out, _ = run_doctor(env=self.ENV)
         lines = out.splitlines()
         note = lines[lines.index(line_of(out, "platform webhook ")) + 1]
-        self.assertTrue(note.startswith("  note: Hermes resolves no `memory` toolset here"), note)
+        self.assertTrue(
+            note.startswith("  note: Hermes resolves no `memory` toolset here"), note
+        )
         self.assertIn("no rules digest", note)
-        self.assertEqual(out.count("  note: Hermes resolves no"), 1, out)  # cli and telegram agree
+        self.assertEqual(
+            out.count("  note: Hermes resolves no"), 1, out
+        )  # cli and telegram agree
 
     def test_without_the_oracle_toolset_such_a_platform_has_no_tools(self):
         with fake_hermes({"agent": {"disabled_toolsets": ["oracle"]}}):
             code, out, _ = run_doctor(env=self.ENV)
-        self.assertTrue(line_of(out, "platform webhook ").endswith("memory off, oracle off; the oracle_* tools reach it: no"))
-        self.assertTrue(line_of(out, "platform cli ").endswith("memory on, oracle off; the oracle_* tools reach it: yes"))
-        self.assertRegex(last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches webhook\b")
+        self.assertTrue(
+            line_of(out, "platform webhook ").endswith(
+                "memory off, oracle off; the oracle_* tools reach it: no"
+            )
+        )
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith(
+                "memory on, oracle off; the oracle_* tools reach it: yes"
+            )
+        )
+        self.assertRegex(
+            last_line(out), r"^doctor: ATTENTION: no oracle_\* tool reaches webhook\b"
+        )
         self.assertEqual(code, 0)
 
     def test_no_note_where_both_agree(self):
         for memory, oracle, _, _ in TestToolsetsPerPlatform.CASES:
             with self.subTest(memory=memory, oracle=oracle):
-                with fake_hermes(toolset_config(memory, oracle, saved=True), platforms=("cli",)):
+                with fake_hermes(
+                    toolset_config(memory, oracle, saved=True), platforms=("cli",)
+                ):
                     _, out, _ = run_doctor(env=self.ENV)
                 self.assertNotIn("note: Hermes resolves no", out)
 
@@ -342,54 +480,106 @@ class TestPlatformsWithoutMemory(unittest.TestCase):
             line_of(out, "platforms without memory: "),
             f"platforms without memory: webhook, msgraph_webhook (the default list; {NO_MEMORY} is not set here)",
         )
-        self.assertEqual(line_of(out, "platform webhook "),
-                         f"platform webhook (no saved list): memory off, oracle on; {ON_THE_LIST}")
+        self.assertEqual(
+            line_of(out, "platform webhook "),
+            f"platform webhook (no saved list): memory off, oracle on; {ON_THE_LIST}",
+        )
         # a platform of the list that Hermes's registry does not hold has its line too
-        self.assertEqual(line_of(out, "platform msgraph_webhook "),
-                         f"platform msgraph_webhook (no saved list): memory off, oracle off; {ON_THE_LIST}")
-        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+        self.assertEqual(
+            line_of(out, "platform msgraph_webhook "),
+            f"platform msgraph_webhook (no saved list): memory off, oracle off; {ON_THE_LIST}",
+        )
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes")
+        )
         # nothing is said about tools that reach such a platform, and the note about `memory` is not printed for it
         self.assertNotIn("note:", out)
-        self.assertNotIn("the oracle_* tools reach it", line_of(out, "platform webhook "))
+        self.assertNotIn(
+            "the oracle_* tools reach it", line_of(out, "platform webhook ")
+        )
         self.assertEqual((code, err, last_line(out)), (0, "", "doctor: OK"))
-        self.assertLess(out.index("platforms without memory: "), out.index("toolsets, as Hermes resolves them"))
+        self.assertLess(
+            out.index("platforms without memory: "),
+            out.index("toolsets, as Hermes resolves them"),
+        )
 
     def test_the_list_is_the_one_the_provider_applies(self):
-        for value in (None, "none", "email", "Telegram, CLI", "webhook,msgraph_webhook,telegram"):
+        for value in (
+            None,
+            "none",
+            "email",
+            "Telegram, CLI",
+            "webhook,msgraph_webhook,telegram",
+        ):
             with self.subTest(value=value):
                 _, out, _ = self.run_with(value)
-                with patch.dict(os.environ, {} if value is None else {NO_MEMORY: value}):
+                with patch.dict(
+                    os.environ, {} if value is None else {NO_MEMORY: value}
+                ):
                     platforms, error, _ = oracle_plugin._no_memory_list()
                     self.assertEqual(error, "")
-                    shown = line_of(out, "platforms without memory: ").split(": ", 1)[1].split(" (")[0]
+                    shown = (
+                        line_of(out, "platforms without memory: ")
+                        .split(": ", 1)[1]
+                        .split(" (")[0]
+                    )
                     self.assertEqual(shown, ", ".join(platforms) or "none")
                     for name in re.findall(r"(?m)^platform (\S+) ", out):
                         refused = bool(oracle_plugin._no_memory_refusal(name))
-                        self.assertEqual(line_of(out, f"platform {name} ").endswith(ON_THE_LIST), refused, name)
-                        self.assertEqual("the oracle_* tools reach it" in line_of(out, f"platform {name} "), not refused)
+                        self.assertEqual(
+                            line_of(out, f"platform {name} ").endswith(ON_THE_LIST),
+                            refused,
+                            name,
+                        )
+                        self.assertEqual(
+                            "the oracle_* tools reach it"
+                            in line_of(out, f"platform {name} "),
+                            not refused,
+                        )
 
     def test_the_list_is_read_once_and_every_platform_is_judged_by_it(self):
         # the first reading names telegram; a second one would name cli
         answers = iter([(("telegram",), "", True)])
-        with fake_hermes({}), patch.object(
-                oracle_plugin, "_no_memory_list", side_effect=lambda: next(answers, (("cli",), "", True))):
+        with (
+            fake_hermes({}),
+            patch.object(
+                oracle_plugin,
+                "_no_memory_list",
+                side_effect=lambda: next(answers, (("cli",), "", True)),
+            ),
+        ):
             _, out, _ = run_doctor()
-        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: telegram (from {NO_MEMORY})")
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            f"platforms without memory: telegram (from {NO_MEMORY})",
+        )
         self.assertTrue(line_of(out, "platform telegram ").endswith(ON_THE_LIST))
-        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes")
+        )
 
     def test_a_platform_on_the_list_is_not_one_the_tools_do_not_reach(self):
         # with the `oracle` toolset off, `webhook` has no tools by its toolsets; the list is the reason it has none
-        code, out, _ = self.run_with(config={"agent": {"disabled_toolsets": ["oracle"]}})
-        self.assertEqual(line_of(out, "platform webhook "),
-                         f"platform webhook (no saved list): memory off, oracle off; {ON_THE_LIST}")
+        code, out, _ = self.run_with(
+            config={"agent": {"disabled_toolsets": ["oracle"]}}
+        )
+        self.assertEqual(
+            line_of(out, "platform webhook "),
+            f"platform webhook (no saved list): memory off, oracle off; {ON_THE_LIST}",
+        )
         self.assertNotIn("to get the tools back", out)
         self.assertEqual((code, last_line(out)), (0, "doctor: OK"))
 
-    def test_a_saved_list_with_the_memory_toolset_changes_nothing_for_such_a_platform(self):
-        _, out, _ = self.run_with(config={"platform_toolsets": {"webhook": ["terminal", "memory", "oracle"]}})
-        self.assertEqual(line_of(out, "platform webhook "),
-                         f"platform webhook (saved list): memory on, oracle on; {ON_THE_LIST}")
+    def test_a_saved_list_with_the_memory_toolset_changes_nothing_for_such_a_platform(
+        self,
+    ):
+        _, out, _ = self.run_with(
+            config={"platform_toolsets": {"webhook": ["terminal", "memory", "oracle"]}}
+        )
+        self.assertEqual(
+            line_of(out, "platform webhook "),
+            f"platform webhook (saved list): memory on, oracle on; {ON_THE_LIST}",
+        )
 
     def test_an_emptied_list(self):
         code, out, err = self.run_with("none")
@@ -399,20 +589,32 @@ class TestPlatformsWithoutMemory(unittest.TestCase):
             lines[at + 1],
             "  note: the default list has webhook, msgraph_webhook: sessions of them get memory because the setting says so",
         )
-        self.assertTrue(line_of(out, "platform webhook ").endswith("the oracle_* tools reach it: only through the tool catalog"))
-        self.assertNotIn("platform msgraph_webhook ", out)  # not on the list, and not a platform this Hermes lists
+        self.assertTrue(
+            line_of(out, "platform webhook ").endswith(
+                "the oracle_* tools reach it: only through the tool catalog"
+            )
+        )
+        self.assertNotIn(
+            "platform msgraph_webhook ", out
+        )  # not on the list, and not a platform this Hermes lists
         self.assertNotIn("no memory for a session", out)
         self.assertEqual((code, err, last_line(out)), (0, "", "doctor: OK"))
 
     def test_one_more_platform(self):
         code, out, _ = self.run_with("webhook, msgraph_webhook, Telegram")
         lines = out.splitlines()
-        at = lines.index(f"platforms without memory: webhook, msgraph_webhook, telegram (from {NO_MEMORY})")
+        at = lines.index(
+            f"platforms without memory: webhook, msgraph_webhook, telegram (from {NO_MEMORY})"
+        )
         self.assertFalse(lines[at + 1].startswith("  note:"), lines[at + 1])
-        self.assertEqual(line_of(out, "platform telegram "),
-                         f"platform telegram (no saved list): memory on, oracle on; {ON_THE_LIST}")
+        self.assertEqual(
+            line_of(out, "platform telegram "),
+            f"platform telegram (no saved list): memory on, oracle on; {ON_THE_LIST}",
+        )
         self.assertTrue(line_of(out, "platform webhook ").endswith(ON_THE_LIST))
-        self.assertTrue(line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes"))
+        self.assertTrue(
+            line_of(out, "platform cli ").endswith("the oracle_* tools reach it: yes")
+        )
         self.assertEqual((code, last_line(out)), (0, "doctor: OK"))
 
     def test_a_list_that_lacks_one_default_platform_says_which(self):
@@ -429,40 +631,63 @@ class TestPlatformsWithoutMemory(unittest.TestCase):
         # the provider is told the platform of the session, so a list that names cli does not name tui
         _, out, _ = self.run_with("cli", platforms=("cli", "tui"))
         self.assertTrue(line_of(out, "platform cli ").endswith(ON_THE_LIST))
-        self.assertTrue(line_of(out, "platform tui ").endswith("the oracle_* tools reach it: yes"))
+        self.assertTrue(
+            line_of(out, "platform tui ").endswith("the oracle_* tools reach it: yes")
+        )
 
     def test_an_invalid_value_is_a_problem(self):
         code, out, err = self.run_with("webhook, tele gram")
         why = "entry 2 is not a platform name (letters, digits, '_' and '-')"
-        self.assertEqual(line_of(out, "platforms without memory: "),
-                         f"platforms without memory: every platform: {NO_MEMORY} is not valid ({why})")
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            f"platforms without memory: every platform: {NO_MEMORY} is not valid ({why})",
+        )
         for name in ("cli", "telegram", "webhook"):
-            self.assertTrue(line_of(out, f"platform {name} ").endswith(
-                f"no memory for a session of this platform: {NO_MEMORY} is not valid"), name)
+            self.assertTrue(
+                line_of(out, f"platform {name} ").endswith(
+                    f"no memory for a session of this platform: {NO_MEMORY} is not valid"
+                ),
+                name,
+            )
         self.assertEqual(code, 1)
         self.assertEqual(
             err,
             f"PROBLEM: {NO_MEMORY} is not valid ({why}), so no session of any platform gets memory: correct it in "
             "the profile's .env and restart Hermes\n",
         )
-        self.assertEqual(last_line(out), "doctor: FAILED: 1 problem, see the PROBLEM line")
+        self.assertEqual(
+            last_line(out), "doctor: FAILED: 1 problem, see the PROBLEM line"
+        )
         self.assertNotIn("tele gram", out + err)
 
     def test_the_list_is_reported_without_hermes_too(self):
         with no_hermes():
             _, out, _ = run_doctor(env=dict(SETTINGS, **{NO_MEMORY: "email"}))
-        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: email (from {NO_MEMORY})")
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            f"platforms without memory: email (from {NO_MEMORY})",
+        )
         self.assertNotRegex(out, r"(?m)^platform ")
 
     def test_a_list_that_cannot_be_read_is_not_checked(self):
-        with fake_hermes({}), patch.object(oracle_plugin, "_no_memory_list", side_effect=RuntimeError("SECRET")):
+        with (
+            fake_hermes({}),
+            patch.object(
+                oracle_plugin, "_no_memory_list", side_effect=RuntimeError("SECRET")
+            ),
+        ):
             code, out, err = run_doctor()
-        self.assertEqual(line_of(out, "platforms without memory: "), "platforms without memory: NOT READ (RuntimeError)")
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            "platforms without memory: NOT READ (RuntimeError)",
+        )
         self.assertNotIn("SECRET", out + err)
         self.assertEqual(code, 3)
         self.assertIn("the platforms without memory", last_line(out))
         # the platforms are still reported, by their toolsets alone
-        self.assertTrue(line_of(out, "platform webhook ").endswith("only through the tool catalog"))
+        self.assertTrue(
+            line_of(out, "platform webhook ").endswith("only through the tool catalog")
+        )
 
     def test_the_list_is_the_one_of_the_copy_hermes_loads(self):
         other = types.ModuleType("another_oracle_plugin_with_its_own_list")
@@ -475,9 +700,15 @@ class TestPlatformsWithoutMemory(unittest.TestCase):
             pass
 
         Provider.__module__ = other.__name__
-        with patch.dict(sys.modules, {other.__name__: other}), fake_hermes({}, provider=Provider()):
+        with (
+            patch.dict(sys.modules, {other.__name__: other}),
+            fake_hermes({}, provider=Provider()),
+        ):
             _, out, _ = run_doctor()
-        self.assertEqual(line_of(out, "platforms without memory: "), f"platforms without memory: matrix (from {NO_MEMORY})")
+        self.assertEqual(
+            line_of(out, "platforms without memory: "),
+            f"platforms without memory: matrix (from {NO_MEMORY})",
+        )
 
     def test_a_loaded_copy_without_the_list_is_not_answered_from_this_script(self):
         older = types.ModuleType("older_oracle_plugin_without_the_list")
@@ -488,7 +719,10 @@ class TestPlatformsWithoutMemory(unittest.TestCase):
             pass
 
         Provider.__module__ = older.__name__
-        with patch.dict(sys.modules, {older.__name__: older}), fake_hermes({}, provider=Provider()):
+        with (
+            patch.dict(sys.modules, {older.__name__: older}),
+            fake_hermes({}, provider=Provider()),
+        ):
             code, out, _ = run_doctor()
         self.assertEqual(
             line_of(out, "platforms without memory: "),
@@ -510,7 +744,9 @@ class TestConfigurationNotRead(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertNotIn("doctor: OK", out)
         verdict = last_line(out)
-        self.assertTrue(verdict.startswith("doctor: INCOMPLETE: not checked: "), verdict)
+        self.assertTrue(
+            verdict.startswith("doctor: INCOMPLETE: not checked: "), verdict
+        )
         for what in ("memory.provider", "memory switches", "toolsets"):
             self.assertIn(what, verdict)
         self.assertNotRegex(out, r"(?m)^platform ")
@@ -519,13 +755,18 @@ class TestConfigurationNotRead(unittest.TestCase):
         with no_hermes():
             _, out, _ = run_doctor()
         self.assertIn("NOT READ", line_of(out, "hermes configuration: "))
-        self.assertIn("this interpreter cannot import Hermes", line_of(out, "hermes configuration: "))
-        how = out[out.index("hermes configuration: "):]
+        self.assertIn(
+            "this interpreter cannot import Hermes",
+            line_of(out, "hermes configuration: "),
+        )
+        how = out[out.index("hermes configuration: ") :]
         self.assertIn("scripts/doctor.py --env-file", how)
         self.assertIn("`hermes doctor`", how)
         self.assertIn("/bin/python", how)
 
-    def test_a_problem_still_decides_the_exit_code_and_the_skipped_checks_are_named(self):
+    def test_a_problem_still_decides_the_exit_code_and_the_skipped_checks_are_named(
+        self,
+    ):
         env = {k: v for k, v in SETTINGS.items() if k != "OCI_DB_DSN"}
         with no_hermes(), patch.dict(os.environ):
             os.environ.pop("OCI_DB_DSN", None)
@@ -586,7 +827,10 @@ class TestProviderSelection(unittest.TestCase):
                 problem = line_of(err, "PROBLEM: memory.provider")
                 self.assertIn("is not set", problem)
                 self.assertIn("hermes config set memory.provider oracle", problem)
-                self.assertTrue(last_line(out).startswith("doctor: FAILED: 1 problem"), last_line(out))
+                self.assertTrue(
+                    last_line(out).startswith("doctor: FAILED: 1 problem"),
+                    last_line(out),
+                )
 
     def test_another_provider_is_a_problem_that_names_it(self):
         with fake_hermes({"memory": {"provider": "honcho"}}):
@@ -596,12 +840,16 @@ class TestProviderSelection(unittest.TestCase):
         self.assertIn("is `honcho`", line_of(err, "PROBLEM: memory.provider"))
         # the toolsets are still shown, as they apply once the provider is selected
         self.assertRegex(out, r"(?m)^platform cli ")
-        self.assertEqual(line_of(out, "toolsets, as Hermes resolves them"),
-                         "toolsets, as Hermes resolves them for a new session (they apply once memory.provider is oracle):")
+        self.assertEqual(
+            line_of(out, "toolsets, as Hermes resolves them"),
+            "toolsets, as Hermes resolves them for a new session (they apply once memory.provider is oracle):",
+        )
         with fake_hermes({}):
             _, out, _ = run_doctor()
-        self.assertEqual(line_of(out, "toolsets, as Hermes resolves them"),
-                         "toolsets, as Hermes resolves them for a new session:")
+        self.assertEqual(
+            line_of(out, "toolsets, as Hermes resolves them"),
+            "toolsets, as Hermes resolves them for a new session:",
+        )
 
     def test_a_value_that_is_no_provider_name_is_not_echoed(self):
         with fake_hermes({"memory": {"provider": f"x {SECRET_PASSWORD}"}}):
@@ -616,22 +864,34 @@ class TestProviderSelection(unittest.TestCase):
             code, out, err = run_doctor()
         self.assertEqual(calls, [("load_memory_provider", "oracle")])
         self.assertEqual(code, 1)
-        self.assertIn("PROBLEM: Hermes does not load a memory provider named `oracle`", err)
+        self.assertIn(
+            "PROBLEM: Hermes does not load a memory provider named `oracle`", err
+        )
         self.assertNotRegex(out, r"(?m)^platform ")
         self.assertTrue(last_line(out).startswith("doctor: FAILED: 1 problem"))
 
     def test_a_plugin_whose_loading_raises_is_a_problem_too(self):
         with fake_hermes({}):
-            sys.modules["plugins.memory"].load_memory_provider = MagicMock(side_effect=RuntimeError(SECRET_PASSWORD))
+            sys.modules["plugins.memory"].load_memory_provider = MagicMock(
+                side_effect=RuntimeError(SECRET_PASSWORD)
+            )
             code, out, err = run_doctor()
         self.assertEqual(code, 1)
-        self.assertEqual(line_of(out, "plugin as Hermes loads it: "), "plugin as Hermes loads it: NOT LOADED (RuntimeError)")
-        self.assertIn("PROBLEM: Hermes does not load a memory provider named `oracle`", err)
+        self.assertEqual(
+            line_of(out, "plugin as Hermes loads it: "),
+            "plugin as Hermes loads it: NOT LOADED (RuntimeError)",
+        )
+        self.assertIn(
+            "PROBLEM: Hermes does not load a memory provider named `oracle`", err
+        )
         self.assertNotIn(SECRET_PASSWORD, out + err)
 
     def test_the_name_asked_for_is_the_providers_own(self):
         self.assertEqual(doctor._PROVIDER, oracle_plugin.OracleMemoryProvider().name)
-        self.assertRegex((REPO / "plugin.yaml").read_text(encoding="utf-8"), rf"(?m)^name: {doctor._PROVIDER}$")
+        self.assertRegex(
+            (REPO / "plugin.yaml").read_text(encoding="utf-8"),
+            rf"(?m)^name: {doctor._PROVIDER}$",
+        )
 
     def test_a_copy_of_the_plugin_without_the_resolvers_is_not_asked(self):
         older = types.ModuleType("older_oracle_plugin")
@@ -642,7 +902,10 @@ class TestProviderSelection(unittest.TestCase):
             pass
 
         Provider.__module__ = older.__name__
-        with patch.dict(sys.modules, {older.__name__: older}), fake_hermes({}, provider=Provider()):
+        with (
+            patch.dict(sys.modules, {older.__name__: older}),
+            fake_hermes({}, provider=Provider()),
+        ):
             code, out, err = run_doctor()
         self.assertEqual(code, 3, out + err)
         self.assertIn("1.1.200", line_of(out, "plugin as Hermes loads it: "))
@@ -653,9 +916,13 @@ class TestProviderSelection(unittest.TestCase):
     def test_the_copy_hermes_loads_is_named_when_it_is_not_this_one(self):
         with fake_hermes({}):
             _, out, _ = run_doctor()
-            self.assertEqual(line_of(out, "plugin as Hermes loads it: "),
-                             f"plugin as Hermes loads it: version {oracle_plugin.__version__}")
-            with patch.object(oracle_plugin, "__file__", str(REPO / "elsewhere" / "__init__.py")):
+            self.assertEqual(
+                line_of(out, "plugin as Hermes loads it: "),
+                f"plugin as Hermes loads it: version {oracle_plugin.__version__}",
+            )
+            with patch.object(
+                oracle_plugin, "__file__", str(REPO / "elsewhere" / "__init__.py")
+            ):
                 _, out, _ = run_doctor()
         self.assertIn("another copy", line_of(out, "plugin as Hermes loads it: "))
 
@@ -680,26 +947,46 @@ class TestRulesAndSwitches(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 with fake_hermes({}):
-                    _, out, _ = run_doctor(env=dict(SETTINGS, HERMES_ORACLE_OPTIONAL_RULES=raw))
-                self.assertEqual(line_of(out, "optional rules in force: "), f"optional rules in force: {shown}")
+                    _, out, _ = run_doctor(
+                        env=dict(SETTINGS, HERMES_ORACLE_OPTIONAL_RULES=raw)
+                    )
+                self.assertEqual(
+                    line_of(out, "optional rules in force: "),
+                    f"optional rules in force: {shown}",
+                )
                 with patch.dict(os.environ, {"HERMES_ORACLE_OPTIONAL_RULES": raw}):
                     provider_reads = oracle_plugin._read_tuning()["optional_rules"]
                 self.assertEqual(set(shown.split(", ")) - {"none"}, set(provider_reads))
 
     def test_the_rules_are_reported_without_hermes_too(self):
         with no_hermes():
-            _, out, _ = run_doctor(env=dict(SETTINGS, HERMES_ORACLE_OPTIONAL_RULES="oracle_only"))
-        self.assertEqual(line_of(out, "optional rules in force: "), "optional rules in force: oracle_only")
+            _, out, _ = run_doctor(
+                env=dict(SETTINGS, HERMES_ORACLE_OPTIONAL_RULES="oracle_only")
+            )
+        self.assertEqual(
+            line_of(out, "optional rules in force: "),
+            "optional rules in force: oracle_only",
+        )
 
     def test_the_rules_can_come_from_the_env_file(self):
         with tempfile.TemporaryDirectory() as td, no_hermes(), patch.dict(os.environ):
             env_file = Path(td) / "env"
-            env_file.write_text("HERMES_ORACLE_OPTIONAL_RULES=write_ahead\n", encoding="utf-8")
+            env_file.write_text(
+                "HERMES_ORACLE_OPTIONAL_RULES=write_ahead\n", encoding="utf-8"
+            )
             _, out, _ = run_doctor(argv=["--env-file", str(env_file)])
-        self.assertEqual(line_of(out, "optional rules in force: "), "optional rules in force: write_ahead")
+        self.assertEqual(
+            line_of(out, "optional rules in force: "),
+            "optional rules in force: write_ahead",
+        )
 
     def test_rules_that_cannot_be_read_are_not_checked(self):
-        with fake_hermes({}), patch.object(oracle_plugin, "_read_tuning", side_effect=KeyError(SECRET_PASSWORD)):
+        with (
+            fake_hermes({}),
+            patch.object(
+                oracle_plugin, "_read_tuning", side_effect=KeyError(SECRET_PASSWORD)
+            ),
+        ):
             code, out, err = run_doctor()
         self.assertEqual(code, 3, out + err)
         self.assertIn("NOT READ (KeyError)", line_of(out, "optional rules in force: "))
@@ -707,26 +994,47 @@ class TestRulesAndSwitches(unittest.TestCase):
         self.assertNotIn(SECRET_PASSWORD, out + err)
 
     def test_both_switches_are_reported_as_hermes_reads_them(self):
-        for memory, profile in ((True, True), (False, True), (True, False), ("false", "off")):
+        for memory, profile in (
+            (True, True),
+            (False, True),
+            (True, False),
+            ("false", "off"),
+        ):
             with self.subTest(memory=memory, profile=profile):
-                config = {"memory": {"memory_enabled": memory, "user_profile_enabled": profile}}
+                config = {
+                    "memory": {
+                        "memory_enabled": memory,
+                        "user_profile_enabled": profile,
+                    }
+                }
                 with fake_hermes(config):
                     code, out, _ = run_doctor()
-                self.assertEqual(line_of(out, "memory.memory_enabled: "),
-                                 f"memory.memory_enabled: {'on' if _truthy(memory) else 'off'}")
-                self.assertEqual(line_of(out, "memory.user_profile_enabled: "),
-                                 f"memory.user_profile_enabled: {'on' if _truthy(profile) else 'off'}")
+                self.assertEqual(
+                    line_of(out, "memory.memory_enabled: "),
+                    f"memory.memory_enabled: {'on' if _truthy(memory) else 'off'}",
+                )
+                self.assertEqual(
+                    line_of(out, "memory.user_profile_enabled: "),
+                    f"memory.user_profile_enabled: {'on' if _truthy(profile) else 'off'}",
+                )
                 self.assertEqual(code, 0)
 
     def test_switches_default_to_on(self):
         with fake_hermes({}):
             _, out, _ = run_doctor()
-        self.assertEqual(line_of(out, "memory.memory_enabled: "), "memory.memory_enabled: on")
-        self.assertEqual(line_of(out, "memory.user_profile_enabled: "), "memory.user_profile_enabled: on")
+        self.assertEqual(
+            line_of(out, "memory.memory_enabled: "), "memory.memory_enabled: on"
+        )
+        self.assertEqual(
+            line_of(out, "memory.user_profile_enabled: "),
+            "memory.user_profile_enabled: on",
+        )
 
     def test_switches_hermes_cannot_read_are_not_checked(self):
         with fake_hermes({}):
-            sys.modules["tools.memory_tool"].get_builtin_memory_store_flags = MagicMock(side_effect=ValueError("x"))
+            sys.modules["tools.memory_tool"].get_builtin_memory_store_flags = MagicMock(
+                side_effect=ValueError("x")
+            )
             code, out, _ = run_doctor()
         self.assertEqual(code, 3)
         self.assertIn("NOT READ (ValueError)", line_of(out, "memory.memory_enabled"))
@@ -739,12 +1047,16 @@ class TestProblems(unittest.TestCase):
             code, out, err = run_doctor()
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(last_line(out), "doctor: OK")
-        self.assertEqual(line_of(out, "version: "), f"version: {oracle_plugin.__version__}")
+        self.assertEqual(
+            line_of(out, "version: "), f"version: {oracle_plugin.__version__}"
+        )
         self.assertEqual(line_of(out, "probe: "), "probe: SELECT 1 ok")
 
     def test_a_failed_probe_is_exit_1_whatever_the_toolsets_say(self):
         with fake_hermes(toolset_config(False, False, saved=True)):
-            code, out, err = run_doctor(probe=(False, "connect failed: ORA-12541 (OperationalError)"))
+            code, out, err = run_doctor(
+                probe=(False, "connect failed: ORA-12541 (OperationalError)")
+            )
         self.assertEqual(code, 1)
         self.assertIn("PROBLEM: database probe failed", err)
         verdict = last_line(out)
@@ -755,20 +1067,37 @@ class TestProblems(unittest.TestCase):
         with fake_hermes({}), patch.dict(os.environ):
             for name in SETTINGS:
                 os.environ.pop(name, None)
-            code, out, err = run_doctor(env={}, driver=(False, "No module named 'oracledb'"), probe=None)
+            code, out, err = run_doctor(
+                env={}, driver=(False, "No module named 'oracledb'"), probe=None
+            )
         self.assertEqual(code, 1)
         self.assertEqual(line_of(out, "settings set: "), "settings set: (none)")
         self.assertIn("PROBLEM: oracledb does not import in this interpreter", err)
-        self.assertIn("PROBLEM: missing required settings: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN", err)
+        self.assertIn(
+            "PROBLEM: missing required settings: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN",
+            err,
+        )
         self.assertNotIn("probe:", out)
-        self.assertTrue(last_line(out).startswith("doctor: FAILED: 2 problems"), last_line(out))
+        self.assertTrue(
+            last_line(out).startswith("doctor: FAILED: 2 problems"), last_line(out)
+        )
 
     def test_the_exit_codes_are_the_documented_ones(self):
         doc = doctor.__doc__
-        for code, word in ((0, "OK"), (0, "ATTENTION"), (1, "FAILED"), (3, "INCOMPLETE")):
+        for code, word in (
+            (0, "OK"),
+            (0, "ATTENTION"),
+            (1, "FAILED"),
+            (3, "INCOMPLETE"),
+        ):
             self.assertRegex(doc, rf"(?m)^\s+{code}\s+doctor: {word}\b")
         install = (REPO / "INSTALL.md").read_text(encoding="utf-8")
-        for word in ("doctor: OK", "doctor: ATTENTION", "doctor: INCOMPLETE", "doctor: FAILED"):
+        for word in (
+            "doctor: OK",
+            "doctor: ATTENTION",
+            "doctor: INCOMPLETE",
+            "doctor: FAILED",
+        ):
             self.assertIn(word, install)
 
 
@@ -780,23 +1109,38 @@ class TestRunAsAScript(unittest.TestCase):
         import importlib.util
 
         if importlib.util.find_spec("hermes_cli") is not None:
-            self.skipTest("this interpreter has Hermes: the run would read a Hermes configuration")
+            self.skipTest(
+                "this interpreter has Hermes: the run would read a Hermes configuration"
+            )
 
     def _run(self, **env):
         import subprocess
 
         with tempfile.TemporaryDirectory() as home:
             return subprocess.run(
-                [sys.executable, str(REPO / "scripts" / "doctor.py")], cwd=home,
-                env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "HOME": home, **env},
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, check=False,
+                [sys.executable, str(REPO / "scripts" / "doctor.py")],
+                cwd=home,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "LANG": "en_US.UTF-8",
+                    "HOME": home,
+                    **env,
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=120,
+                check=False,
             )
 
     def test_no_settings_and_no_hermes(self):
         proc = self._run()
         out = proc.stdout
         self.assertEqual(proc.returncode, 1, out)
-        self.assertIn("PROBLEM: missing required settings: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN", out)
+        self.assertIn(
+            "PROBLEM: missing required settings: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN",
+            out,
+        )
         self.assertEqual(
             line_of(out, "hermes configuration: "),
             "hermes configuration: NOT READ: this interpreter cannot import Hermes (no module hermes_cli)",
@@ -808,12 +1152,16 @@ class TestRunAsAScript(unittest.TestCase):
         self.assertNotIn("doctor: OK", out)
         # the PROBLEM lines follow the report, and the verdict is the last line of the two streams together
         self.assertLess(out.index("optional rules in force: "), out.index("PROBLEM: "))
-        self.assertRegex(last_line(out), r"^doctor: FAILED: \d problems?, see the PROBLEM lines?; not checked: memory\.provider, ")
+        self.assertRegex(
+            last_line(out),
+            r"^doctor: FAILED: \d problems?, see the PROBLEM lines?; not checked: memory\.provider, ",
+        )
 
     def test_the_rules_of_the_environment(self):
         proc = self._run(HERMES_ORACLE_OPTIONAL_RULES="oracle_only,write_ahead")
         self.assertEqual(
-            line_of(proc.stdout, "optional rules in force: "), "optional rules in force: oracle_only, write_ahead"
+            line_of(proc.stdout, "optional rules in force: "),
+            "optional rules in force: oracle_only, write_ahead",
         )
 
 
@@ -826,7 +1174,11 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
             self.assertNotIn(secret, text)
 
     def test_a_full_report_carries_no_setting_value(self):
-        for config in ({}, toolset_config(False, False, saved=True), {"memory": {"provider": ""}}):
+        for config in (
+            {},
+            toolset_config(False, False, saved=True),
+            {"memory": {"provider": ""}},
+        ):
             with fake_hermes(config):
                 _, out, err = run_doctor()
             self._assert_clean(out + err)
@@ -843,7 +1195,9 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
             for name in SETTINGS:
                 os.environ.pop(name, None)
             env_file = Path(td) / "env"
-            env_file.write_text("".join(f"{k}='{v}'\n" for k, v in SETTINGS.items()), encoding="utf-8")
+            env_file.write_text(
+                "".join(f"{k}='{v}'\n" for k, v in SETTINGS.items()), encoding="utf-8"
+            )
             code, out, err = run_doctor(argv=["--env-file", str(env_file)], env={})
         self.assertEqual(code, 3, out + err)
         self.assertIn("OCI_DB_DSN", line_of(out, "settings set: "))
@@ -856,35 +1210,60 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
             f"user {SECRET_USER}/{SECRET_PASSWORD}"
         )
         driver = sys.modules["oracledb"]
-        with fake_hermes({}), patch.object(driver, "connect", side_effect=OSError(message)) as connect:
+        with (
+            fake_hermes({}),
+            patch.object(driver, "connect", side_effect=OSError(message)) as connect,
+        ):
             code, out, err = run_doctor(probe=None)
         self.assertEqual(connect.call_count, 1)
         self.assertEqual(code, 1)
-        self.assertEqual(line_of(out, "probe: "), "probe: connect failed: DPY-6005, ORA-12541 (OSError)")
+        self.assertEqual(
+            line_of(out, "probe: "),
+            "probe: connect failed: DPY-6005, ORA-12541 (OSError)",
+        )
         self.assertIn("PROBLEM: database probe failed", err)
         self._assert_clean(out + err)
 
     def test_a_failed_statement_is_reported_by_its_error_codes_only(self):
         conn = MagicMock()
         cursor = conn.cursor.return_value.__enter__.return_value
-        cursor.execute.side_effect = RuntimeError(f"ORA-00942 for {SECRET_USER}.T at {SECRET_DSN}")
-        with fake_hermes({}), patch.object(sys.modules["oracledb"], "connect", return_value=conn):
+        cursor.execute.side_effect = RuntimeError(
+            f"ORA-00942 for {SECRET_USER}.T at {SECRET_DSN}"
+        )
+        with (
+            fake_hermes({}),
+            patch.object(sys.modules["oracledb"], "connect", return_value=conn),
+        ):
             code, out, err = run_doctor(probe=None)
         self.assertEqual(code, 1)
-        self.assertEqual(line_of(out, "probe: "), "probe: SELECT 1 failed: ORA-00942 (RuntimeError)")
+        self.assertEqual(
+            line_of(out, "probe: "), "probe: SELECT 1 failed: ORA-00942 (RuntimeError)"
+        )
         conn.close.assert_called_once_with()
         self._assert_clean(out + err)
 
     def test_an_error_without_a_code_shows_its_type_alone(self):
-        with fake_hermes({}), patch.object(sys.modules["oracledb"], "connect", side_effect=ValueError(SECRET_DSN)):
+        with (
+            fake_hermes({}),
+            patch.object(
+                sys.modules["oracledb"], "connect", side_effect=ValueError(SECRET_DSN)
+            ),
+        ):
             _, out, err = run_doctor(probe=None)
-        self.assertEqual(line_of(out, "probe: "), "probe: connect failed: no error code (ValueError)")
+        self.assertEqual(
+            line_of(out, "probe: "), "probe: connect failed: no error code (ValueError)"
+        )
         self._assert_clean(out + err)
 
     def test_the_probe_runs_one_statement_and_closes_the_connection(self):
         conn = MagicMock()
         cursor = conn.cursor.return_value.__enter__.return_value
-        with fake_hermes({}), patch.object(sys.modules["oracledb"], "connect", return_value=conn) as connect:
+        with (
+            fake_hermes({}),
+            patch.object(
+                sys.modules["oracledb"], "connect", return_value=conn
+            ) as connect,
+        ):
             code, out, err = run_doctor(probe=None)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(line_of(out, "probe: "), "probe: SELECT 1 ok")
@@ -895,8 +1274,13 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
         self._assert_clean(out + err)
 
     def test_no_probe_without_the_settings(self):
-        with no_hermes(), patch.dict(os.environ), \
-                patch.object(sys.modules["oracledb"], "connect", side_effect=AssertionError("no")) as connect:
+        with (
+            no_hermes(),
+            patch.dict(os.environ),
+            patch.object(
+                sys.modules["oracledb"], "connect", side_effect=AssertionError("no")
+            ) as connect,
+        ):
             for name in SETTINGS:
                 os.environ.pop(name, None)
             code, out, _ = run_doctor(env={}, probe=None)
@@ -908,7 +1292,7 @@ class TestNothingSecretIsPrinted(unittest.TestCase):
         # As tests/test_script_hygiene.py does for every script: by the source.
         src = (REPO / "scripts" / "doctor.py").read_text(encoding="utf-8")
         self.assertNotRegex(src, r'Path\.home\(\)\s*/\s*"\.hermes"')
-        self.assertNotIn(".env\"", src)
+        self.assertNotIn('.env"', src)
         for statement in re.findall(r"print\((?:[^()]|\([^()]*\))*\)", src):
             self.assertNotRegex(statement, r"environ(\.get)?[\[(]", statement)
             self.assertNotIn("connect_kwargs", statement)

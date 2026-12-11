@@ -41,7 +41,9 @@ import __init__ as oracle_plugin  # noqa: E402
 
 SESSION = "sess-9"
 USER = "please remember that the deploy window is Tuesday"
-MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+MESSAGES = [
+    {"role": "user", "content": "a message long enough to be kept as session notes"}
+]
 ZERO = {"background": 0, "lifecycle": 0}
 LOGON = "ORA-01017: invalid credential name or password; logon denied"
 
@@ -53,19 +55,60 @@ API = {"platform": "api_server", "user_id": "api"}
 # name, HERMES_ORACLE_SCOPE_MODE, HERMES_ORACLE_SCOPE_API_SESSION, what Hermes
 # passes to initialize(), words of the refusal.
 REFUSED = (
-    ("API session without a key, auto: no memory", "auto", "", API, "so it has no memory"),
-    ("API session without a key, required", "required", "", API, "without a session route or key"),
-    ("route, setting unset, required", "required", "", dict(API, gateway_session_key=ROUTE_USER), "is not set"),
-    ("route that names no user, required", "required", "owui", dict(API, gateway_session_key=ROUTE_NOBODY),
-     "names no user"),
-    ("other platform without an identity, required", "required", "", {"platform": "telegram"},
-     "no session key or user id"),
-    ("fork whose parent has no live provider", "auto", "",
-     {"platform": "subagent", "agent_context": "subagent", "parent_session_id": "parent-gone"},
-     "parent session has no live memory provider"),
+    (
+        "API session without a key, auto: no memory",
+        "auto",
+        "",
+        API,
+        "so it has no memory",
+    ),
+    (
+        "API session without a key, required",
+        "required",
+        "",
+        API,
+        "without a session route or key",
+    ),
+    (
+        "route, setting unset, required",
+        "required",
+        "",
+        dict(API, gateway_session_key=ROUTE_USER),
+        "is not set",
+    ),
+    (
+        "route that names no user, required",
+        "required",
+        "owui",
+        dict(API, gateway_session_key=ROUTE_NOBODY),
+        "names no user",
+    ),
+    (
+        "other platform without an identity, required",
+        "required",
+        "",
+        {"platform": "telegram"},
+        "no session key or user id",
+    ),
+    (
+        "fork whose parent has no live provider",
+        "auto",
+        "",
+        {
+            "platform": "subagent",
+            "agent_context": "subagent",
+            "parent_session_id": "parent-gone",
+        },
+        "parent session has no live memory provider",
+    ),
     ("unknown mode", "strict", "", {"platform": "cli"}, "is not one of"),
-    ("setting that cannot be read", "auto", "nosuchpreset", dict(API, gateway_session_key=ROUTE_USER),
-     "neither a known preset"),
+    (
+        "setting that cannot be read",
+        "auto",
+        "nosuchpreset",
+        dict(API, gateway_session_key=ROUTE_USER),
+        "neither a known preset",
+    ),
 )
 
 # The closing sentence of the prompt block of a provider without a pool.
@@ -74,15 +117,30 @@ OUTAGE = "The oracle_ tools fail until it is reachable."
 ORACLE_ONLY = "No memory store is available. Local memory is prohibited."
 
 
-def _start(mode, setting="", *, home, rules="", provider=None, session_id=SESSION, pool=None, fail="",
-           password="pw", **kwargs):
+def _start(
+    mode,
+    setting="",
+    *,
+    home,
+    rules="",
+    provider=None,
+    session_id=SESSION,
+    pool=None,
+    fail="",
+    password="pw",
+    **kwargs,
+):
     """initialize() as Hermes calls it; returns (provider, the pool builder mock).
 
     The builder is replaced. With *pool* it leaves that pool, as a start-up
     that worked does; with *fail* it leaves none and that error, as a logon
     the database refused does. A refusal never reaches it."""
-    secrets = {"OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM", "HERMES_ORACLE_SCOPE_MODE": mode,
-               "HERMES_ORACLE_CAPTURE": "all"}
+    secrets = {
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        "HERMES_ORACLE_SCOPE_MODE": mode,
+        "HERMES_ORACLE_CAPTURE": "all",
+    }
     if password:
         secrets["OCI_DB_PASSWORD"] = password
     if setting:
@@ -98,8 +156,12 @@ def _start(mode, setting="", *, home, rules="", provider=None, session_id=SESSIO
         else:
             p._pool, p._initialized, p._init_error = None, False, fail
 
-    with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-            patch.object(p, "_initialize_pool_locked", side_effect=build) as builder:
+    with (
+        patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+        ),
+        patch.object(p, "_initialize_pool_locked", side_effect=build) as builder,
+    ):
         p.initialize(session_id, hermes_home=str(home), **kwargs)
     return p, builder
 
@@ -113,7 +175,9 @@ def _settle(p):
     deadline = time.monotonic() + 10
     while p._write_queue.unfinished_tasks and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert not p._write_queue.unfinished_tasks, "the background writer did not finish its queue"
+    assert (
+        not p._write_queue.unfinished_tasks
+    ), "the background writer did not finish its queue"
     p._write_stop.set()
     if p._write_worker is not None:
         p._write_worker.join(10)
@@ -168,8 +232,10 @@ class TestARefusedSessionLosesNothing(_Case):
         for case in REFUSED:
             with self.subTest(case[0]):
                 p = self.refused(case)
-                with patch.object(p, "_insert") as insert, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    patch.object(p, "_insert") as insert,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     for n in range(3):
                         p.sync_turn(f"{USER} ({n})", "noted", session_id=SESSION)
                     p.on_session_end(MESSAGES)
@@ -185,7 +251,11 @@ class TestARefusedSessionLosesNothing(_Case):
                     p.sync_turn(f"{USER} ({n})", "noted", session_id=SESSION)
                 p.on_session_end(MESSAGES)
                 for tool in sorted(oracle_plugin.OracleMemoryProvider._TOOL_HANDLERS):
-                    reply = json.loads(p.handle_tool_call(tool, {"query": "x", "content": "x", "memory_id": "m"}))
+                    reply = json.loads(
+                        p.handle_tool_call(
+                            tool, {"query": "x", "content": "x", "memory_id": "m"}
+                        )
+                    )
                     self.assertEqual(list(reply), ["error"], tool)
                     self.assertIn(case[4], reply["error"])
 
@@ -194,7 +264,9 @@ class TestARefusedSessionLosesNothing(_Case):
             with self.subTest(case[0]):
                 p = self.refused(case)
                 with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                    p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id=SESSION)
+                    p._on_skill_lifecycle_impl(
+                        action="used", skill_name="pdf", session_id=SESSION
+                    )
                     p._on_skill_lifecycle_impl(action="loaded", skill_name="pdf")
                 self.assert_nothing_lost(p)
 
@@ -206,8 +278,12 @@ class TestARefusedSessionLosesNothing(_Case):
             with self.subTest(case[0]):
                 p = self.refused(case)
                 with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                    p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
-                    p.on_skill_lifecycle({"action": "loaded", "skill_name": "pdf", "session_id": SESSION})
+                    p.on_skill_lifecycle(
+                        action="used", skill_name="pdf", session_id=SESSION
+                    )
+                    p.on_skill_lifecycle(
+                        {"action": "loaded", "skill_name": "pdf", "session_id": SESSION}
+                    )
                 self.assert_nothing_lost(p)
 
     # What a refused provider says of an event it cannot pass on: the words
@@ -227,11 +303,15 @@ class TestARefusedSessionLosesNothing(_Case):
                 with self.subTest(case[0], sid=sid):
                     p = self.refused(case)
                     with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                        p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=sid)
+                        p.on_skill_lifecycle(
+                            action="used", skill_name="pdf", session_id=sid
+                        )
                     self.assertEqual(_messages(cm), [self.NOT_PASSED_ON % "used"])
                     self.assert_nothing_lost(p)
 
-    def test_an_event_without_a_session_is_not_the_own_one_of_a_session_without_an_id(self):
+    def test_an_event_without_a_session_is_not_the_own_one_of_a_session_without_an_id(
+        self,
+    ):
         # initialize() takes "" for a session id that is not a string: an
         # event that names no session is not that session's own either.
         p = self.refused(REFUSED[1], session_id="")
@@ -240,7 +320,9 @@ class TestARefusedSessionLosesNothing(_Case):
             p.on_skill_lifecycle(action="used", skill_name="pdf")
         self.assertEqual(_messages(cm), [self.NOT_PASSED_ON % "used"])
 
-    def test_past_the_bound_of_the_no_memory_list_its_own_skill_use_event_stays_silent(self):
+    def test_past_the_bound_of_the_no_memory_list_its_own_skill_use_event_stays_silent(
+        self,
+    ):
         # Once the plugin no longer knows every session it refused, an event
         # of a session that is not known to be served is said. The provider
         # of a session refused for its scope knows its own session.
@@ -252,7 +334,9 @@ class TestARefusedSessionLosesNothing(_Case):
                     p = self.refused(case)
                     self.assertEqual(p._no_memory, "")
                     with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                        p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
+                        p.on_skill_lifecycle(
+                            action="used", skill_name="pdf", session_id=SESSION
+                        )
                     self.assert_nothing_lost(p)
 
     def test_a_fork_refused_because_its_parent_is_not_known_keeps_its_report(self):
@@ -261,12 +345,19 @@ class TestARefusedSessionLosesNothing(_Case):
         # event is said, at its own provider too: the silence above is for a
         # session that was refused for its scope only.
         with patch.object(oracle_plugin, "_NO_MEMORY_FORGOT", True):
-            p, builder = _start("off", home=self.home, platform="subagent", agent_context="subagent",
-                                parent_session_id="never-seen")
+            p, builder = _start(
+                "off",
+                home=self.home,
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="never-seen",
+            )
             builder.assert_not_called()
             self.assertEqual(p._no_memory, oracle_plugin._NO_MEMORY_UNKNOWN)
             with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
+                p.on_skill_lifecycle(
+                    action="used", skill_name="pdf", session_id=SESSION
+                )
         self.assertEqual(len(_messages(cm)), 1, _messages(cm))
         self.assertIn("is not known to be a served one", _messages(cm)[0])
         self.assert_nothing_lost(p)
@@ -277,11 +368,20 @@ class TestARefusedSessionLosesNothing(_Case):
         # too. Here the two refusals differ: a session of a platform on the
         # no-memory list has every skill event of its own dropped in silence.
         for case in REFUSED:
-            for action in ("created", "edited", "patched", "installed", "restored", "archived"):
+            for action in (
+                "created",
+                "edited",
+                "patched",
+                "installed",
+                "restored",
+                "archived",
+            ):
                 with self.subTest(case[0], action=action):
                     p = self.refused(case)
                     with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                        p.on_skill_lifecycle(action=action, skill_name="pdf", session_id=SESSION)
+                        p.on_skill_lifecycle(
+                            action=action, skill_name="pdf", session_id=SESSION
+                        )
                     self.assertEqual(_messages(cm), [self.NOT_PASSED_ON % action])
                     self.assert_nothing_lost(p)
 
@@ -292,7 +392,9 @@ class TestARefusedSessionLosesNothing(_Case):
             p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
         self.assertEqual(
             _messages(cm),
-            ["on_skill_lifecycle: dropping used event for skill 'pdf': no usable Oracle provider in this process"],
+            [
+                "on_skill_lifecycle: dropping used event for skill 'pdf': no usable Oracle provider in this process"
+            ],
         )
         self.assertEqual(p.health()["write_drops"], {"background": 0, "lifecycle": 1})
 
@@ -304,7 +406,13 @@ class TestARefusedProviderIsNotOpenedAgain(_Case):
     opens none until initialize() is called again."""
 
     def served_then_refused(self, case=REFUSED[4]):
-        p, _ = _start("required", home=self.home, pool=MagicMock(), session_id="sess-8", platform="cli")
+        p, _ = _start(
+            "required",
+            home=self.home,
+            pool=MagicMock(),
+            session_id="sess-8",
+            platform="cli",
+        )
         self.assertTrue(p._dsn and p._user)
         _name, mode, setting, kwargs, words = case
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
@@ -315,8 +423,14 @@ class TestARefusedProviderIsNotOpenedAgain(_Case):
     @staticmethod
     def events(p, *sids):
         """Deliver one skill event per session id; returns the pool builder mock."""
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: {"OCI_DB_PASSWORD": "pw"}.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked") as builder:
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: {"OCI_DB_PASSWORD": "pw"}.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked") as builder,
+        ):
             for sid in sids:
                 p.on_skill_lifecycle(action="edited", skill_name="pdf", session_id=sid)
         return builder
@@ -336,22 +450,39 @@ class TestARefusedProviderIsNotOpenedAgain(_Case):
                 with oracle_plugin._LIVE_PROVIDERS_LOCK:
                     self.assertNotIn(p, oracle_plugin._LIVE_PROVIDERS)
                 health = p.health()
-                self.assertEqual((health["init_error"], health["scope"], health["pool"]), (reason, "refused", False))
+                self.assertEqual(
+                    (health["init_error"], health["scope"], health["pool"]),
+                    (reason, "refused", False),
+                )
                 self.assert_nothing_lost(p)
 
     def test_the_event_goes_to_another_live_provider(self):
         p = self.served_then_refused()
-        other, _ = _start("off", home=self.home, pool=MagicMock(), session_id="sess-other", platform="cli")
+        other, _ = _start(
+            "off",
+            home=self.home,
+            pool=MagicMock(),
+            session_id="sess-other",
+            platform="cli",
+        )
         oracle_plugin._register_live_provider(other)
-        with patch.object(other, "_on_skill_lifecycle_impl") as stored, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(other, "_on_skill_lifecycle_impl") as stored,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             builder = self.events(p, "sess-other")
         builder.assert_not_called()
         stored.assert_called_once()
 
     def test_an_instance_retired_by_shutdown_is_still_opened_again(self):
         # #40, unchanged: the event of a session whose provider is gone.
-        p, _ = _start("required", home=self.home, pool=MagicMock(), session_id="sess-8", platform="cli")
+        p, _ = _start(
+            "required",
+            home=self.home,
+            pool=MagicMock(),
+            session_id="sess-8",
+            platform="cli",
+        )
         p.shutdown()
         self.assertIsNone(p._pool)
         builder = self.events(p, "sess-gone")
@@ -359,7 +490,14 @@ class TestARefusedProviderIsNotOpenedAgain(_Case):
 
     def test_the_next_start_of_the_instance_decides_anew(self):
         p = self.served_then_refused()
-        _start("required", home=self.home, provider=p, session_id="sess-10", pool=MagicMock(), platform="cli")
+        _start(
+            "required",
+            home=self.home,
+            provider=p,
+            session_id="sess-10",
+            pool=MagicMock(),
+            platform="cli",
+        )
         self.assertEqual((p._init_error, p.health()["scope"]), ("", "global"))
         self.assertTrue(p._revive_with_last_config())
 
@@ -373,7 +511,13 @@ class TestTheSecondStartOfARefusedInstance(_Case):
     is no row of an outage: nothing is said, counted or kept for it, and no
     pool is opened."""
 
-    PLATFORM = ("platform on the no-memory list", "off", "", {"platform": "webhook"}, "is on the plugin's no-memory list")
+    PLATFORM = (
+        "platform on the no-memory list",
+        "off",
+        "",
+        {"platform": "webhook"},
+        "is on the plugin's no-memory list",
+    )
     # Where a start is held: before the no-memory list has decided, before
     # the scope has, and where the refusal is carried out.
     HOLDS = ("_no_memory_list", "_derive_scope", "_fail_closed")
@@ -410,7 +554,9 @@ class TestTheSecondStartOfARefusedInstance(_Case):
         def wait_here(*args, **kwargs):
             if not held:
                 held.append(hold)
-                other = threading.Thread(target=other_thread, name="write-during-a-start")
+                other = threading.Thread(
+                    target=other_thread, name="write-during-a-start"
+                )
                 other.start()
                 other.join(30)
                 assert not other.is_alive(), "the write did not return"
@@ -418,7 +564,9 @@ class TestTheSecondStartOfARefusedInstance(_Case):
 
         with patch.object(target, hold, side_effect=wait_here):
             _, builder = _start(mode, setting, home=self.home, provider=p, **kwargs)
-        self.assertEqual(held, [hold], "the start did not pass the place it was to be held at")
+        self.assertEqual(
+            held, [hold], "the start did not pass the place it was to be held at"
+        )
         if raised:
             raise raised[0]
         builder.assert_not_called()
@@ -434,14 +582,18 @@ class TestTheSecondStartOfARefusedInstance(_Case):
         start: that list answers such an event by the session ids it keeps,
         and it keeps the id after it has carried out the refusal
         (tests/test_no_memory_platforms.py)."""
+
         def during():
             with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
                 p.sync_turn(USER, "noted", session_id=SESSION)
                 p.on_session_end(MESSAGES)
                 p.on_memory_write("add", "memory", "the launch date is the tenth")
                 if case is not self.PLATFORM:
-                    p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=SESSION)
+                    p.on_skill_lifecycle(
+                        action="used", skill_name="pdf", session_id=SESSION
+                    )
             self.assert_nothing_lost(p)
+
         return during
 
     def test_a_write_during_a_start_that_is_refused_again_is_no_row_of_an_outage(self):
@@ -453,18 +605,26 @@ class TestTheSecondStartOfARefusedInstance(_Case):
                     p = self.refused_once(case)
                     self.start_again(p, case, hold, self.writes_of_a_session(p, case))
                     self.assert_nothing_lost(p)
-                    reply = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "m"}))
+                    reply = json.loads(
+                        p.handle_tool_call("oracle_get", {"memory_id": "m"})
+                    )
                     self.assertEqual(list(reply), ["error"])  # no write_loss
 
     def test_the_same_when_the_second_refusal_has_another_reason(self):
-        pairs = ((REFUSED[1], self.PLATFORM), (self.PLATFORM, REFUSED[1]), (REFUSED[4], REFUSED[6]))
+        pairs = (
+            (REFUSED[1], self.PLATFORM),
+            (self.PLATFORM, REFUSED[1]),
+            (REFUSED[4], REFUSED[6]),
+        )
         for first, second in pairs:
             for hold in self.HOLDS:
                 if not self.reaches(second, hold):
                     continue
                 with self.subTest(first[0], then=second[0], hold=hold):
                     p = self.refused_once(first)
-                    self.start_again(p, second, hold, self.writes_of_a_session(p, second))
+                    self.start_again(
+                        p, second, hold, self.writes_of_a_session(p, second)
+                    )
                     self.assert_nothing_lost(p)
 
     def test_a_skill_event_during_such_a_start_opens_no_pool(self):
@@ -475,21 +635,40 @@ class TestTheSecondStartOfARefusedInstance(_Case):
                 if not self.reaches(case, hold):
                     continue
                 with self.subTest(case[0], hold=hold):
-                    p, _ = _start("required", home=self.home, pool=MagicMock(), session_id="sess-8", platform="cli")
+                    p, _ = _start(
+                        "required",
+                        home=self.home,
+                        pool=MagicMock(),
+                        session_id="sess-8",
+                        platform="cli",
+                    )
                     self.assertTrue(p._dsn and p._user)
                     _start(case[1], case[2], home=self.home, provider=p, **case[3])
                     self.assertEqual(p.health()["scope"], "refused")
 
                     def during():
-                        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                            p.on_skill_lifecycle(action="edited", skill_name="pdf", session_id="sess-gone")
-                        self.assertEqual(_messages(cm), [TestARefusedSessionLosesNothing.NOT_PASSED_ON % "edited"])
+                        with self.assertLogs(
+                            oracle_plugin.logger, level="WARNING"
+                        ) as cm:
+                            p.on_skill_lifecycle(
+                                action="edited",
+                                skill_name="pdf",
+                                session_id="sess-gone",
+                            )
+                        self.assertEqual(
+                            _messages(cm),
+                            [TestARefusedSessionLosesNothing.NOT_PASSED_ON % "edited"],
+                        )
                         self.assertIsNone(p._pool)
 
-                    self.start_again(p, case, hold, during)  # asserts that no pool was built
+                    self.start_again(
+                        p, case, hold, during
+                    )  # asserts that no pool was built
                     self.assert_nothing_lost(p)
 
-    def test_an_instance_that_was_an_outage_is_one_until_its_next_start_has_decided(self):
+    def test_an_instance_that_was_an_outage_is_one_until_its_next_start_has_decided(
+        self,
+    ):
         # The other side: the start does not make an instance quiet before
         # it has refused it. A row of the session it still serves is said.
         p = self.outage("required", platform="cli")
@@ -498,12 +677,18 @@ class TestTheSecondStartOfARefusedInstance(_Case):
             with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
                 p.sync_turn(USER, "noted", session_id=SESSION)
             self.assertEqual(len(_messages(cm)), 1, _messages(cm))
-            self.assertTrue(_messages(cm)[0].startswith("oracle background insert dropped: provider not initialized"))
+            self.assertTrue(
+                _messages(cm)[0].startswith(
+                    "oracle background insert dropped: provider not initialized"
+                )
+            )
 
         self.start_again(p, REFUSED[4], "_no_memory_list", during)
         self.assertEqual(p.health()["write_drops"], {"background": 1, "lifecycle": 0})
 
-    def test_a_refused_instance_whose_next_start_serves_is_silent_before_the_scope_binds(self):
+    def test_a_refused_instance_whose_next_start_serves_is_silent_before_the_scope_binds(
+        self,
+    ):
         # The served side of #111: the instance was refused for its scope and
         # its next start will serve it. Held where the scope is derived -- before
         # it is bound -- a write finds the instance the refused one it still is:
@@ -521,9 +706,17 @@ class TestTheSecondStartOfARefusedInstance(_Case):
             return real_derive(*args, **kwargs)
 
         with patch.object(oracle_plugin, "_derive_scope", side_effect=wait_here):
-            _, builder = _start("off", home=self.home, provider=p, pool=served,
-                                session_id=SESSION, platform="cli")
-        self.assertEqual(held, [True], "the start did not reach the place it was to be held at")
+            _, builder = _start(
+                "off",
+                home=self.home,
+                provider=p,
+                pool=served,
+                session_id=SESSION,
+                platform="cli",
+            )
+        self.assertEqual(
+            held, [True], "the start did not reach the place it was to be held at"
+        )
         builder.assert_called_once()  # the start served: the pool was built
         self.assertIs(p._pool, served)
         self.assertFalse(p._refused)
@@ -545,16 +738,37 @@ class TestMemoryMirrorOfARefusedSession(_Case):
                 with self.subTest(case[0], rules=rules):
                     p = self.refused(case, rules=rules)
                     with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                        p.on_memory_write("add", "memory", "the launch date is the tenth")
-                        p.on_memory_write("replace", "user", "prefers metric units",
-                                          {"previous_content": "prefers imperial units"})
-                        p.on_memory_write("remove", "memory", "", {"previous_content": "the launch date is the tenth"})
+                        p.on_memory_write(
+                            "add", "memory", "the launch date is the tenth"
+                        )
+                        p.on_memory_write(
+                            "replace",
+                            "user",
+                            "prefers metric units",
+                            {"previous_content": "prefers imperial units"},
+                        )
+                        p.on_memory_write(
+                            "remove",
+                            "memory",
+                            "",
+                            {"previous_content": "the launch date is the tenth"},
+                        )
                     self.assert_nothing_lost(p)
 
     def test_a_mirror_write_that_reaches_the_queueing_step_goes_no_further(self):
         # The hook returns before it; the step holds on its own account.
-        unit = {"action": "add", "target": "memory", "session_id": SESSION, "host": "h", "step": "insert",
-                "insert": {"memory_id": "builtin_1", "content": "the launch date is the tenth"}, "delete": None}
+        unit = {
+            "action": "add",
+            "target": "memory",
+            "session_id": SESSION,
+            "host": "h",
+            "step": "insert",
+            "insert": {
+                "memory_id": "builtin_1",
+                "content": "the launch date is the tenth",
+            },
+            "delete": None,
+        }
         for case in REFUSED:
             with self.subTest(case[0]):
                 p = self.refused(case)
@@ -584,12 +798,31 @@ class TestAnOutageIsReportedAsBefore(_Case):
                         p.sync_turn(f"{USER} ({n})", "noted", session_id=SESSION)
                     p.on_session_end(MESSAGES)
                 msgs = _messages(cm)
-                dropped = [m for m in msgs if m.startswith("oracle background insert dropped: provider not initialized")]
-                self.assertEqual([m.split("kind=")[1].split()[0] for m in dropped],
-                                 ["turn", "turn", "turn", "session_end"])
-                self.assertEqual(len([m for m in msgs if m.startswith("oracle write loss at session end")]), 1)
+                dropped = [
+                    m
+                    for m in msgs
+                    if m.startswith(
+                        "oracle background insert dropped: provider not initialized"
+                    )
+                ]
+                self.assertEqual(
+                    [m.split("kind=")[1].split()[0] for m in dropped],
+                    ["turn", "turn", "turn", "session_end"],
+                )
+                self.assertEqual(
+                    len(
+                        [
+                            m
+                            for m in msgs
+                            if m.startswith("oracle write loss at session end")
+                        ]
+                    ),
+                    1,
+                )
                 self.assertEqual(len(msgs), 5)
-                self.assertEqual(p.health()["write_drops"], {"background": 4, "lifecycle": 0})
+                self.assertEqual(
+                    p.health()["write_drops"], {"background": 4, "lifecycle": 0}
+                )
                 reply = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "m"}))
                 self.assertEqual(list(reply), ["error", "write_loss"])
 
@@ -609,24 +842,51 @@ class TestAnOutageIsReportedAsBefore(_Case):
         # not make it quiet: the second start bound a scope and lost its logon.
         p = self.refused(REFUSED[4])
         p.sync_turn(USER, "noted", session_id=SESSION)
-        _start("required", home=self.home, provider=p, session_id="sess-10", fail=LOGON, platform="cli")
+        _start(
+            "required",
+            home=self.home,
+            provider=p,
+            session_id="sess-10",
+            fail=LOGON,
+            platform="cli",
+        )
         self.assertEqual((p._scope_id, p._pool), ("global", None))
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p.sync_turn(USER, "noted", session_id="sess-10")
             p.on_memory_write("add", "memory", "the launch date is the tenth")
         self.assertEqual(len(_messages(cm)), 2)
-        self.assertTrue(_messages(cm)[0].startswith("oracle background insert dropped: provider not initialized"))
-        self.assertTrue(_messages(cm)[1].startswith("oracle memory mirror dropped: provider not initialized"))
+        self.assertTrue(
+            _messages(cm)[0].startswith(
+                "oracle background insert dropped: provider not initialized"
+            )
+        )
+        self.assertTrue(
+            _messages(cm)[1].startswith(
+                "oracle memory mirror dropped: provider not initialized"
+            )
+        )
         self.assertEqual(p.health()["write_drops"], {"background": 2, "lifecycle": 0})
         self.assertEqual(p.health()["scope"], "global")
         self.assertEqual(
-            p.system_prompt_block(), f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {OUTAGE}")
+            p.system_prompt_block(),
+            f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {OUTAGE}",
+        )
 
     def test_a_refused_provider_whose_next_start_works_stores_its_turns(self):
         p = self.refused(REFUSED[4])
         p.sync_turn(USER, "noted", session_id=SESSION)
-        _start("required", home=self.home, provider=p, session_id="sess-10", pool=MagicMock(), platform="cli")
-        with patch.object(p, "_insert") as insert, self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        _start(
+            "required",
+            home=self.home,
+            provider=p,
+            session_id="sess-10",
+            pool=MagicMock(),
+            platform="cli",
+        )
+        with (
+            patch.object(p, "_insert") as insert,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn(USER, "noted", session_id="sess-10")
             _settle(p)
         insert.assert_called_once()
@@ -644,7 +904,10 @@ class TestPromptOfARefusedSession(_Case):
             with self.subTest(case[0]):
                 p = self.refused(case)
                 block = p.system_prompt_block()
-                self.assertEqual(block, f"# Oracle 26ai Memory\nUnavailable ({p._init_error}). {NO_MEMORY}")
+                self.assertEqual(
+                    block,
+                    f"# Oracle 26ai Memory\nUnavailable ({p._init_error}). {NO_MEMORY}",
+                )
                 self.assertNotIn("reachable", block)
 
     def test_under_oracle_only_the_block_has_one_sentence_and_no_failed_read(self):
@@ -653,8 +916,13 @@ class TestPromptOfARefusedSession(_Case):
                 p = self.refused(case, rules="oracle_only")
                 with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
                     block = p.system_prompt_block()
-                    self.assertEqual(p.system_prompt_block(), block)  # the same on every turn
-                self.assertEqual(block, f"# Oracle 26ai Memory\nUnavailable ({p._init_error}). {ORACLE_ONLY}")
+                    self.assertEqual(
+                        p.system_prompt_block(), block
+                    )  # the same on every turn
+                self.assertEqual(
+                    block,
+                    f"# Oracle 26ai Memory\nUnavailable ({p._init_error}). {ORACLE_ONLY}",
+                )
                 self.assertNotIn("Standing instructions", block)
 
     def test_the_first_turn_digest_is_the_refused_form(self):
@@ -667,20 +935,35 @@ class TestPromptOfARefusedSession(_Case):
                 p = self.refused(case, rules="oracle_only")
                 with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
                     self.assertIsNone(
-                        p.pre_llm_call(platform="cli", is_first_turn=True, session_id=SESSION))
+                        p.pre_llm_call(
+                            platform="cli", is_first_turn=True, session_id=SESSION
+                        )
+                    )
 
     def test_an_outage_still_says_until_it_is_reachable(self):
         p = self.outage()
-        self.assertEqual(p.system_prompt_block(), f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {OUTAGE}")
+        self.assertEqual(
+            p.system_prompt_block(),
+            f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {OUTAGE}",
+        )
 
-    def test_an_outage_under_oracle_only_keeps_the_failed_read_line_and_its_warning(self):
+    def test_an_outage_under_oracle_only_keeps_the_failed_read_line_and_its_warning(
+        self,
+    ):
         p = self.outage(rules="oracle_only")
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             block = p.system_prompt_block()
         unread = oracle_plugin._STANDING_UNREAD.format(why="no database connection")
-        self.assertEqual(block, f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {ORACLE_ONLY}\n{unread}")
+        self.assertEqual(
+            block,
+            f"# Oracle 26ai Memory\nUnavailable ({LOGON}). {ORACLE_ONLY}\n{unread}",
+        )
         self.assertEqual(len(_messages(cm)), 1)
-        self.assertTrue(_messages(cm)[0].startswith("oracle standing instructions not read (no pool): "))
+        self.assertTrue(
+            _messages(cm)[0].startswith(
+                "oracle standing instructions not read (no pool): "
+            )
+        )
 
 
 class TestHealthOfARefusedSession(_Case):
@@ -700,8 +983,15 @@ class TestHealthOfARefusedSession(_Case):
         never._hermes_home = self.home
         self.assertEqual(never.health()["scope"], "off")
         self.assertEqual(self.outage("off").health()["scope"], "off")
-        self.assertEqual(self.outage("auto", platform="cli").health()["scope"], "global")
-        self.assertEqual(self.outage("required", platform="telegram", user_id="42").health()["scope"], "user")
+        self.assertEqual(
+            self.outage("auto", platform="cli").health()["scope"], "global"
+        )
+        self.assertEqual(
+            self.outage("required", platform="telegram", user_id="42").health()[
+                "scope"
+            ],
+            "user",
+        )
         started, _ = _start("off", home=self.home, pool=MagicMock())
         self.assertEqual(started.health()["scope"], "off")
         again = self.refused(REFUSED[1])
@@ -719,13 +1009,20 @@ class TestReadme(unittest.TestCase):
 
     def test_write_failures_says_a_refused_session_counts_nothing(self):
         section = self.readme.split("### Write failures\n", 1)[1].split("\n#", 1)[0]
-        bullets = [line for line in section.splitlines() if line.startswith("- ") and "refused" in line]
+        bullets = [
+            line
+            for line in section.splitlines()
+            if line.startswith("- ") and "refused" in line
+        ]
         self.assertEqual(len(bullets), 1, bullets)
         self.assertIn("counts nothing", bullets[0])
         self.assertIn("no memory", bullets[0])
 
     def test_the_scope_value_of_health_is_listed(self):
-        self.assertTrue('`health()["scope"]` is `refused`' in self.readme, "the README does not name the value")
+        self.assertTrue(
+            '`health()["scope"]` is `refused`' in self.readme,
+            "the README does not name the value",
+        )
 
 
 if __name__ == "__main__":

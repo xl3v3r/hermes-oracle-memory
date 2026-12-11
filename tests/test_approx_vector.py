@@ -43,19 +43,29 @@ def _provider(**tuning):
 def _vec(mid, dist, age_days=0, role="fact", content=None):
     """A vector-leg row as _fetch_rows maps it."""
     return {
-        "memory_id": mid, "session_id": "s1", "agent_id": "a1", "role": role,
+        "memory_id": mid,
+        "session_id": "s1",
+        "agent_id": "a1",
+        "role": role,
         "content": content if content is not None else f"row {mid}",
-        "target": "memory", "score": round(0.7 * (1.0 - dist), 4),
-        "dist": dist, "created_at": NOW - timedelta(days=age_days),
+        "target": "memory",
+        "score": round(0.7 * (1.0 - dist), 4),
+        "dist": dist,
+        "created_at": NOW - timedelta(days=age_days),
     }
 
 
 def _txt(mid, text_score, age_days=0):
     """A text-leg row as _fetch_rows maps it (no distance)."""
     return {
-        "memory_id": mid, "session_id": "s1", "agent_id": "a1", "role": "fact",
-        "content": f"row {mid}", "target": "memory",
-        "score": round(min(1.0, text_score / 100.0), 4), "dist": None,
+        "memory_id": mid,
+        "session_id": "s1",
+        "agent_id": "a1",
+        "role": "fact",
+        "content": f"row {mid}",
+        "target": "memory",
+        "score": round(min(1.0, text_score / 100.0), 4),
+        "dist": None,
         "created_at": NOW - timedelta(days=age_days),
     }
 
@@ -66,28 +76,47 @@ def _txt(mid, text_score, age_days=0):
 class TestSettingParsing(unittest.TestCase):
     def test_off_unless_set_to_an_on_value(self):
         for value, want in (
-            (None, False), ("", False), ("0", False), ("no", False),
-            ("maybe", False), ("off", False), ("  ", False),
-            ("1", True), ("true", True), ("TRUE", True), ("yes", True),
-            ("y", True), ("on", True), ("Yes", True),
+            (None, False),
+            ("", False),
+            ("0", False),
+            ("no", False),
+            ("maybe", False),
+            ("off", False),
+            ("  ", False),
+            ("1", True),
+            ("true", True),
+            ("TRUE", True),
+            ("yes", True),
+            ("y", True),
+            ("on", True),
+            ("Yes", True),
         ):
             secrets = {NAME: value}
-            with patch.object(oracle_plugin, "get_secret",
-                              side_effect=lambda k, d=None, s=secrets: s.get(k)), \
-                    patch.dict(os.environ):
+            with (
+                patch.object(
+                    oracle_plugin,
+                    "get_secret",
+                    side_effect=lambda k, d=None, s=secrets: s.get(k),
+                ),
+                patch.dict(os.environ),
+            ):
                 os.environ.pop(NAME, None)
                 self.assertIs(
                     oracle_plugin._read_tuning()["approx_vector_search"], want, value
                 )
 
     def test_read_from_the_environment_too(self):
-        with patch.object(oracle_plugin, "get_secret", return_value=None), \
-                patch.dict(os.environ, {NAME: "yes"}):
+        with (
+            patch.object(oracle_plugin, "get_secret", return_value=None),
+            patch.dict(os.environ, {NAME: "yes"}),
+        ):
             self.assertIs(oracle_plugin._read_tuning()["approx_vector_search"], True)
 
     def test_default_is_off(self):
-        with patch.object(oracle_plugin, "get_secret", return_value=None), \
-                patch.dict(os.environ):
+        with (
+            patch.object(oracle_plugin, "get_secret", return_value=None),
+            patch.dict(os.environ),
+        ):
             os.environ.pop(NAME, None)
             self.assertIs(oracle_plugin._read_tuning()["approx_vector_search"], False)
             self.assertIs(oracle_plugin._APPROX_VECTOR_SEARCH, False)
@@ -105,18 +134,24 @@ class TestOffIsMasterByteForByte(unittest.TestCase):
         p, _ = _provider()  # setting unset -> module default (off)
         self.assertEqual(p._build_vector_search_sql("q", 8, "any")[0], self.VEC_OFF)
         self.assertEqual(p._build_text_search_sql("q", 8, "any")[0], self.TXT_OFF)
-        self.assertEqual(p._build_hybrid_search_sql("q", "q", 8, "any")[0], self.HYB_OFF)
+        self.assertEqual(
+            p._build_hybrid_search_sql("q", "q", 8, "any")[0], self.HYB_OFF
+        )
 
     def test_explicit_false_sends_master_statements(self):
         p, _ = _provider(approx_vector_search=False)
         self.assertEqual(p._build_vector_search_sql("q", 8, "any")[0], self.VEC_OFF)
-        self.assertEqual(p._build_hybrid_search_sql("q", "q", 8, "any")[0], self.HYB_OFF)
+        self.assertEqual(
+            p._build_hybrid_search_sql("q", "q", 8, "any")[0], self.HYB_OFF
+        )
 
     def test_a_value_the_convention_does_not_read_as_on_sends_master(self):
         for value in ("0", "no", "maybe", "off", "", "  "):
             with self.subTest(value=value):
                 p, _ = _provider(approx_vector_search=False)
-                self.assertEqual(p._build_vector_search_sql("q", 8, "any")[0], self.VEC_OFF)
+                self.assertEqual(
+                    p._build_vector_search_sql("q", 8, "any")[0], self.VEC_OFF
+                )
 
     def test_master_vector_leg_keeps_the_tiebreak_and_exact_fetch(self):
         p, _ = _provider()
@@ -180,10 +215,10 @@ class TestOnShape(unittest.TestCase):
 class TestVectorTieBreak(unittest.TestCase):
     def test_equal_distances_newest_first_different_distances_never_reordered(self):
         rows = [
-            _vec("a", 0.20, age_days=0),    # farthest, newest
-            _vec("b", 0.10, age_days=3),    # near, oldest
-            _vec("c", 0.10, age_days=1),    # near, newest of the near group
-            _vec("d", 0.10, age_days=2),    # near, middle
+            _vec("a", 0.20, age_days=0),  # farthest, newest
+            _vec("b", 0.10, age_days=3),  # near, oldest
+            _vec("c", 0.10, age_days=1),  # near, newest of the near group
+            _vec("d", 0.10, age_days=2),  # near, middle
         ]
         out = oracle_plugin._vector_tie_break(rows)
         # near group (0.10) newest first: c, d, b; the farther row a stays last
@@ -199,8 +234,10 @@ class TestVectorTieBreak(unittest.TestCase):
     def test_a_row_without_a_distance_is_not_a_vector_row(self):
         # Defensive: the helper is called on vector rows only. A None distance
         # must not crash it and sorts last.
-        rows = [_vec("v", 0.10, age_days=1), {"memory_id": "t", "dist": None,
-                                              "created_at": NOW}]
+        rows = [
+            _vec("v", 0.10, age_days=1),
+            {"memory_id": "t", "dist": None, "created_at": NOW},
+        ]
         out = oracle_plugin._vector_tie_break(rows)
         self.assertEqual(out[-1]["memory_id"], "t")
 
@@ -230,10 +267,16 @@ class TestFuseLegsOrdersVectorRowsNewestFirst(unittest.TestCase):
         self.assertEqual(fused[-1]["memory_id"], "t1")
 
     def test_fusion_does_not_depend_on_arrival_order(self):
-        rows = [_vec("a", 0.10, age_days=2), _vec("b", 0.10, age_days=0),
-                _txt("t", 80.0)]
+        rows = [
+            _vec("a", 0.10, age_days=2),
+            _vec("b", 0.10, age_days=0),
+            _txt("t", 80.0),
+        ]
         first = [r["memory_id"] for r in oracle_plugin._fuse_legs(rows, "rrf")]
-        second = [r["memory_id"] for r in oracle_plugin._fuse_legs(list(reversed(rows)), "rrf")]
+        second = [
+            r["memory_id"]
+            for r in oracle_plugin._fuse_legs(list(reversed(rows)), "rrf")
+        ]
         self.assertEqual(first, second)
 
 
@@ -246,7 +289,9 @@ class TestSearchOnceVectorPathAppliesTieBreak(unittest.TestCase):
             _vec("new", 0.10, age_days=0),
             _vec("mid", 0.10, age_days=1),
         ]
-        p._fetch_rows_attempt = lambda c, sql, binds, attempt, max_rows=None: [dict(r) for r in fetched]
+        p._fetch_rows_attempt = lambda c, sql, binds, attempt, max_rows=None: [
+            dict(r) for r in fetched
+        ]
         seen = {}
 
         def spy_weights(rows, cur_arg=None):
@@ -267,21 +312,58 @@ class TestFusionUnaffectedBySetting(unittest.TestCase):
         # the setting: with the database returning the same rows, the ranked
         # result is identical with the setting on and off.
         db_rows = [
-            ("m1", "s1", "a1", "fact", "alpha content", "memory", 0.0, 0.10, NOW - timedelta(days=2), None),
+            (
+                "m1",
+                "s1",
+                "a1",
+                "fact",
+                "alpha content",
+                "memory",
+                0.0,
+                0.10,
+                NOW - timedelta(days=2),
+                None,
+            ),
             ("m2", "s1", "a1", "fact", "beta content", "memory", 0.0, 0.10, NOW, None),
-            ("m1", "s1", "a1", "fact", "alpha content", "memory", 90.0, None, NOW - timedelta(days=2), None),
-            ("m3", "s1", "a1", "fact", "gamma content", "memory", 70.0, None, NOW - timedelta(days=1), None),
+            (
+                "m1",
+                "s1",
+                "a1",
+                "fact",
+                "alpha content",
+                "memory",
+                90.0,
+                None,
+                NOW - timedelta(days=2),
+                None,
+            ),
+            (
+                "m3",
+                "s1",
+                "a1",
+                "fact",
+                "gamma content",
+                "memory",
+                70.0,
+                None,
+                NOW - timedelta(days=1),
+                None,
+            ),
         ]
 
         def run(approx):
             p, cur = _provider(approx_vector_search=approx, ranking="rrf")
             cur.fetchall.return_value = list(db_rows)
-            return p._execute_hybrid_search(cur, query="alpha", contains_q="{ALPHA}", fetch_k=8, tgt="any")
+            return p._execute_hybrid_search(
+                cur, query="alpha", contains_q="{ALPHA}", fetch_k=8, tgt="any"
+            )
 
         on = run(True)
         off = run(False)
-        self.assertEqual([(r["memory_id"], r["score"]) for r in on],
-                         [(r["memory_id"], r["score"]) for r in off])
+        self.assertEqual(
+            [(r["memory_id"], r["score"]) for r in on],
+            [(r["memory_id"], r["score"]) for r in off],
+        )
 
 
 if __name__ == "__main__":

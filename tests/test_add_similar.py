@@ -29,16 +29,46 @@ def _provider(**tuning):
     return p, conn, cur
 
 
-def _db_row(mid, content, dist, target="memory", role="fact", tags=None, session="sess-1", agent="hermes"):
+def _db_row(
+    mid,
+    content,
+    dist,
+    target="memory",
+    role="fact",
+    tags=None,
+    session="sess-1",
+    agent="hermes",
+):
     """A row as the vector leg returns it (see _fetch_rows)."""
-    return (mid, session, agent, role, content, target, 0, dist, None, json.dumps(tags) if tags else None)
+    return (
+        mid,
+        session,
+        agent,
+        role,
+        content,
+        target,
+        0,
+        dist,
+        None,
+        json.dumps(tags) if tags else None,
+    )
 
 
-def _row(mid="fact_0123456789abcdef", content="The export runs nightly", similarity=1.0, **over):
+def _row(
+    mid="fact_0123456789abcdef",
+    content="The export runs nightly",
+    similarity=1.0,
+    **over,
+):
     """A row as _similar_rows returns it."""
     row = {
-        "memory_id": mid, "session_id": "sess-1", "agent_id": "hermes", "role": "fact",
-        "content": content, "target": "memory", "similarity": similarity,
+        "memory_id": mid,
+        "session_id": "sess-1",
+        "agent_id": "hermes",
+        "role": "fact",
+        "content": content,
+        "target": "memory",
+        "similarity": similarity,
     }
     row.update(over)
     return row
@@ -57,16 +87,25 @@ class TestSimilarRows(unittest.TestCase):
             _db_row("fact_c", "Unrelated", 0.45),
         ]
         out = p._similar_rows("The export runs nightly at 02:00 ")
-        self.assertEqual([(r["memory_id"], r["similarity"]) for r in out], [("fact_a", 0.98), ("fact_b", 0.9)])
+        self.assertEqual(
+            [(r["memory_id"], r["similarity"]) for r in out],
+            [("fact_a", 0.98), ("fact_b", 0.9)],
+        )
         self.assertEqual(out[0]["tags"], ["ops"])
-        self.assertEqual((out[0]["session_id"], out[0]["agent_id"], out[0]["role"]), ("sess-1", "hermes", "fact"))
+        self.assertEqual(
+            (out[0]["session_id"], out[0]["agent_id"], out[0]["role"]),
+            ("sess-1", "hermes", "fact"),
+        )
 
     def test_statement_is_the_vector_leg_without_skills(self):
         p, _, cur = _provider()
         cur.fetchall.return_value = []
         p._similar_rows("some new fact", exclude_ids=("handoff:x", "s.abc:handoff:x"))
         sql, binds = cur.execute.call_args[0][0], cur.execute.call_args[0][1]
-        self.assertIn("VECTOR_DISTANCE(embedding, VECTOR_EMBEDDING(BGE_BASE_EN_V1_5 USING :qv AS DATA), COSINE)", sql)
+        self.assertIn(
+            "VECTOR_DISTANCE(embedding, VECTOR_EMBEDDING(BGE_BASE_EN_V1_5 USING :qv AS DATA), COSINE)",
+            sql,
+        )
         self.assertIn("NVL(role, 'fact') <> 'skill'", sql)
         self.assertIn("memory_id NOT IN (:x0, :x1)", sql)
         self.assertIn("memory_id NOT LIKE", sql)  # the junk filter every search uses
@@ -78,7 +117,9 @@ class TestSimilarRows(unittest.TestCase):
     def test_scoped_session_only_sees_its_own_rows(self):
         p, _, cur = _provider()
         p._scope_id = "owui:alice"
-        cur.fetchall.return_value = [_db_row(p._store_id("handoff:x"), "same text", 0.0)]
+        cur.fetchall.return_value = [
+            _db_row(p._store_id("handoff:x"), "same text", 0.0)
+        ]
         out = p._similar_rows("same text")
         sql, binds = cur.execute.call_args[0][0], cur.execute.call_args[0][1]
         # _SCOPE_READ also admits the shared skill corpus; skills are excluded here.
@@ -86,7 +127,9 @@ class TestSimilarRows(unittest.TestCase):
         self.assertIn("NVL(role, 'fact') <> 'skill'", sql)
         self.assertEqual(binds["scope"], "owui:alice")
         self.assertNotEqual(p._store_id("handoff:x"), "handoff:x")
-        self.assertEqual(p._similar_reply(out, "same text")[0]["memory_id"], "handoff:x")  # without the scope prefix
+        self.assertEqual(
+            p._similar_reply(out, "same text")[0]["memory_id"], "handoff:x"
+        )  # without the scope prefix
 
     def test_long_text_is_embedded_like_a_stored_row(self):
         p, _, cur = _provider()
@@ -125,26 +168,57 @@ class TestSimilarRows(unittest.TestCase):
 
     def test_setting(self):
         name = "HERMES_ORACLE_ADD_SIMILAR_MIN"
-        for value, want in ((None, 0.9), ("0", 0.0), ("0.8", 0.8), ("junk", 0.9), ("1.5", 1.0)):
+        for value, want in (
+            (None, 0.9),
+            ("0", 0.0),
+            ("0.8", 0.8),
+            ("junk", 0.9),
+            ("1.5", 1.0),
+        ):
             env = {} if value is None else {name: value}
-            with patch.object(oracle_plugin, "get_secret", return_value=None), patch.dict(os.environ, env):
+            with (
+                patch.object(oracle_plugin, "get_secret", return_value=None),
+                patch.dict(os.environ, env),
+            ):
                 if value is None:
                     os.environ.pop(name, None)
-                self.assertEqual(oracle_plugin._read_tuning()["add_similar_min"], want, value)
+                self.assertEqual(
+                    oracle_plugin._read_tuning()["add_similar_min"], want, value
+                )
 
 
 class TestSimilarReply(unittest.TestCase):
     def test_public_shape(self):
         p, _, _ = _provider()
         rows = [
-            _row("fact_a", "The export runs nightly at 02:00", 0.98, tags=["ops"], session_id="other"),
+            _row(
+                "fact_a",
+                "The export runs nightly at 02:00",
+                0.98,
+                tags=["ops"],
+                session_id="other",
+            ),
             _row("fact_b", "The export runs every night", 0.9, target="user"),
         ]
-        self.assertEqual(p._similar_reply(rows, "The export runs nightly at 02:00"), [
-            {"memory_id": "fact_a", "score": 0.98, "content": "The export runs nightly at 02:00",
-             "target": "memory", "tags": ["ops"], "identical": True},
-            {"memory_id": "fact_b", "score": 0.9, "content": "The export runs every night", "target": "user"},
-        ])
+        self.assertEqual(
+            p._similar_reply(rows, "The export runs nightly at 02:00"),
+            [
+                {
+                    "memory_id": "fact_a",
+                    "score": 0.98,
+                    "content": "The export runs nightly at 02:00",
+                    "target": "memory",
+                    "tags": ["ops"],
+                    "identical": True,
+                },
+                {
+                    "memory_id": "fact_b",
+                    "score": 0.9,
+                    "content": "The export runs every night",
+                    "target": "user",
+                },
+            ],
+        )
 
     def test_long_text_is_cut(self):
         p, _, _ = _provider()
@@ -191,8 +265,13 @@ class TestStoredCopy(unittest.TestCase):
         }
         for label, row in cases.items():
             self.assertIsNone(self._copy(row), label)
-        self.assertIsNone(self._copy(_row(tags=["ops"]), tags=["ops", "project:x"]), "call has a tag the row does not")
-        self.assertIsNone(self._copy(_row(), tags=["ops"]), "call has tags, row has none")
+        self.assertIsNone(
+            self._copy(_row(tags=["ops"]), tags=["ops", "project:x"]),
+            "call has a tag the row does not",
+        )
+        self.assertIsNone(
+            self._copy(_row(), tags=["ops"]), "call has tags, row has none"
+        )
 
     def test_a_session_without_an_id_matches_the_placeholder_it_writes(self):
         p = _provider()[0]
@@ -202,7 +281,9 @@ class TestStoredCopy(unittest.TestCase):
 
     def test_first_copy_among_the_rows(self):
         p = _provider()[0]
-        other, copy = _row("fact_aaaaaaaaaaaaaaaa", session_id="sess-0"), _row("fact_bbbbbbbbbbbbbbbb")
+        other, copy = _row("fact_aaaaaaaaaaaaaaaa", session_id="sess-0"), _row(
+            "fact_bbbbbbbbbbbbbbbb"
+        )
         self.assertIs(p._stored_copy([other, copy], self.TEXT, "memory", []), copy)
         self.assertIsNone(p._stored_copy([], self.TEXT, "memory", []))
 
@@ -210,13 +291,23 @@ class TestStoredCopy(unittest.TestCase):
 class TestAddReportsSimilar(unittest.TestCase):
     def test_single_fact_reports_similar_rows(self):
         p, _, _ = _provider()
-        p._similar_rows = MagicMock(return_value=[_row("fact_b", "The export runs every night", 0.93)])
+        p._similar_rows = MagicMock(
+            return_value=[_row("fact_b", "The export runs every night", 0.93)]
+        )
         p._insert = MagicMock()
         out = _add(p, content="The export runs nightly")
         self.assertEqual(out["result"], "Fact stored.")
-        self.assertEqual(out["similar"], [
-            {"memory_id": "fact_b", "score": 0.93, "content": "The export runs every night", "target": "memory"},
-        ])
+        self.assertEqual(
+            out["similar"],
+            [
+                {
+                    "memory_id": "fact_b",
+                    "score": 0.93,
+                    "content": "The export runs every night",
+                    "target": "memory",
+                },
+            ],
+        )
         p._insert.assert_called_once()
         p._similar_rows.assert_called_once_with("The export runs nightly")
 
@@ -231,16 +322,21 @@ class TestAddReportsSimilar(unittest.TestCase):
         p._similar_rows = MagicMock(return_value=[_row("fact_aaaaaaaaaaaaaaaa")])
         p._insert = MagicMock()
         out = _add(p, content="The export runs nightly")
-        self.assertEqual(out, {
-            "result": "This fact is already stored, by this session, with the same target and tags; nothing was added.",
-            "memory_id": "fact_aaaaaaaaaaaaaaaa",
-            "duplicate": True,
-        })
+        self.assertEqual(
+            out,
+            {
+                "result": "This fact is already stored, by this session, with the same target and tags; nothing was added.",
+                "memory_id": "fact_aaaaaaaaaaaaaaaa",
+                "duplicate": True,
+            },
+        )
         p._insert.assert_not_called()
 
     def test_identical_text_from_another_session_is_stored_and_reported(self):
         p, _, _ = _provider()
-        p._similar_rows = MagicMock(return_value=[_row("fact_aaaaaaaaaaaaaaaa", session_id="sess-0")])
+        p._similar_rows = MagicMock(
+            return_value=[_row("fact_aaaaaaaaaaaaaaaa", session_id="sess-0")]
+        )
         p._insert = MagicMock()
         out = _add(p, content="The export runs nightly")
         p._insert.assert_called_once()
@@ -250,16 +346,24 @@ class TestAddReportsSimilar(unittest.TestCase):
 
     def test_identical_text_under_another_target_is_stored(self):
         p, _, _ = _provider()
-        p._similar_rows = MagicMock(return_value=[_row(content="Prefers short answers", target="user")])
+        p._similar_rows = MagicMock(
+            return_value=[_row(content="Prefers short answers", target="user")]
+        )
         p._insert = MagicMock()
         out = _add(p, content="Prefers short answers", target="memory")
         p._insert.assert_called_once()
         self.assertNotIn("duplicate", out)
 
     def test_identical_text_with_other_tags_is_stored(self):
-        for stored, asked in ((["ops"], ["ops", "project:x"]), (["ops", "project:x"], ["ops"]), (["ops"], None)):
+        for stored, asked in (
+            (["ops"], ["ops", "project:x"]),
+            (["ops", "project:x"], ["ops"]),
+            (["ops"], None),
+        ):
             p, _, _ = _provider()
-            p._similar_rows = MagicMock(return_value=[_row(content="Deploy on Fridays", tags=stored)])
+            p._similar_rows = MagicMock(
+                return_value=[_row(content="Deploy on Fridays", tags=stored)]
+            )
             p._insert = MagicMock()
             args = {"content": "Deploy on Fridays"}
             if asked is not None:
@@ -270,7 +374,9 @@ class TestAddReportsSimilar(unittest.TestCase):
 
     def test_tags_are_compared_as_normalised(self):
         p, _, _ = _provider()
-        p._similar_rows = MagicMock(return_value=[_row(content="Deploy on Fridays", tags=["ops", "project:x"])])
+        p._similar_rows = MagicMock(
+            return_value=[_row(content="Deploy on Fridays", tags=["ops", "project:x"])]
+        )
         p._insert = MagicMock()
         out = _add(p, content="Deploy on Fridays", tags=["Project:X", " OPS "])
         p._insert.assert_not_called()
@@ -288,15 +394,25 @@ class TestAddReportsSimilar(unittest.TestCase):
     def test_lookup_runs_before_the_insert(self):
         p, _, _ = _provider()
         order = []
-        p._similar_rows = MagicMock(side_effect=lambda *a, **k: order.append("lookup") or [])
+        p._similar_rows = MagicMock(
+            side_effect=lambda *a, **k: order.append("lookup") or []
+        )
         p._insert = MagicMock(side_effect=lambda **k: order.append("insert"))
         _add(p, content="A new fact")
         self.assertEqual(order, ["lookup", "insert"])
 
     def test_upsert_reports_similar_but_always_writes(self):
         p, _, _ = _provider()
-        p._similar_rows = MagicMock(return_value=[_row("fact_aaaaaaaaaaaaaaaa", "State one")])
-        p._upsert_fact = MagicMock(return_value={"result": "Fact stored.", "memory_id": "handoff:x", "upserted": False})
+        p._similar_rows = MagicMock(
+            return_value=[_row("fact_aaaaaaaaaaaaaaaa", "State one")]
+        )
+        p._upsert_fact = MagicMock(
+            return_value={
+                "result": "Fact stored.",
+                "memory_id": "handoff:x",
+                "upserted": False,
+            }
+        )
         out = _add(p, content="State one", memory_id="handoff:x")
         p._upsert_fact.assert_called_once()
         self.assertEqual(out["memory_id"], "handoff:x")
@@ -309,7 +425,13 @@ class TestAddReportsSimilar(unittest.TestCase):
         p._scope_id = "owui:alice"
         p._scope_inherited = True  # so the call needs no caller key
         p._similar_rows = MagicMock(return_value=[])
-        p._upsert_fact = MagicMock(return_value={"result": "Fact stored.", "memory_id": "handoff:x", "upserted": False})
+        p._upsert_fact = MagicMock(
+            return_value={
+                "result": "Fact stored.",
+                "memory_id": "handoff:x",
+                "upserted": False,
+            }
+        )
         _add(p, content="State one", memory_id="handoff:x")
         # The row may be stored under the id as given or under the scope's prefix.
         p._similar_rows.assert_called_once_with(
@@ -345,7 +467,10 @@ class TestFactParsing(unittest.TestCase):
             ("  padded  ", ["padded"]),
             (["a", " b ", "", None], ["a", "b"]),
             ('["a", "b"]', ["a", "b"]),
-            ([{"fact": "a"}, {"content": "b"}, {"text": "c"}, {"other": "d"}], ["a", "b", "c"]),
+            (
+                [{"fact": "a"}, {"content": "b"}, {"text": "c"}, {"other": "d"}],
+                ["a", "b", "c"],
+            ),
             ("[not json", ["[not json"]),
             ('{"a": 1}', ['{"a": 1}']),
         )

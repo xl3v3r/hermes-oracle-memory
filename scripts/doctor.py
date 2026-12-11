@@ -30,6 +30,7 @@ The last line is the verdict, and the exit code goes with it:
 Nothing printed carries a setting's value, a connect string, a wallet
 directory or a row: names, error codes and fixed words only.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -59,15 +60,24 @@ _PLAIN_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # one is the plugin's answer (_toolset_platform).
 _SESSION_KINDS = ("tui", "desktop")
 # What the plugin Hermes loads must have for the toolset report.
-_RESOLVERS = ("_toolset_platform", "_toolset_off", "_oracle_tools_fix", "_TOOLSET_REGISTERED")
+_RESOLVERS = (
+    "_toolset_platform",
+    "_toolset_off",
+    "_oracle_tools_fix",
+    "_TOOLSET_REGISTERED",
+)
 
-_NEEDS_HERMES = ("memory.provider", "the built-in memory switches", "the toolsets of each platform")
+_NEEDS_HERMES = (
+    "memory.provider",
+    "the built-in memory switches",
+    "the toolsets of each platform",
+)
 _HOW_TO_RUN = (
     "  To read it, run this script with the Python of the environment Hermes is installed in:",
     "    <that python> scripts/doctor.py --env-file <path to the env file>",
-    "  `hermes doctor` names the environment under \"Python Environment\"; where it says",
-    "  \"Runtime venv staged (<directory>)\", the interpreter is <directory>/bin/python; where it says",
-    "  \"Virtual environment active\", it is the python of that virtual environment.",
+    '  `hermes doctor` names the environment under "Python Environment"; where it says',
+    '  "Runtime venv staged (<directory>)", the interpreter is <directory>/bin/python; where it says',
+    '  "Virtual environment active", it is the python of that virtual environment.',
 )
 
 
@@ -101,7 +111,9 @@ def _driver_ok() -> tuple[bool, str]:
 def _error_codes(exc: BaseException) -> str:
     """The database error codes of *exc* and its type, never its text: the
     driver's message can name the host, the service and the wallet directory."""
-    codes = list(dict.fromkeys(re.findall(r"\b(?:ORA|DPY|DPI|TNS)-\d{3,5}\b", str(exc))))
+    codes = list(
+        dict.fromkeys(re.findall(r"\b(?:ORA|DPY|DPI|TNS)-\d{3,5}\b", str(exc)))
+    )
     return f"{', '.join(codes) if codes else 'no error code'} ({type(exc).__name__})"
 
 
@@ -148,7 +160,9 @@ def _read_hermes(found: _Findings) -> tuple[dict[str, Any], dict[str, Any]] | No
     except ImportError as exc:
         top = exc.name.split(".")[0] if isinstance(exc.name, str) else ""
         module = top if _PLAIN_NAME.fullmatch(top) else "?"
-        print(f"hermes configuration: NOT READ: this interpreter cannot import Hermes (no module {module})")
+        print(
+            f"hermes configuration: NOT READ: this interpreter cannot import Hermes (no module {module})"
+        )
         for line in _HOW_TO_RUN:
             print(line)
         found.not_checked.extend(_NEEDS_HERMES)
@@ -158,8 +172,10 @@ def _read_hermes(found: _Findings) -> tuple[dict[str, Any], dict[str, Any]] | No
         if not isinstance(config, dict):
             raise TypeError("not a mapping")
     except Exception as exc:  # noqa: BLE001
-        print(f"hermes configuration: NOT READ: Hermes could not load it ({type(exc).__name__}); "
-              "`hermes doctor` checks the file")
+        print(
+            f"hermes configuration: NOT READ: Hermes could not load it ({type(exc).__name__}); "
+            "`hermes doctor` checks the file"
+        )
         found.not_checked.extend(_NEEDS_HERMES)
         return None
     return api, config
@@ -176,21 +192,35 @@ def _check_provider(config: dict[str, Any], found: _Findings) -> bool:
         return True
     fix = f"run `hermes config set memory.provider {_PROVIDER}`, then restart Hermes"
     if not name:
-        print("memory.provider: not set: Hermes runs on its built-in memory alone and loads no memory plugin")
-        found.problems.append(f"memory.provider is not set, so no session loads this plugin: {fix}")
+        print(
+            "memory.provider: not set: Hermes runs on its built-in memory alone and loads no memory plugin"
+        )
+        found.problems.append(
+            f"memory.provider is not set, so no session loads this plugin: {fix}"
+        )
         return False
-    shown = f"`{name}`" if _PLAIN_NAME.fullmatch(name) else "a value that is not a provider name"
+    shown = (
+        f"`{name}`"
+        if _PLAIN_NAME.fullmatch(name)
+        else "a value that is not a provider name"
+    )
     print(f"memory.provider: {shown}: Hermes loads that provider, not this plugin")
-    found.problems.append(f"memory.provider is {shown}, not `{_PROVIDER}`, so no session loads this plugin: {fix}")
+    found.problems.append(
+        f"memory.provider is {shown}, not `{_PROVIDER}`, so no session loads this plugin: {fix}"
+    )
     return False
 
 
-def _check_switches(api: dict[str, Any], config: dict[str, Any], found: _Findings) -> None:
+def _check_switches(
+    api: dict[str, Any], config: dict[str, Any], found: _Findings
+) -> None:
     """Both built-in memory switches, as Hermes reads them."""
     try:
         memory_on, profile_on = api["memory_switches"](config)
     except Exception as exc:  # noqa: BLE001
-        print(f"memory.memory_enabled, memory.user_profile_enabled: NOT READ ({type(exc).__name__})")
+        print(
+            f"memory.memory_enabled, memory.user_profile_enabled: NOT READ ({type(exc).__name__})"
+        )
         found.not_checked.append("the built-in memory switches")
         return
     print(f"memory.memory_enabled: {'on' if memory_on else 'off'}")
@@ -214,13 +244,22 @@ def _session_plugin(api: dict[str, Any], found: _Findings) -> Any:
         return None
     plugin = sys.modules.get(type(provider).__module__)
     version = getattr(plugin, "__version__", None)
-    shown = version if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", version) else "unknown"
+    shown = (
+        version
+        if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", version)
+        else "unknown"
+    )
     try:
-        same = Path(getattr(plugin, "__file__")).resolve() == (common.PLUGIN_ROOT / "__init__.py").resolve()
+        same = (
+            Path(getattr(plugin, "__file__")).resolve()
+            == (common.PLUGIN_ROOT / "__init__.py").resolve()
+        )
     except (TypeError, OSError):
         same = False
-    print(f"plugin as Hermes loads it: version {shown}"
-          + ("" if same else " (another copy than the one this script belongs to)"))
+    print(
+        f"plugin as Hermes loads it: version {shown}"
+        + ("" if same else " (another copy than the one this script belongs to)")
+    )
     return plugin
 
 
@@ -249,8 +288,10 @@ def _report_no_memory(plugin: Any, found: _Findings) -> tuple[Any, ...] | None:
     so this script's copy is not asked in its place."""
     try:
         if plugin is not None and not hasattr(plugin, "_no_memory_list"):
-            print("platforms without memory: NOT CHECKED: the plugin Hermes loads has no such list "
-                  "(another version of the plugin)")
+            print(
+                "platforms without memory: NOT CHECKED: the plugin Hermes loads has no such list "
+                "(another version of the plugin)"
+            )
             found.not_checked.append("the platforms without memory")
             return None
         plugin = plugin if plugin is not None else common.load_plugin()
@@ -262,23 +303,39 @@ def _report_no_memory(plugin: Any, found: _Findings) -> tuple[Any, ...] | None:
         found.not_checked.append("the platforms without memory")
         return None
     if error:
-        print(f"platforms without memory: every platform: {setting} is not valid ({error})")
+        print(
+            f"platforms without memory: every platform: {setting} is not valid ({error})"
+        )
         found.problems.append(
             f"{setting} is not valid ({error}), so no session of any platform gets memory: correct it in the "
             "profile's .env and restart Hermes"
         )
         return listing
-    source = f"from {setting}" if from_setting else f"the default list; {setting} is not set here"
-    print(f"platforms without memory: {', '.join(platforms) if platforms else 'none'} ({source})")
+    source = (
+        f"from {setting}"
+        if from_setting
+        else f"the default list; {setting} is not set here"
+    )
+    print(
+        f"platforms without memory: {', '.join(platforms) if platforms else 'none'} ({source})"
+    )
     missing = [name for name in default if name not in platforms]
     if missing:
-        print(f"  note: the default list has {', '.join(missing)}: sessions of {'it' if len(missing) == 1 else 'them'} "
-              "get memory because the setting says so")
+        print(
+            f"  note: the default list has {', '.join(missing)}: sessions of {'it' if len(missing) == 1 else 'them'} "
+            "get memory because the setting says so"
+        )
     return listing
 
 
-def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, selected: bool,
-                     found: _Findings, no_memory: tuple[Any, ...] | None = None) -> None:
+def _report_toolsets(
+    api: dict[str, Any],
+    config: dict[str, Any],
+    plugin: Any,
+    selected: bool,
+    found: _Findings,
+    no_memory: tuple[Any, ...] | None = None,
+) -> None:
     """Per platform: the two toolsets as Hermes resolves them for a new
     session, and whether the oracle_* tools reach it.
 
@@ -293,63 +350,112 @@ def _report_toolsets(api: dict[str, Any], config: dict[str, Any], plugin: Any, s
     refusal there, whatever the toolsets are, so it is not counted as a
     platform the tools do not reach."""
     if any(not hasattr(plugin, name) for name in _RESOLVERS):
-        print("toolsets: NOT CHECKED: what Hermes loaded for the provider does not have the checks this script "
-              "asks (another version of the plugin, or one that runs outside this process)")
+        print(
+            "toolsets: NOT CHECKED: what Hermes loaded for the provider does not have the checks this script "
+            "asks (another version of the plugin, or one that runs outside this process)"
+        )
         found.not_checked.append("the toolsets of each platform")
         return
     registered = bool(plugin._TOOLSET_REGISTERED)
     if not registered:
-        print("oracle toolset: did not register in this process: the tools reach a platform "
-              "through the `memory` toolset only")
+        print(
+            "oracle toolset: did not register in this process: the tools reach a platform "
+            "through the `memory` toolset only"
+        )
     saved = config.get("platform_toolsets")
     saved = saved if isinstance(saved, dict) else {}
     # Every platform Hermes knows (a session of one without a saved list runs
     # on its defaults), and every platform that has a saved list.
     # And every platform of the no-memory list: Hermes's registry need not hold it.
-    names = sorted({name for name in (*api["platforms"], *saved, *(no_memory[0] if no_memory else ()))
-                    if isinstance(name, str) and _PLAIN_NAME.fullmatch(name)})
-    print("toolsets, as Hermes resolves them for a new session"
-          + ("" if selected else f" (they apply once memory.provider is {_PROVIDER})") + ":")
+    names = sorted(
+        {
+            name
+            for name in (
+                *api["platforms"],
+                *saved,
+                *(no_memory[0] if no_memory else ()),
+            )
+            if isinstance(name, str) and _PLAIN_NAME.fullmatch(name)
+        }
+    )
+    print(
+        "toolsets, as Hermes resolves them for a new session"
+        + ("" if selected else f" (they apply once memory.provider is {_PROVIDER})")
+        + ":"
+    )
     unreached: dict[str, list[str]] = {}
     for name in names:
         try:
             resolve = plugin._toolset_platform(name)
-            enabled = api["platform_tools"](config, resolve, include_default_mcp_servers=True)
+            enabled = api["platform_tools"](
+                config, resolve, include_default_mcp_servers=True
+            )
             on = {"memory": "memory" in enabled, "oracle": "oracle" in enabled}
-            plugin_off = {toolset: bool(plugin._toolset_off(name, toolset)) for toolset in on}
-            refused = bool(no_memory) and bool(plugin._no_memory_refusal(name, no_memory))
+            plugin_off = {
+                toolset: bool(plugin._toolset_off(name, toolset)) for toolset in on
+            }
+            refused = bool(no_memory) and bool(
+                plugin._no_memory_refusal(name, no_memory)
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"platform {name}: NOT RESOLVED ({type(exc).__name__})")
             found.not_checked.append(f"the toolsets of {name}")
             continue
         oracle_on = registered and on["oracle"]
-        reach = "yes" if on["memory"] else "only through the tool catalog" if oracle_on else "no"
-        notes = ["saved list" if isinstance(saved.get(resolve), list) else "no saved list"]
-        kinds = [kind for kind in _SESSION_KINDS if kind != name and plugin._toolset_platform(kind) == name]
+        reach = (
+            "yes"
+            if on["memory"]
+            else "only through the tool catalog" if oracle_on else "no"
+        )
+        notes = [
+            "saved list" if isinstance(saved.get(resolve), list) else "no saved list"
+        ]
+        kinds = [
+            kind
+            for kind in _SESSION_KINDS
+            if kind != name and plugin._toolset_platform(kind) == name
+        ]
         if kinds:
             notes.append(f"{' and '.join(kinds)} sessions run on it")
         if refused:
-            why = (f"{plugin._NO_MEMORY_SETTING} is not valid" if no_memory[1]
-                   else f"it is on the plugin's no-memory list ({plugin._NO_MEMORY_SETTING})")
-            print(f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
-                  f"oracle {'on' if oracle_on else 'off'}; no memory for a session of this platform: {why}")
+            why = (
+                f"{plugin._NO_MEMORY_SETTING} is not valid"
+                if no_memory[1]
+                else f"it is on the plugin's no-memory list ({plugin._NO_MEMORY_SETTING})"
+            )
+            print(
+                f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
+                f"oracle {'on' if oracle_on else 'off'}; no memory for a session of this platform: {why}"
+            )
             continue
-        print(f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
-              f"oracle {'on' if oracle_on else 'off'}; the oracle_* tools reach it: {reach}")
-        differs = [toolset for toolset in on if not on[toolset] and not plugin_off[toolset]]
+        print(
+            f"platform {name} ({'; '.join(notes)}): memory {'on' if on['memory'] else 'off'}, "
+            f"oracle {'on' if oracle_on else 'off'}; the oracle_* tools reach it: {reach}"
+        )
+        differs = [
+            toolset for toolset in on if not on[toolset] and not plugin_off[toolset]
+        ]
         if differs:
             meaning = (
                 "a session of this platform is sent no rules digest and no notice about missing tools"
-                if "memory" in differs else
-                "the plugin's texts in a session of this platform say that the tools are offered"
+                if "memory" in differs
+                else "the plugin's texts in a session of this platform say that the tools are offered"
             )
-            print(f"  note: Hermes resolves no {' and no '.join(f'`{t}`' for t in differs)} toolset here, and the "
-                  f"plugin's own check does not count that as switched off: {meaning}")
+            print(
+                f"  note: Hermes resolves no {' and no '.join(f'`{t}`' for t in differs)} toolset here, and the "
+                f"plugin's own check does not count that as switched off: {meaning}"
+            )
         if reach == "no":
-            unreached.setdefault("disabled" if registered else "unregistered", []).append(name)
+            unreached.setdefault(
+                "disabled" if registered else "unregistered", []
+            ).append(name)
             found.unreached.append(name)
     for state, platforms in unreached.items():
-        fix = plugin._oracle_tools_fix(state, platforms[0]) if len(platforms) == 1 else plugin._oracle_tools_fix(state)
+        fix = (
+            plugin._oracle_tools_fix(state, platforms[0])
+            if len(platforms) == 1
+            else plugin._oracle_tools_fix(state)
+        )
         print(f"to get the tools back on {', '.join(platforms)}: {fix}")
 
 
@@ -365,9 +471,15 @@ def _verdict(found: _Findings) -> tuple[str, int]:
         head = f"doctor: FAILED: {len(found.problems)} problem{many}, see the PROBLEM line{many}"
         return "; ".join([head, *extra]), EXIT_FAILED
     if found.not_checked:
-        return f"doctor: INCOMPLETE: {'; '.join(extra)}; what was checked is fine", EXIT_INCOMPLETE
+        return (
+            f"doctor: INCOMPLETE: {'; '.join(extra)}; what was checked is fine",
+            EXIT_INCOMPLETE,
+        )
     if found.unreached:
-        return f"doctor: ATTENTION: {extra[0]}; everything else that was checked is fine", EXIT_OK
+        return (
+            f"doctor: ATTENTION: {extra[0]}; everything else that was checked is fine",
+            EXIT_OK,
+        )
     return "doctor: OK", EXIT_OK
 
 
@@ -420,10 +532,13 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Check a Hermes Oracle memory deployment and report what is missing.",
         epilog="Exit codes: 0 OK (or ATTENTION: a platform without oracle_* tools), 1 a problem was found, "
-               "3 INCOMPLETE: a check was not made (run it with the interpreter Hermes runs on).",
+        "3 INCOMPLETE: a check was not made (run it with the interpreter Hermes runs on).",
     )
-    p.add_argument("--env-file", default=None,
-                   help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)")
+    p.add_argument(
+        "--env-file",
+        default=None,
+        help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)",
+    )
     args = p.parse_args()
     sys.exit(run(args))
 

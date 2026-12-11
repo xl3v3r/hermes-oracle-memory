@@ -37,8 +37,12 @@ class TestTheCondition(unittest.TestCase):
             "(embedding IS NULL AND (NVL(role, 'fact') IN ('turn', 'session') "
             "OR NVL(DBMS_LOB.SUBSTR(content, 13, 1), 'x') = '[skill_usage]'))",
         )
-        self.assertEqual(SKIP_M, SKIP.replace("embedding IS", "m.embedding IS").replace("(role", "(m.role")
-                         .replace("(content", "(m.content"))
+        self.assertEqual(
+            SKIP_M,
+            SKIP.replace("embedding IS", "m.embedding IS")
+            .replace("(role", "(m.role")
+            .replace("(content", "(m.content"),
+        )
 
     def test_only_a_row_without_an_embedding_matches(self):
         # A turn row written before this change has an embedding and is
@@ -56,11 +60,20 @@ class TestTheCondition(unittest.TestCase):
         p._pool = MagicMock()
         p._session_id = "sess-1"
         p._agent_context = "primary"
-        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True),
-                         capture=frozenset(oracle_plugin._CAPTURE_KINDS))
+        p._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True),
+            capture=frozenset(oracle_plugin._CAPTURE_KINDS),
+        )
         p._queue_background_insert = MagicMock()
         p.sync_turn("what is the schedule of the billing export", "it runs nightly")
-        p.on_session_end([{"role": "user", "content": "a message long enough to be kept as session notes"}])
+        p.on_session_end(
+            [
+                {
+                    "role": "user",
+                    "content": "a message long enough to be kept as session notes",
+                }
+            ]
+        )
         p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
         calls = p._queue_background_insert.call_args_list
         self.assertEqual(len(calls), len(oracle_plugin._CAPTURE_KINDS))
@@ -80,12 +93,21 @@ def _worker(mode, batches):
     cur.fetchall.side_effect = list(batches) + [[]]
     cur.fetchone.return_value = (0,)
     cur.rowcount = 0
-    args = argparse.Namespace(mode=mode, batch_size=25, tolerance=0.01, resume=False, pga_max_retries=1)
+    args = argparse.Namespace(
+        mode=mode, batch_size=25, tolerance=0.01, resume=False, pga_max_retries=1
+    )
     counters = reembed_embeddings.Counters()
     with patch("reembed_embeddings.connect", return_value=conn):
         reembed_embeddings.run_worker(
-            idx=0, lo=None, hi="zzzzzz", args=args, model=MODEL, table=TABLE,
-            counters=counters, state={}, stop=reembed_embeddings.threading.Event(),
+            idx=0,
+            lo=None,
+            hi="zzzzzz",
+            args=args,
+            model=MODEL,
+            table=TABLE,
+            counters=counters,
+            state={},
+            stop=reembed_embeddings.threading.Event(),
         )
     return [c[0][0] for c in cur.execute.call_args_list], counters.snapshot()
 
@@ -93,7 +115,11 @@ def _worker(mode, batches):
 class TestReembedLeavesThemAlone(unittest.TestCase):
     def test_nulls_mode_does_not_page_over_them(self):
         stmts, _ = _worker("nulls", [[("row1", "content 1")]])
-        selects = [s for s in stmts if s.startswith("SELECT /*+ NO_PARALLEL */ memory_id, content FROM (")]
+        selects = [
+            s
+            for s in stmts
+            if s.startswith("SELECT /*+ NO_PARALLEL */ memory_id, content FROM (")
+        ]
         self.assertEqual(len(selects), 2)
         for sql in selects:
             self.assertIn("(m.embedding IS NULL OR m.embedding_model IS NULL)", sql)
@@ -113,7 +139,9 @@ class TestReembedLeavesThemAlone(unittest.TestCase):
         with patch("reembed_embeddings.connect", return_value=conn):
             reembed_embeddings.partition_bounds("TEST_TABLE", 2, nulls_only=True)
         sql = next(c[0][0] for c in cur.execute.call_args_list if "NTILE" in c[0][0])
-        self.assertIn(f"WHERE (embedding IS NULL OR embedding_model IS NULL) AND NOT {SKIP}", sql)
+        self.assertIn(
+            f"WHERE (embedding IS NULL OR embedding_model IS NULL) AND NOT {SKIP}", sql
+        )
 
     def test_a_blind_rewrite_does_not_fill_them_either(self):
         # --mode reembed rewrites every row of each id range (a model
@@ -162,7 +190,9 @@ class _AuditCursor:
 def _audit(cur):
     conn = MagicMock()
     conn.cursor.return_value = cur
-    args = argparse.Namespace(table=TABLE, expected_model=MODEL, sample=50, tolerance=0.01, env_file=None)
+    args = argparse.Namespace(
+        table=TABLE, expected_model=MODEL, sample=50, tolerance=0.01, env_file=None
+    )
     with patch("audit_embeddings.connect", return_value=conn):
         return audit_embeddings.run(args)
 
@@ -183,13 +213,24 @@ class TestAuditDoesNotReportThem(unittest.TestCase):
         _audit(cur)
         grouped = [s for s in cur.statements if "GROUP BY" in s]
         self.assertEqual(len(grouped), 1)
-        self.assertIn(f"CASE WHEN {SKIP} THEN '{self.BY_DESIGN}' ELSE NVL(embedding_model, '(NULL)') END", grouped[0])
-        recent = [s for s in cur.statements if "embedding_model IS NULL" in s and "COUNT(*)" in s and "GROUP BY" not in s]
+        self.assertIn(
+            f"CASE WHEN {SKIP} THEN '{self.BY_DESIGN}' ELSE NVL(embedding_model, '(NULL)') END",
+            grouped[0],
+        )
+        recent = [
+            s
+            for s in cur.statements
+            if "embedding_model IS NULL" in s
+            and "COUNT(*)" in s
+            and "GROUP BY" not in s
+        ]
         self.assertEqual(len(recent), 1)
         self.assertIn(f"AND NOT {SKIP}", recent[0])
 
     def test_any_other_row_without_a_model_stamp_is_still_a_problem(self):
-        cur = _AuditCursor([(MODEL, 1200), ("(NULL)", 7), (self.BY_DESIGN, 340)], recent_unstamped=3)
+        cur = _AuditCursor(
+            [(MODEL, 1200), ("(NULL)", 7), (self.BY_DESIGN, 340)], recent_unstamped=3
+        )
         with self.assertLogs(audit_embeddings.logger, level="ERROR") as logs:
             self.assertEqual(_audit(cur), 1)
         out = "\n".join(logs.output)
@@ -201,10 +242,14 @@ class TestAuditDoesNotReportThem(unittest.TestCase):
         cur = _AuditCursor([(MODEL, 10), ("OTHER_MODEL", 2), (self.BY_DESIGN, 4)])
         with self.assertLogs(audit_embeddings.logger, level="ERROR") as logs:
             self.assertEqual(_audit(cur), 1)
-        self.assertIn("2 rows carry embedding_model='OTHER_MODEL'", "\n".join(logs.output))
+        self.assertIn(
+            "2 rows carry embedding_model='OTHER_MODEL'", "\n".join(logs.output)
+        )
 
     def test_a_stale_vector_is_still_a_problem(self):
-        cur = _AuditCursor([(MODEL, 10), (self.BY_DESIGN, 4)], sample=["a"], distance=0.4)
+        cur = _AuditCursor(
+            [(MODEL, 10), (self.BY_DESIGN, 4)], sample=["a"], distance=0.4
+        )
         with self.assertLogs(audit_embeddings.logger, level="ERROR") as logs:
             self.assertEqual(_audit(cur), 1)
         self.assertIn("row a: stored vector does not match", "\n".join(logs.output))

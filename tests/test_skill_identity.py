@@ -1,4 +1,5 @@
 """Skill corpus identity and lifecycle (#5, #6). Mocked; no DB."""
+
 import json
 import os
 import sys
@@ -38,11 +39,19 @@ class TestHostId(unittest.TestCase):
             self.assertEqual(ss.get_host_id(), "Box-1")
 
     def test_short_lower_hostname_same_with_or_without_env(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOST_ID", "HOSTNAME")}
-        with patch.dict(os.environ, env, clear=True), \
-                patch("socket.gethostname", return_value="MyHost.example.net"):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HERMES_HOST_ID", "HOSTNAME")
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("socket.gethostname", return_value="MyHost.example.net"),
+        ):
             from_socket = (oracle_plugin.get_host_id(), ss.get_host_id())
-        with patch.dict(os.environ, dict(env, HOSTNAME="myhost.example.net"), clear=True):
+        with patch.dict(
+            os.environ, dict(env, HOSTNAME="myhost.example.net"), clear=True
+        ):
             from_env = (oracle_plugin.get_host_id(), ss.get_host_id())
         self.assertEqual(from_socket, ("myhost", "myhost"))
         self.assertEqual(from_env, ("myhost", "myhost"))
@@ -58,7 +67,9 @@ class TestHostId(unittest.TestCase):
             ss.own_skill_rows_binds("a:b", "x")
         with self.assertRaises(ValueError):
             ss.own_skill_rows_binds("a", "")
-        self.assertEqual(ss.own_skill_rows_binds("h_1", "s%x"), {"pfx": "skill:h\\_1:s\\%x:c%"})
+        self.assertEqual(
+            ss.own_skill_rows_binds("h_1", "s%x"), {"pfx": "skill:h\\_1:s\\%x:c%"}
+        )
 
 
 class TestSkillRoots(unittest.TestCase):
@@ -73,9 +84,11 @@ class TestSkillRoots(unittest.TestCase):
             self.assertNotIn(Path.home() / "skills", roots)
 
     def test_hermes_home_env_fallback(self):
-        with tempfile.TemporaryDirectory() as td, \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.dict(os.environ, {"HERMES_HOME": td}):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.dict(os.environ, {"HERMES_HOME": td}),
+        ):
             self.assertEqual(ss.default_skill_roots()[0], Path(td) / "skills")
 
     def test_lifecycle_ingests_the_profile_copy(self):
@@ -86,15 +99,26 @@ class TestSkillRoots(unittest.TestCase):
             # the temp dir is itself a link on macOS (/var -> /private/var).
             home = Path(td).resolve() / "home"
             prof = Path(td).resolve() / "profile"
-            for base, body in ((home / ".hermes" / "skills", "Default"), (prof / "skills", "Profile")):
+            for base, body in (
+                (home / ".hermes" / "skills", "Default"),
+                (prof / "skills", "Profile"),
+            ):
                 d = base / "cat" / "dual"
                 d.mkdir(parents=True)
-                (d / "SKILL.md").write_text(f"---\nname: dual\ndescription: {body} copy\n---\n\n{body} body\n")
-            with patch("pathlib.Path.home", return_value=home), \
-                    patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, {"HERMES_HOME": str(prof), "HERMES_HOST_ID": "hosta"}), \
-                    patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]), \
-                    patch.object(p, "_insert_many", return_value=[]) as ins:
+                (d / "SKILL.md").write_text(
+                    f"---\nname: dual\ndescription: {body} copy\n---\n\n{body} body\n"
+                )
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                patch.dict(sys.modules, {"hermes_constants": None}),
+                patch.dict(
+                    os.environ, {"HERMES_HOME": str(prof), "HERMES_HOST_ID": "hosta"}
+                ),
+                patch.object(
+                    p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]
+                ),
+                patch.object(p, "_insert_many", return_value=[]) as ins,
+            ):
                 p.on_skill_lifecycle("created", "dual")
         rows = ins.call_args[0][0]
         self.assertTrue(rows[0]["metadata"]["path"].startswith(str(prof)))
@@ -112,10 +136,16 @@ class TestLifecycleScheduling(unittest.TestCase):
         started = []
         with tempfile.TemporaryDirectory() as td:
             self._skill(td)
-            with patch("pathlib.Path.home", return_value=Path(td)), \
-                    patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.object(p, "_start_sync_thread", side_effect=lambda t: (started.append(t), True)[1]), \
-                    patch.object(p, "_skill_ingest_once") as ingest:
+            with (
+                patch("pathlib.Path.home", return_value=Path(td)),
+                patch.dict(sys.modules, {"hermes_constants": None}),
+                patch.object(
+                    p,
+                    "_start_sync_thread",
+                    side_effect=lambda t: (started.append(t), True)[1],
+                ),
+                patch.object(p, "_skill_ingest_once") as ingest,
+            ):
                 p.on_skill_lifecycle("patched", "sk")
                 p._pool.acquire.assert_not_called()
                 ingest.assert_not_called()
@@ -135,14 +165,16 @@ class TestLifecycleScheduling(unittest.TestCase):
             if len(calls) == 1:
                 gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(p, "_skill_ingest_once", side_effect=slow_ingest):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(p, "_skill_ingest_once", side_effect=slow_ingest),
+        ):
             p.on_skill_lifecycle("patched", "sk")
             self.assertTrue(entered.wait(5))
             p.on_skill_lifecycle("patched", "sk")  # coalesced
-            p.on_skill_lifecycle("edited", "sk")   # coalesced into the same re-run
+            p.on_skill_lifecycle("edited", "sk")  # coalesced into the same re-run
             self.assertEqual(len(p._sync_threads), 1)
             gate.set()
             for t in list(p._sync_threads):
@@ -163,11 +195,17 @@ class TestLifecycleScheduling(unittest.TestCase):
             if len(ops) == 1:
                 gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(p, "_skill_ingest_once", side_effect=ingest), \
-                patch.object(p, "_skill_archive_once", side_effect=lambda n, r, h, s=(): ops.append("archive")):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(p, "_skill_ingest_once", side_effect=ingest),
+            patch.object(
+                p,
+                "_skill_archive_once",
+                side_effect=lambda n, r, h, s=(): ops.append("archive"),
+            ),
+        ):
             p.on_skill_lifecycle("patched", "sk")
             self.assertTrue(entered.wait(5))
             p.on_skill_lifecycle("patched", "sk")
@@ -188,10 +226,12 @@ class TestLifecycleScheduling(unittest.TestCase):
             entered.set()
             gate.wait(5)
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch("pathlib.Path.home", return_value=Path(td)), \
-                patch.dict(sys.modules, {"hermes_constants": None}), \
-                patch.object(p, "_skill_ingest_once", side_effect=ingest):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(p, "_skill_ingest_once", side_effect=ingest),
+        ):
             p.on_skill_lifecycle("patched", "sk")
             self.assertTrue(entered.wait(5))
             p.on_skill_lifecycle("patched", "sk")
@@ -206,14 +246,20 @@ class TestLifecycleScheduling(unittest.TestCase):
         p, conn, cur = _provider()
         with tempfile.TemporaryDirectory() as td:
             self._skill(td)
-            info = ss.parse_skill_file(Path(td) / ".hermes" / "skills" / "sk" / "SKILL.md")
+            info = ss.parse_skill_file(
+                Path(td) / ".hermes" / "skills" / "sk" / "SKILL.md"
+            )
             assert info is not None
             cur.fetchone.return_value = (info.hash or info.content_hash,)
-            with patch("pathlib.Path.home", return_value=Path(td)), \
-                    patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}), \
-                    patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]), \
-                    patch.object(p, "_insert_many") as ins:
+            with (
+                patch("pathlib.Path.home", return_value=Path(td)),
+                patch.dict(sys.modules, {"hermes_constants": None}),
+                patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}),
+                patch.object(
+                    p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]
+                ),
+                patch.object(p, "_insert_many") as ins,
+            ):
                 p.on_skill_lifecycle("edited", "sk")
         ins.assert_not_called()
         sql, binds = cur.execute.call_args_list[0][0]
@@ -241,35 +287,65 @@ class TestMigrateHostIdentity(unittest.TestCase):
         return [
             ("skill:alpha:c0", "alpha", "alpha", a),
             ("skill:alpha:c1", "alpha", "alpha", a),
-            ("skill:delta", "delta", "delta", f"{self.ROOT_A}/delta/SKILL.md"),       # bare id -> :c0
-            ("skill:beta:c0", "beta", "beta", f"{self.ARCHIVE}/beta/SKILL.md"),       # archive corpus
-            ("skill:gamma:c0", "gamma", "gamma", f"{self.ROOT_A}/old/gamma/SKILL.md"),  # moved on disk
-            ("skill:eps:c0", "eps", "eps", f"{self.ROOT_B}/eps/SKILL.md"),            # hosted copy exists
+            (
+                "skill:delta",
+                "delta",
+                "delta",
+                f"{self.ROOT_A}/delta/SKILL.md",
+            ),  # bare id -> :c0
+            (
+                "skill:beta:c0",
+                "beta",
+                "beta",
+                f"{self.ARCHIVE}/beta/SKILL.md",
+            ),  # archive corpus
+            (
+                "skill:gamma:c0",
+                "gamma",
+                "gamma",
+                f"{self.ROOT_A}/old/gamma/SKILL.md",
+            ),  # moved on disk
+            (
+                "skill:eps:c0",
+                "eps",
+                "eps",
+                f"{self.ROOT_B}/eps/SKILL.md",
+            ),  # hosted copy exists
             ("skill:zeta:c0", "zeta", "zeta", f"{self.ROOT_B}/zeta/SKILL.md"),
         ]
 
     def _listings(self):
         return [
-            {"host": "hosta", "skills": [
-                {"name": "alpha", "path": f"{self.ROOT_A}/cat/alpha/SKILL.md"},
-                {"name": "delta", "path": f"{self.ROOT_A}/delta/SKILL.md"},
-                {"name": "gamma", "path": f"{self.ROOT_A}/new/gamma/SKILL.md"},
-                {"name": "beta", "path": f"{self.ROOT_A}/beta/SKILL.md"},
-            ]},
-            {"host": "hostb", "skills": [
-                {"name": "eps", "path": f"{self.ROOT_B}/eps/SKILL.md"},
-                {"name": "zeta", "path": f"{self.ROOT_B}/zeta/SKILL.md"},
-            ]},
+            {
+                "host": "hosta",
+                "skills": [
+                    {"name": "alpha", "path": f"{self.ROOT_A}/cat/alpha/SKILL.md"},
+                    {"name": "delta", "path": f"{self.ROOT_A}/delta/SKILL.md"},
+                    {"name": "gamma", "path": f"{self.ROOT_A}/new/gamma/SKILL.md"},
+                    {"name": "beta", "path": f"{self.ROOT_A}/beta/SKILL.md"},
+                ],
+            },
+            {
+                "host": "hostb",
+                "skills": [
+                    {"name": "eps", "path": f"{self.ROOT_B}/eps/SKILL.md"},
+                    {"name": "zeta", "path": f"{self.ROOT_B}/zeta/SKILL.md"},
+                ],
+            },
         ]
 
     def test_dry_run_plans_only_live_same_path_skills(self):
         conn, cur = self._conn(self._legacy(), [("skill:hostb:eps:c0",)])
         rep = ss.migrate_host_identity(conn, "T", self._listings(), dry_run=True)
-        self.assertEqual(rep["relabelled_skills"], {"hosta": ["alpha", "delta"], "hostb": ["zeta"]})
+        self.assertEqual(
+            rep["relabelled_skills"], {"hosta": ["alpha", "delta"], "hostb": ["zeta"]}
+        )
         self.assertEqual(rep["relabelled_rows"], 4)
         self.assertEqual(rep["superseded"], [{"skill": "eps", "host": "hostb"}])
         self.assertEqual(rep["legacy_skills_total"], 6)
-        self.assertEqual(rep["left_shared_skills"], 3)  # beta (archive), gamma (moved), eps
+        self.assertEqual(
+            rep["left_shared_skills"], 3
+        )  # beta (archive), gamma (moved), eps
         cur.executemany.assert_not_called()
         conn.commit.assert_not_called()
 
@@ -277,10 +353,16 @@ class TestMigrateHostIdentity(unittest.TestCase):
         conn, cur = self._conn(self._legacy(), [("skill:hostb:eps:c0",)], rowcount=4)
         ss.migrate_host_identity(conn, "T", self._listings(), dry_run=False)
         sql, plan = cur.executemany.call_args[0]
-        self.assertIn("WHERE memory_id = :old_id AND role = 'skill' AND json_value(metadata, '$.host') IS NULL", sql)
+        self.assertIn(
+            "WHERE memory_id = :old_id AND role = 'skill' AND json_value(metadata, '$.host') IS NULL",
+            sql,
+        )
         self.assertIn("SET '$.legacy_id' = :old_id", sql)
         by_old = {p["old_id"]: p for p in plan}
-        self.assertEqual(set(by_old), {"skill:alpha:c0", "skill:alpha:c1", "skill:delta", "skill:zeta:c0"})
+        self.assertEqual(
+            set(by_old),
+            {"skill:alpha:c0", "skill:alpha:c1", "skill:delta", "skill:zeta:c0"},
+        )
         self.assertEqual(by_old["skill:alpha:c1"]["new_id"], "skill:hosta:alpha:c1")
         self.assertEqual(by_old["skill:delta"]["new_id"], "skill:hosta:delta:c0")
         self.assertEqual(by_old["skill:delta"]["new_ref"], "skill:hosta:delta")
@@ -297,35 +379,56 @@ class TestMigrateHostIdentity(unittest.TestCase):
 
     def test_same_path_on_two_hosts_is_ambiguous(self):
         legacy = [("skill:alpha:c0", "alpha", "alpha", "/shared/skills/alpha/SKILL.md")]
-        listings = [{"host": h, "skills": [{"name": "alpha", "path": "/shared/skills/alpha/SKILL.md"}]}
-                    for h in ("hosta", "hostb")]
+        listings = [
+            {
+                "host": h,
+                "skills": [{"name": "alpha", "path": "/shared/skills/alpha/SKILL.md"}],
+            }
+            for h in ("hosta", "hostb")
+        ]
         conn, cur = self._conn(legacy, [])
         rep = ss.migrate_host_identity(conn, "T", listings, dry_run=True)
-        self.assertEqual(rep["ambiguous"], [{"skill": "alpha", "hosts": ["hosta", "hostb"]}])
+        self.assertEqual(
+            rep["ambiguous"], [{"skill": "alpha", "hosts": ["hosta", "hostb"]}]
+        )
         self.assertEqual(rep["relabelled_rows"], 0)
 
     def test_invalid_host_rejected(self):
         conn, cur = self._conn([], [])
         with self.assertRaises(ValueError):
-            ss.migrate_host_identity(conn, "T", [{"host": "a:b", "skills": []}], dry_run=True)
+            ss.migrate_host_identity(
+                conn, "T", [{"host": "a:b", "skills": []}], dry_run=True
+            )
 
     def test_reverse(self):
         conn = MagicMock()
         cur = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cur
         cur.fetchall.side_effect = [
-            [("skill:hosta:alpha:c0", "skill:alpha:c0", "alpha"),
-             ("skill:hosta:delta:c0", "skill:delta", "delta"),
-             ("skill:hosta:dup:c0", "skill:dup:c0", "dup")],
+            [
+                ("skill:hosta:alpha:c0", "skill:alpha:c0", "alpha"),
+                ("skill:hosta:delta:c0", "skill:delta", "delta"),
+                ("skill:hosta:dup:c0", "skill:dup:c0", "dup"),
+            ],
             [("skill:dup:c0",)],  # a legacy row with that id exists again
         ]
         cur.rowcount = 2
         rep = ss.reverse_host_identity(conn, "T", dry_run=False)
         self.assertEqual(rep["restored_rows"], 2)
-        self.assertEqual(rep["collisions"], [{"memory_id": "skill:hosta:dup:c0", "legacy_id": "skill:dup:c0"}])
+        self.assertEqual(
+            rep["collisions"],
+            [{"memory_id": "skill:hosta:dup:c0", "legacy_id": "skill:dup:c0"}],
+        )
         sql, plan = cur.executemany.call_args[0]
         self.assertIn("REMOVE '$.host'", sql)
-        self.assertEqual(plan[1], {"cur_id": "skill:hosta:delta:c0", "old_id": "skill:delta", "old_ref": "delta"})
+        self.assertEqual(
+            plan[1],
+            {
+                "cur_id": "skill:hosta:delta:c0",
+                "old_id": "skill:delta",
+                "old_ref": "delta",
+            },
+        )
         conn.commit.assert_called_once()
 
 
@@ -334,7 +437,9 @@ class TestMigrationCliDefaultsToDryRun(unittest.TestCase):
         src = (REPO / "scripts" / "sync_skills.py").read_text(encoding="utf-8")
         self.assertIn("dry = args.dry_run or not args.apply", src)
         self.assertIn("reverse_host_identity(conn, table_name, dry_run=dry)", src)
-        self.assertIn("migrate_host_identity(conn, table_name, listings, dry_run=dry)", src)
+        self.assertIn(
+            "migrate_host_identity(conn, table_name, listings, dry_run=dry)", src
+        )
 
 
 class TestSkillFetchVariants(unittest.TestCase):
@@ -344,16 +449,38 @@ class TestSkillFetchVariants(unittest.TestCase):
         rows = []
         for h in ("hosta", "hostb"):
             md = json.dumps({"skill_name": "x", "path": path, "host": h, "hash": h})
-            rows.append((0, f"[skill_ingest] [skill:x] x — {h}", None, 2, md, f"skill:{h}:x:c0"))
-            rows.append((1, f"[skill_ingest] [skill:x] x (chunk 1/1):\n{h} body", None, 2, md, f"skill:{h}:x:c1"))
+            rows.append(
+                (0, f"[skill_ingest] [skill:x] x — {h}", None, 2, md, f"skill:{h}:x:c0")
+            )
+            rows.append(
+                (
+                    1,
+                    f"[skill_ingest] [skill:x] x (chunk 1/1):\n{h} body",
+                    None,
+                    2,
+                    md,
+                    f"skill:{h}:x:c1",
+                )
+            )
         cur.fetchall.return_value = rows
-        res = json.loads(p.handle_tool_call("oracle_load_skill", {"action": "fetch", "skill": "x"}))
+        res = json.loads(
+            p.handle_tool_call("oracle_load_skill", {"action": "fetch", "skill": "x"})
+        )
         self.assertEqual(res["status"], "multiple_variants")
-        self.assertEqual([(v["host"], v["path"]) for v in res["variants"]], [("hosta", path), ("hostb", path)])
-        err = p.handle_tool_call("oracle_load_skill", {"action": "fetch", "skill": "x", "path": path})
+        self.assertEqual(
+            [(v["host"], v["path"]) for v in res["variants"]],
+            [("hosta", path), ("hostb", path)],
+        )
+        err = p.handle_tool_call(
+            "oracle_load_skill", {"action": "fetch", "skill": "x", "path": path}
+        )
         self.assertIn("pass 'host' or 'variant'", err)
-        res = json.loads(p.handle_tool_call("oracle_load_skill",
-                                            {"action": "fetch", "skill": "x", "path": path, "host": "hostb"}))
+        res = json.loads(
+            p.handle_tool_call(
+                "oracle_load_skill",
+                {"action": "fetch", "skill": "x", "path": path, "host": "hostb"},
+            )
+        )
         self.assertEqual(res["status"], "ok")
         self.assertIn("hostb body", res["markdown"])
         self.assertNotIn("hosta body", res["markdown"])
@@ -362,11 +489,26 @@ class TestSkillFetchVariants(unittest.TestCase):
         import decimal
 
         p, conn, cur = _provider()
-        rows = [(0, "[skill_ingest] [skill:x] x", None, None,
-                 {"skill_name": "x", "path": f"/s/{h}/x/SKILL.md", "host": "", "mtime": decimal.Decimal("1731600000.5")},
-                 f"skill:x{h}:c0") for h in ("a", "b")]
+        rows = [
+            (
+                0,
+                "[skill_ingest] [skill:x] x",
+                None,
+                None,
+                {
+                    "skill_name": "x",
+                    "path": f"/s/{h}/x/SKILL.md",
+                    "host": "",
+                    "mtime": decimal.Decimal("1731600000.5"),
+                },
+                f"skill:x{h}:c0",
+            )
+            for h in ("a", "b")
+        ]
         cur.fetchall.return_value = rows
-        res = json.loads(p.handle_tool_call("oracle_load_skill", {"action": "fetch", "skill": "x"}))
+        res = json.loads(
+            p.handle_tool_call("oracle_load_skill", {"action": "fetch", "skill": "x"})
+        )
         self.assertEqual(res["status"], "multiple_variants")
         self.assertEqual(res["variants"][0]["mtime"], 1731600000.5)
 
@@ -380,7 +522,10 @@ class TestSkillFetchVariants(unittest.TestCase):
         self.assertIs(cur.execute.call_args.kwargs.get("fetch_lobs"), False)
 
     def test_schema_has_host(self):
-        schemas = {s["name"]: s for s in oracle_plugin.OracleMemoryProvider().get_tool_schemas()}
+        schemas = {
+            s["name"]: s
+            for s in oracle_plugin.OracleMemoryProvider().get_tool_schemas()
+        }
         props = schemas["oracle_load_skill"]["parameters"]["properties"]
         self.assertIn("host", props)
 
@@ -391,17 +536,27 @@ class TestSyncSkillsTool(unittest.TestCase):
         p._pool = MagicMock()
         mod = MagicMock()
         mod.sync_skills_library.return_value = {"status": "success"}
-        with patch.object(oracle_plugin, "_sync_skills_module", return_value=mod), \
-                patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}):
-            p.handle_tool_call("oracle_sync_skills", {"prune": True, "dry_run": True, "prune_limit": 7})
+        with (
+            patch.object(oracle_plugin, "_sync_skills_module", return_value=mod),
+            patch.dict(os.environ, {"HERMES_HOST_ID": "hosta"}),
+        ):
+            p.handle_tool_call(
+                "oracle_sync_skills", {"prune": True, "dry_run": True, "prune_limit": 7}
+            )
         kw = mod.sync_skills_library.call_args.kwargs
-        self.assertEqual((kw["prune"], kw["dry_run"], kw["prune_limit"], kw["host_tag"]), (True, True, 7, "hosta"))
+        self.assertEqual(
+            (kw["prune"], kw["dry_run"], kw["prune_limit"], kw["host_tag"]),
+            (True, True, 7, "hosta"),
+        )
 
     def test_prune_limit_bounds(self):
         p = oracle_plugin.OracleMemoryProvider()
         p._pool = MagicMock()
         for bad in (0, 501, "x"):
-            self.assertIn("prune_limit", p.handle_tool_call("oracle_sync_skills", {"prune_limit": bad}))
+            self.assertIn(
+                "prune_limit",
+                p.handle_tool_call("oracle_sync_skills", {"prune_limit": bad}),
+            )
 
     def test_bulk_prune_scans_the_default_roots(self):
         conn = MagicMock()
@@ -413,13 +568,20 @@ class TestSyncSkillsTool(unittest.TestCase):
         cur.fetchall.return_value = []
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "skills").mkdir()
-            with patch.dict(sys.modules, {"hermes_constants": None}), \
-                    patch.dict(os.environ, {"HERMES_HOME": td}), \
-                    patch("pathlib.Path.home", return_value=Path(td) / "nohome"):
+            with (
+                patch.dict(sys.modules, {"hermes_constants": None}),
+                patch.dict(os.environ, {"HERMES_HOME": td}),
+                patch("pathlib.Path.home", return_value=Path(td) / "nohome"),
+            ):
                 ss.sync_skills_library(provider=provider, prune=True, host_tag="hosta")
-        stale = [c[0] for c in cur.execute.call_args_list if "memory_id LIKE :own" in c[0][0]]
+        stale = [
+            c[0] for c in cur.execute.call_args_list if "memory_id LIKE :own" in c[0][0]
+        ]
         self.assertEqual(len(stale), 1)
-        self.assertEqual(stale[0][1]["r0"], ss.like_escape(str((Path(td) / "skills").resolve()) + os.sep) + "%")
+        self.assertEqual(
+            stale[0][1]["r0"],
+            ss.like_escape(str((Path(td) / "skills").resolve()) + os.sep) + "%",
+        )
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ The output names rows by kind, id and session. It never carries a row's
 text, its scope or an error text. Exit 0 on success, 1 when the store or the
 database cannot be used, 2 on bad usage.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -74,9 +75,14 @@ def summary(rows: list[dict[str, Any]], now: float | None = None) -> dict[str, A
             "without a scope": sum(1 for r in rows if not r["scoped"]),
             "with a scope": sum(1 for r in rows if r["scoped"]),
         },
-        "by_error": dict(sorted(Counter(
-            str(r["replay_error"] or r["error_code"] or r["reason"]) for r in rows
-        ).items())),
+        "by_error": dict(
+            sorted(
+                Counter(
+                    str(r["replay_error"] or r["error_code"] or r["reason"])
+                    for r in rows
+                ).items()
+            )
+        ),
         "oldest_kept": _stamp(min(kept)) if kept else None,
         "newest_kept": _stamp(max(kept)) if kept else None,
         "oldest_age": _age(now - min(kept)) if kept else None,
@@ -85,11 +91,15 @@ def summary(rows: list[dict[str, Any]], now: float | None = None) -> dict[str, A
 
 def _row_line(row: dict[str, Any], now: float) -> str:
     fields = [
-        f"kind={row['kind']}", f"memory_id={row['memory_id']}", f"session={row['session_id']}",
-        f"scope={'yes' if row['scoped'] else 'no'}", f"kept={_stamp(row['kept_at'])}",
+        f"kind={row['kind']}",
+        f"memory_id={row['memory_id']}",
+        f"session={row['session_id']}",
+        f"scope={'yes' if row['scoped'] else 'no'}",
+        f"kept={_stamp(row['kept_at'])}",
         f"age={_age(now - float(row['kept_at']))}",
         f"error={row['replay_error'] or row['error_code'] or row['reason']}",
-        f"attempts={row['attempts']}", f"parked={'yes' if row['parked'] else 'no'}",
+        f"attempts={row['attempts']}",
+        f"parked={'yes' if row['parked'] else 'no'}",
     ]
     return "  " + " ".join(fields)
 
@@ -101,12 +111,23 @@ def _print_list(path: Path, rows: list[dict[str, Any]], as_json: bool) -> None:
         print(json.dumps({"store": str(path), **counts, "entries": rows}, indent=2))
         return
     print(f"Store: {path}")
-    print(f"Rows waiting: {counts['waiting']}, parked: {counts['parked']}, bytes: {counts['bytes']}")
+    print(
+        f"Rows waiting: {counts['waiting']}, parked: {counts['parked']}, bytes: {counts['bytes']}"
+    )
     if not rows:
         return
-    for title, key in (("By kind", "by_kind"), ("By scope", "by_scope"), ("By error", "by_error")):
-        print(f"{title}: " + ", ".join(f"{name}={count}" for name, count in counts[key].items()))
-    print(f"Oldest kept: {counts['oldest_kept']} ({counts['oldest_age']} ago); newest: {counts['newest_kept']}")
+    for title, key in (
+        ("By kind", "by_kind"),
+        ("By scope", "by_scope"),
+        ("By error", "by_error"),
+    ):
+        print(
+            f"{title}: "
+            + ", ".join(f"{name}={count}" for name, count in counts[key].items())
+        )
+    print(
+        f"Oldest kept: {counts['oldest_kept']} ({counts['oldest_age']} ago); newest: {counts['newest_kept']}"
+    )
     print("Rows (oldest first):")
     for row in rows:
         print(_row_line(row, now))
@@ -115,10 +136,14 @@ def _print_list(path: Path, rows: list[dict[str, Any]], as_json: bool) -> None:
 def _own_scope(plugin: Any) -> tuple[str | None, str]:
     """The scope a provider started by this script has, and its name for the
     output. Derived as the provider derives it; no database is contacted."""
-    derived = plugin._derive_scope(plugin._setting("HERMES_ORACLE_SCOPE_MODE"), {"platform": PLATFORM})
+    derived = plugin._derive_scope(
+        plugin._setting("HERMES_ORACLE_SCOPE_MODE"), {"platform": PLATFORM}
+    )
     if derived.error:
         raise RuntimeError(derived.error)
-    return derived.scope, "scoping off" if derived.scope is None else f"scope {derived.scope}"
+    return derived.scope, (
+        "scoping off" if derived.scope is None else f"scope {derived.scope}"
+    )
 
 
 def _start_provider(plugin: Any, home: Path) -> Any:
@@ -135,11 +160,19 @@ def _replay(plugin: Any, store: Any, home: Path, args: argparse.Namespace) -> in
     others = len(store.listing()) - waiting - parked
     take = waiting + (parked if args.parked else 0)
     if others:
-        print(f"{others} row(s) belong to another scope: only a provider of that scope writes them.")
+        print(
+            f"{others} row(s) belong to another scope: only a provider of that scope writes them."
+        )
     if not args.apply:
-        print(f"Dry run ({scope_name}): {take} row(s) would be written again"
-              + (f", {parked} of them parked" if args.parked else f"; {parked} parked row(s) stay (--parked)")
-              + ". Nothing was changed. Run again with --apply.")
+        print(
+            f"Dry run ({scope_name}): {take} row(s) would be written again"
+            + (
+                f", {parked} of them parked"
+                if args.parked
+                else f"; {parked} parked row(s) stay (--parked)"
+            )
+            + ". Nothing was changed. Run again with --apply."
+        )
         return 0
     common.load_env(args.env_file)
     if args.parked:
@@ -147,7 +180,10 @@ def _replay(plugin: Any, store: Any, home: Path, args: argparse.Namespace) -> in
     provider = _start_provider(plugin, home)
     try:
         if provider._pool is None:
-            print(f"No database connection: {provider._init_error or 'provider not initialized'}", file=sys.stderr)
+            print(
+                f"No database connection: {provider._init_error or 'provider not initialized'}",
+                file=sys.stderr,
+            )
             return 1
         provider._write_queue.join()
         finished = provider._backlog_idle.wait(args.wait)
@@ -155,13 +191,19 @@ def _replay(plugin: Any, store: Any, home: Path, args: argparse.Namespace) -> in
     finally:
         provider.shutdown()
     left, left_parked = store.count(scope), store.count(scope, parked=True)
-    print(f"Written again: {counts['written_again']}; found already stored: {counts['already_stored']}; "
-          f"still waiting ({scope_name}): {left}; parked: {left_parked}.")
+    print(
+        f"Written again: {counts['written_again']}; found already stored: {counts['already_stored']}; "
+        f"still waiting ({scope_name}): {left}; parked: {left_parked}."
+    )
     if not finished:
-        print(f"Stopped waiting after {args.wait:g}s; the provider goes on writing the rest when it next runs.")
+        print(
+            f"Stopped waiting after {args.wait:g}s; the provider goes on writing the rest when it next runs."
+        )
     elif left:
-        print("Rows are still waiting: a transient database error stopped the pass, or a row failed and "
-              "will be tried again. The log says which.")
+        print(
+            "Rows are still waiting: a transient database error stopped the pass, or a row failed and "
+            "will be tried again. The log says which."
+        )
     return 0
 
 
@@ -170,11 +212,15 @@ def _clear(store: Any, args: argparse.Namespace) -> int:
     count = sum(1 for r in rows if r["parked"]) if args.parked else len(rows)
     what = "parked row(s)" if args.parked else "row(s)"
     if not args.apply:
-        print(f"Dry run: {count} {what} would be deleted from the store, unwritten. "
-              "Nothing was changed. Run again with --apply.")
+        print(
+            f"Dry run: {count} {what} would be deleted from the store, unwritten. "
+            "Nothing was changed. Run again with --apply."
+        )
         return 0
     deleted = store.clear(parked_only=args.parked)
-    print(f"Deleted {deleted} {what} from the store. They were not written to the database.")
+    print(
+        f"Deleted {deleted} {what} from the store. They were not written to the database."
+    )
     return 0
 
 
@@ -185,7 +231,9 @@ def run(args: argparse.Namespace) -> int:
     store = plugin._WriteBacklog(path)
     try:
         if not store.exists():
-            print(f"Store: {path}\nNo store file: no row was ever kept for this profile.")
+            print(
+                f"Store: {path}\nNo store file: no row was ever kept for this profile."
+            )
             return 0
         if args.command == "list":
             _print_list(path, store.listing(), args.json)
@@ -204,21 +252,47 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description="Show, write again or empty the rows the Oracle memory provider kept because it could not "
-                    "write them (<Hermes home>/oracle_backlog/backlog.db)."
+        "write them (<Hermes home>/oracle_backlog/backlog.db)."
     )
-    p.add_argument("--home", default=None, help="the profile's Hermes home (default: the active one)")
-    p.add_argument("--env-file", default=None,
-                   help="file with OCI_DB_* settings, read by replay --apply; nothing is read unless this is given")
+    p.add_argument(
+        "--home",
+        default=None,
+        help="the profile's Hermes home (default: the active one)",
+    )
+    p.add_argument(
+        "--env-file",
+        default=None,
+        help="file with OCI_DB_* settings, read by replay --apply; nothing is read unless this is given",
+    )
     sub = p.add_subparsers(dest="command", required=True)
-    list_p = sub.add_parser("list", help="what is in the store: counts and identifiers, never row text")
+    list_p = sub.add_parser(
+        "list", help="what is in the store: counts and identifiers, never row text"
+    )
     list_p.add_argument("--json", action="store_true", help="the same as JSON")
-    replay_p = sub.add_parser("replay", help="write the waiting rows now (dry run unless --apply)")
-    replay_p.add_argument("--apply", action="store_true", help="connect and write; without it nothing changes")
-    replay_p.add_argument("--parked", action="store_true", help="try the parked rows again as well")
-    replay_p.add_argument("--wait", type=float, default=300.0,
-                          help="longest wait for the writes, in seconds (default 300)")
-    clear_p = sub.add_parser("clear", help="delete rows from the store without writing them (dry run unless --apply)")
-    clear_p.add_argument("--apply", action="store_true", help="delete; without it nothing changes")
+    replay_p = sub.add_parser(
+        "replay", help="write the waiting rows now (dry run unless --apply)"
+    )
+    replay_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="connect and write; without it nothing changes",
+    )
+    replay_p.add_argument(
+        "--parked", action="store_true", help="try the parked rows again as well"
+    )
+    replay_p.add_argument(
+        "--wait",
+        type=float,
+        default=300.0,
+        help="longest wait for the writes, in seconds (default 300)",
+    )
+    clear_p = sub.add_parser(
+        "clear",
+        help="delete rows from the store without writing them (dry run unless --apply)",
+    )
+    clear_p.add_argument(
+        "--apply", action="store_true", help="delete; without it nothing changes"
+    )
     clear_p.add_argument("--parked", action="store_true", help="only the parked rows")
     return run(p.parse_args(argv))
 

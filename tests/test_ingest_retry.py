@@ -68,19 +68,32 @@ def _provider(stop=None):
 def _skill_dir(td: Path, name: str) -> Path:
     d = td / name
     d.mkdir(parents=True)
-    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\n\nBody\n", encoding="utf-8")
+    (d / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: d\n---\n\nBody\n", encoding="utf-8"
+    )
     return td
 
 
 def _nominal_waits():
-    base, cap = oracle_plugin._SKILL_WRITE_RETRY_BASE_SECS, oracle_plugin._SKILL_WRITE_RETRY_MAX_SECS
-    return [min(base * 2 ** n, cap) for n in range(oracle_plugin._SKILL_WRITE_ATTEMPTS - 1)]
+    base, cap = (
+        oracle_plugin._SKILL_WRITE_RETRY_BASE_SECS,
+        oracle_plugin._SKILL_WRITE_RETRY_MAX_SECS,
+    )
+    return [
+        min(base * 2**n, cap) for n in range(oracle_plugin._SKILL_WRITE_ATTEMPTS - 1)
+    ]
 
 
 class TestTransientClassification(unittest.TestCase):
     def test_lock_and_pool_conflicts_are_transient(self):
-        for msg in (DEADLOCK, POOL_BUSY, "DPI-1040: timeout waiting for a pooled connection"):
-            self.assertTrue(oracle_plugin._is_transient_write_error(RuntimeError(msg)), msg)
+        for msg in (
+            DEADLOCK,
+            POOL_BUSY,
+            "DPI-1040: timeout waiting for a pooled connection",
+        ):
+            self.assertTrue(
+                oracle_plugin._is_transient_write_error(RuntimeError(msg)), msg
+            )
 
     def test_everything_else_is_reported_at_once(self):
         # Call timeouts spent their budget; data errors repeat; session loss
@@ -95,7 +108,9 @@ class TestTransientClassification(unittest.TestCase):
             "pool not initialized",
             "boom",
         ):
-            self.assertFalse(oracle_plugin._is_transient_write_error(RuntimeError(msg)), msg)
+            self.assertFalse(
+                oracle_plugin._is_transient_write_error(RuntimeError(msg)), msg
+            )
 
 
 class TestLadderBounds(unittest.TestCase):
@@ -124,16 +139,26 @@ class TestLadderBounds(unittest.TestCase):
 
     def test_delay_is_capped(self):
         p, _, _ = _provider()
-        with patch.object(oracle_plugin, "_SKILL_WRITE_ATTEMPTS", 12), \
-                patch.object(oracle_plugin.random, "random", return_value=1.0):
+        with (
+            patch.object(oracle_plugin, "_SKILL_WRITE_ATTEMPTS", 12),
+            patch.object(oracle_plugin.random, "random", return_value=1.0),
+        ):
             for n in range(1, 12):
-                self.assertTrue(p._transient_write_retry(RuntimeError(DEADLOCK), n, "w"))
-        self.assertEqual(max(p._write_stop.waits), oracle_plugin._SKILL_WRITE_RETRY_MAX_SECS)
+                self.assertTrue(
+                    p._transient_write_retry(RuntimeError(DEADLOCK), n, "w")
+                )
+        self.assertEqual(
+            max(p._write_stop.waits), oracle_plugin._SKILL_WRITE_RETRY_MAX_SECS
+        )
 
     def test_retry_notice_is_a_warning_with_identifiers_and_the_error(self):
         p, _, _ = _provider()
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            self.assertTrue(p._transient_write_retry(RuntimeError(DEADLOCK), 1, "lifecycle ingest of 'demo' (host hosta)"))
+            self.assertTrue(
+                p._transient_write_retry(
+                    RuntimeError(DEADLOCK), 1, "lifecycle ingest of 'demo' (host hosta)"
+                )
+            )
         msg = cm.output[-1]
         self.assertIn("WARNING", msg)
         self.assertIn("'demo'", msg)
@@ -152,18 +177,29 @@ class TestLifecycleWriteRetry(unittest.TestCase):
             if len(calls) <= 2:
                 raise RuntimeError(DEADLOCK)
 
-        with patch.object(p, "_skill_ingest_once", side_effect=flaky), \
-                self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
+        with (
+            patch.object(p, "_skill_ingest_once", side_effect=flaky),
+            self.assertLogs(oracle_plugin.logger, level="INFO") as cm,
+        ):
             p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         self.assertEqual(calls, [("demo", "hosta")] * 3)  # same event, same host id
         warnings = [r for r in cm.records if r.levelname == "WARNING"]
         self.assertEqual(len(warnings), 2)  # one notice per transient failure
-        self.assertTrue(all("ORA-00060" in r.getMessage() and "'demo'" in r.getMessage() for r in warnings))
-        self.assertTrue(any("succeeded on attempt 3/" in r.getMessage() for r in cm.records))
+        self.assertTrue(
+            all(
+                "ORA-00060" in r.getMessage() and "'demo'" in r.getMessage()
+                for r in warnings
+            )
+        )
+        self.assertTrue(
+            any("succeeded on attempt 3/" in r.getMessage() for r in cm.records)
+        )
         self.assertEqual(len(p._write_stop.waits), 2)
         for wait, top in zip(p._write_stop.waits, _nominal_waits()):
             self.assertTrue(top / 2 <= wait <= top)
-        self.assertEqual(p.health()["write_drops"]["lifecycle"], 0)  # recovered: nothing lost
+        self.assertEqual(
+            p.health()["write_drops"]["lifecycle"], 0
+        )  # recovered: nothing lost
 
     def test_pool_timeout_burst_recovers(self):
         p, _, _ = _provider()
@@ -176,8 +212,10 @@ class TestLifecycleWriteRetry(unittest.TestCase):
     def test_archive_is_retried_too(self):
         p, _, _ = _provider()
         archive = MagicMock(side_effect=[RuntimeError(DEADLOCK), None])
-        with patch.object(p, "_skill_archive_once", archive), \
-                patch.object(p, "_skill_ingest_once") as ingest:
+        with (
+            patch.object(p, "_skill_archive_once", archive),
+            patch.object(p, "_skill_ingest_once") as ingest,
+        ):
             p._skill_lifecycle_write("demo", "archive", [], "hosta")
         self.assertEqual(archive.call_count, 2)
         ingest.assert_not_called()
@@ -186,14 +224,18 @@ class TestLifecycleWriteRetry(unittest.TestCase):
     def test_exhausted_ladder_is_a_counted_warning(self):
         p, _, _ = _provider()
         ingest = MagicMock(side_effect=RuntimeError(DEADLOCK))
-        with patch.object(p, "_skill_ingest_once", ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_skill_ingest_once", ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             for _ in range(2):  # every time, never once-then-quiet
                 p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         attempts = oracle_plugin._SKILL_WRITE_ATTEMPTS
         self.assertEqual(ingest.call_count, 2 * attempts)  # bounded: no retry storm
         self.assertEqual(len(p._write_stop.waits), 2 * (attempts - 1))
-        final = [m for m in cm.output if "on_skill_lifecycle: ingest of 'demo' failed" in m]
+        final = [
+            m for m in cm.output if "on_skill_lifecycle: ingest of 'demo' failed" in m
+        ]
         self.assertEqual(len(final), 2)
         for msg in final:
             self.assertIn("WARNING", msg)
@@ -204,9 +246,13 @@ class TestLifecycleWriteRetry(unittest.TestCase):
 
     def test_other_errors_are_not_retried_and_still_counted(self):
         p, _, _ = _provider()
-        ingest = MagicMock(side_effect=RuntimeError("ORA-12899: value too large for column"))
-        with patch.object(p, "_skill_ingest_once", ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        ingest = MagicMock(
+            side_effect=RuntimeError("ORA-12899: value too large for column")
+        )
+        with (
+            patch.object(p, "_skill_ingest_once", ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(p._write_stop.waits, [])
@@ -218,9 +264,13 @@ class TestLifecycleWriteRetry(unittest.TestCase):
     def test_call_timeout_is_not_retried(self):
         # The ingest budget is spent: a retry would multiply it.
         p, _, _ = _provider()
-        ingest = MagicMock(side_effect=RuntimeError("DPY-4024: call timeout of 600000 ms exceeded"))
-        with patch.object(p, "_skill_ingest_once", ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        ingest = MagicMock(
+            side_effect=RuntimeError("DPY-4024: call timeout of 600000 ms exceeded")
+        )
+        with (
+            patch.object(p, "_skill_ingest_once", ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(p.health()["write_drops"]["lifecycle"], 1)
@@ -229,8 +279,10 @@ class TestLifecycleWriteRetry(unittest.TestCase):
         # Shutdown already begun: one attempt, no wait, reported and counted.
         p, _, _ = _provider(_StopEvent(stopping=True))
         ingest = MagicMock(side_effect=RuntimeError(DEADLOCK))
-        with patch.object(p, "_skill_ingest_once", ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_skill_ingest_once", ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(p._write_stop.waits, [])
@@ -240,8 +292,10 @@ class TestLifecycleWriteRetry(unittest.TestCase):
     def test_shutdown_during_the_wait_stops_retrying(self):
         p, _, _ = _provider(_StopEvent(stop_on_wait=True))
         ingest = MagicMock(side_effect=RuntimeError(DEADLOCK))
-        with patch.object(p, "_skill_ingest_once", ingest), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_skill_ingest_once", ingest),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._skill_lifecycle_write("demo", "ingest", [], "hosta")
         self.assertEqual(ingest.call_count, 1)  # no attempt into the teardown budget
         self.assertEqual(len(p._write_stop.waits), 1)
@@ -260,14 +314,18 @@ class TestLifecycleWriteRetry(unittest.TestCase):
             if len(calls) == 1:
                 raise RuntimeError(DEADLOCK)
 
-        with patch.object(oracle_plugin, "_SKILL_WRITE_RETRY_BASE_SECS", 0.01), \
-                patch.object(p, "_skill_ingest_once", side_effect=flaky):
+        with (
+            patch.object(oracle_plugin, "_SKILL_WRITE_RETRY_BASE_SECS", 0.01),
+            patch.object(p, "_skill_ingest_once", side_effect=flaky),
+        ):
             p._schedule_skill_lifecycle("sk-retry", "ingest", [], "hosta")
             for t in list(p._sync_threads):
                 t.join(10)
                 self.assertFalse(t.is_alive())
         self.assertEqual(calls, ["hosta", "hosta"])
-        self.assertNotIn(p._lifecycle_key("sk-retry"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
+        self.assertNotIn(
+            p._lifecycle_key("sk-retry"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
         self.assertNotIn(p._lifecycle_key("sk-retry"), oracle_plugin._LIFECYCLE_PENDING)
         self.assertEqual(p.health()["write_drops"]["lifecycle"], 0)
 
@@ -298,7 +356,9 @@ class TestIngestRetryIsIdempotent(unittest.TestCase):
         ids = [r["memory_id"] for r in ins.call_args[0][0]]
         self.assertTrue(ids)
         self.assertTrue(all(i.startswith("skill:hosta:demo:c") for i in ids))
-        self.assertEqual(len(ids), len(set(ids)))  # replaced under its own ids: no duplicates
+        self.assertEqual(
+            len(ids), len(set(ids))
+        )  # replaced under its own ids: no duplicates
         self.assertIs(ins.call_args.kwargs["tx_conn"], conn)
         self.assertEqual(p.health()["write_drops"]["lifecycle"], 0)
 
@@ -317,7 +377,9 @@ class TestIngestRetryIsIdempotent(unittest.TestCase):
             with patch.object(p, "_insert_many", side_effect=insert):
                 p._skill_lifecycle_write("demo", "ingest", roots, "hosta")
         self.assertEqual(len(seen), 2)
-        self.assertEqual(seen[0], seen[1])  # the upsert keys do not change across attempts
+        self.assertEqual(
+            seen[0], seen[1]
+        )  # the upsert keys do not change across attempts
         conn.rollback.assert_called_once()
         conn.commit.assert_called_once()
 
@@ -329,12 +391,16 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
     def _sync(self, p, td, names=("demo",)):
         for name in names:
             _skill_dir(Path(td), name)
-        return ss.sync_skills_library(provider=p, mode="meta", dirs=[td], host_tag="hosta")
+        return ss.sync_skills_library(
+            provider=p, mode="meta", dirs=[td], host_tag="hosta"
+        )
 
     def test_deadlock_victim_skill_recovers(self):
         p, conn, cur = _provider()
         events = []
-        cur.execute.side_effect = lambda sql, *a, **k: events.append("delete") if "DELETE" in sql else None
+        cur.execute.side_effect = lambda sql, *a, **k: (
+            events.append("delete") if "DELETE" in sql else None
+        )
         conn.commit.side_effect = lambda: events.append("commit")
         conn.rollback.side_effect = lambda: events.append("rollback")
         attempts = []
@@ -346,14 +412,18 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
                 raise RuntimeError(DEADLOCK)
             return []
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch.object(p, "_insert_many", side_effect=insert), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(p, "_insert_many", side_effect=insert),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             res = self._sync(p, td)
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["errors"], [])
         self.assertEqual(res["upserted"], 1)
-        self.assertEqual(events, ["delete", "insert", "rollback", "delete", "insert", "commit"])
+        self.assertEqual(
+            events, ["delete", "insert", "rollback", "delete", "insert", "commit"]
+        )
         self.assertEqual(attempts[0], attempts[1])  # same ids: nothing duplicated
         self.assertEqual(res["total_rows_inserted"], len(attempts[1]))
         self.assertEqual(len(p._write_stop.waits), 1)
@@ -368,9 +438,11 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
                 raise RuntimeError(DEADLOCK)
             return []
 
-        with tempfile.TemporaryDirectory() as td, \
-                patch.object(p, "_insert_many", side_effect=insert) as ins, \
-                self.assertLogs(level="WARNING") as cm:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(p, "_insert_many", side_effect=insert) as ins,
+            self.assertLogs(level="WARNING") as cm,
+        ):
             res = self._sync(p, td, names=("bad", "good"))
         attempts = oracle_plugin._SKILL_WRITE_ATTEMPTS
         self.assertEqual(res["status"], "partial")  # surfaced to the caller
@@ -378,7 +450,9 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
         self.assertIn("bad", res["errors"][0])
         self.assertIn("ORA-00060", res["errors"][0])
         self.assertEqual(res["upserted"], 1)  # the other skill still landed
-        self.assertEqual(ins.call_count, attempts + 1)  # bounded: 4 for 'bad', 1 for 'good'
+        self.assertEqual(
+            ins.call_count, attempts + 1
+        )  # bounded: 4 for 'bad', 1 for 'good'
         self.assertEqual(conn.rollback.call_count, attempts)
         conn.commit.assert_called_once()
         final = [m for m in cm.output if "'bad'" in m and "not written" in m]
@@ -389,8 +463,14 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
 
     def test_other_errors_keep_their_single_attempt(self):
         p, conn, _cur = _provider()
-        with tempfile.TemporaryDirectory() as td, \
-                patch.object(p, "_insert_many", side_effect=RuntimeError("ORA-00001: unique constraint violated")) as ins:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(
+                p,
+                "_insert_many",
+                side_effect=RuntimeError("ORA-00001: unique constraint violated"),
+            ) as ins,
+        ):
             res = self._sync(p, td)
         self.assertEqual(res["status"], "partial")
         self.assertEqual(ins.call_count, 1)
@@ -417,7 +497,9 @@ class TestBulkSyncSkillRetry(unittest.TestCase):
         cur = MagicMock()
         cur.fetchall.return_value = []
         cur.executemany.side_effect = RuntimeError(DEADLOCK)
-        conn = MagicMock(spec=["cursor", "commit", "rollback"])  # no provider attributes at all
+        conn = MagicMock(
+            spec=["cursor", "commit", "rollback"]
+        )  # no provider attributes at all
         conn.cursor.return_value.__enter__.return_value = cur
         with tempfile.TemporaryDirectory() as td:
             _skill_dir(Path(td), "demo")

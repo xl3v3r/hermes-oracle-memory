@@ -17,7 +17,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
 from scripts import sync_skills as ss  # noqa: E402
-from tests.test_skill_ownership import _link_in_tmp, _provider, _sqls, _write_skill  # noqa: E402
+from tests.test_skill_ownership import (
+    _link_in_tmp,
+    _provider,
+    _sqls,
+    _write_skill,
+)  # noqa: E402
 
 
 @contextmanager
@@ -38,9 +43,13 @@ def _bulk(home: Path, dirs, stored_path: str, **kw):
     conn, cur = MagicMock(), MagicMock()
     provider._pool.acquire.return_value.__enter__.return_value = conn
     conn.cursor.return_value.__enter__.return_value = cur
-    cur.fetchall.return_value = [("skill:hosta:demo:c0", "demo", "old-hash", stored_path, "hosta", 2)]
+    cur.fetchall.return_value = [
+        ("skill:hosta:demo:c0", "demo", "old-hash", stored_path, "hosta", 2)
+    ]
     with _home(home):
-        res = ss.sync_skills_library(provider=provider, mode="meta", dirs=dirs, host_tag="hosta", **kw)
+        res = ss.sync_skills_library(
+            provider=provider, mode="meta", dirs=dirs, host_tag="hosta", **kw
+        )
     return res, provider
 
 
@@ -48,7 +57,9 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
     def test_explicit_dirs_subset_replaces_copy_from_profiles_other_root(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            mine = _write_skill(home / ".hermes" / "skills", "demo", "demo", "Skills dir")
+            mine = _write_skill(
+                home / ".hermes" / "skills", "demo", "demo", "Skills dir"
+            )
             _write_skill(home / ".agents" / "skills", "demo", "demo", "Agents dir")
             res, prov = _bulk(home, [str(home / ".agents" / "skills")], str(mine))
         self.assertEqual(res["skipped_foreign"], 0)
@@ -60,10 +71,14 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
         # default sync and to the lifecycle hook, so the default copy stays.
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            mine = _write_skill(home / ".hermes" / "skills", "demo", "demo", "Default root")
+            mine = _write_skill(
+                home / ".hermes" / "skills", "demo", "demo", "Default root"
+            )
             _write_skill(home / "extra", "demo", "demo", "Extra root")
             res, prov = _bulk(home, [str(home / "extra")], str(mine))
-            forced, prov2 = _bulk(home, [str(home / "extra")], str(mine), replace_foreign=True)
+            forced, prov2 = _bulk(
+                home, [str(home / "extra")], str(mine), replace_foreign=True
+            )
         self.assertEqual(res["skipped_foreign"], 1)
         self.assertIn("replace_foreign", res.get("hint", ""))
         prov._insert_many.assert_not_called()
@@ -73,9 +88,13 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
     def test_dirs_listing_outside_dir_first_keep_default_copy_with_accurate_hint(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            mine = _write_skill(home / ".hermes" / "skills", "demo", "demo", "Default root")
+            mine = _write_skill(
+                home / ".hermes" / "skills", "demo", "demo", "Default root"
+            )
             _write_skill(home / "extra", "demo", "demo", "Extra root")
-            res, prov = _bulk(home, [str(home / "extra"), str(home / ".hermes" / "skills")], str(mine))
+            res, prov = _bulk(
+                home, [str(home / "extra"), str(home / ".hermes" / "skills")], str(mine)
+            )
         self.assertEqual(res["skipped_foreign"], 1)
         prov._insert_many.assert_not_called()
         self.assertNotIn("does not scan", res["hint"])
@@ -118,21 +137,37 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
     def test_provider_sync_skills_passes_replace_foreign(self):
         p, _, _ = _provider()
         lib = MagicMock(return_value={})
-        with patch.object(oracle_plugin, "_sync_skills_module", return_value=MagicMock(sync_skills_library=lib)):
+        with patch.object(
+            oracle_plugin,
+            "_sync_skills_module",
+            return_value=MagicMock(sync_skills_library=lib),
+        ):
             p.sync_skills(replace_foreign=True)
         self.assertIs(lib.call_args.kwargs["replace_foreign"], True)
 
     def test_tool_replace_foreign_param(self):
         p = oracle_plugin.OracleMemoryProvider()
         p._pool = MagicMock()
-        schema = next(s for s in p.get_tool_schemas() if s["name"] == "oracle_sync_skills")
-        self.assertEqual(schema["parameters"]["properties"]["replace_foreign"]["type"], "boolean")
+        schema = next(
+            s for s in p.get_tool_schemas() if s["name"] == "oracle_sync_skills"
+        )
+        self.assertEqual(
+            schema["parameters"]["properties"]["replace_foreign"]["type"], "boolean"
+        )
         mod = MagicMock()
         mod.sync_skills_library.return_value = {"status": "success"}
         with patch.object(oracle_plugin, "_sync_skills_module", return_value=mod):
-            for args, want in (({"replace_foreign": True}, True), ({}, False), ({"replace_foreign": "false"}, False)):
+            for args, want in (
+                ({"replace_foreign": True}, True),
+                ({}, False),
+                ({"replace_foreign": "false"}, False),
+            ):
                 p.handle_tool_call("oracle_sync_skills", args)
-                self.assertIs(mod.sync_skills_library.call_args.kwargs["replace_foreign"], want, args)
+                self.assertIs(
+                    mod.sync_skills_library.call_args.kwargs["replace_foreign"],
+                    want,
+                    args,
+                )
 
     def test_cli_replace_foreign_flag(self):
         lib = MagicMock(return_value={})
@@ -140,10 +175,12 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
         prov.is_available.return_value = True
         plugin = MagicMock()
         plugin.OracleMemoryProvider.return_value = prov
-        with patch.object(sys, "argv", ["sync_skills.py", "--replace-foreign"]), \
-                patch.object(ss._load_common(), "load_plugin", return_value=plugin), \
-                patch.object(ss, "sync_skills_library", lib), \
-                patch("builtins.print"):
+        with (
+            patch.object(sys, "argv", ["sync_skills.py", "--replace-foreign"]),
+            patch.object(ss._load_common(), "load_plugin", return_value=plugin),
+            patch.object(ss, "sync_skills_library", lib),
+            patch("builtins.print"),
+        ):
             ss.main()
         self.assertIs(lib.call_args.kwargs["replace_foreign"], True)
 
@@ -153,13 +190,18 @@ class TestForeignCopiesJudgedByProfileRoots(unittest.TestCase):
         seen = {}
         prov = MagicMock()
         prov.is_available.return_value = True
-        prov.initialize.side_effect = lambda *a, **k: seen.setdefault("table", os.environ.get("HERMES_ORACLE_TABLE"))
+        prov.initialize.side_effect = lambda *a, **k: seen.setdefault(
+            "table", os.environ.get("HERMES_ORACLE_TABLE")
+        )
         plugin = MagicMock()
         plugin.OracleMemoryProvider.return_value = prov
-        with patch.object(sys, "argv", ["sync_skills.py", "--table", "OTHER_TABLE"]), \
-                patch.object(ss._load_common(), "load_plugin", return_value=plugin), \
-                patch.object(ss, "sync_skills_library", MagicMock(return_value={})), \
-                patch.dict(os.environ), patch("builtins.print"):
+        with (
+            patch.object(sys, "argv", ["sync_skills.py", "--table", "OTHER_TABLE"]),
+            patch.object(ss._load_common(), "load_plugin", return_value=plugin),
+            patch.object(ss, "sync_skills_library", MagicMock(return_value={})),
+            patch.dict(os.environ),
+            patch("builtins.print"),
+        ):
             ss.main()
         self.assertEqual(seen["table"], "OTHER_TABLE")
 
@@ -182,8 +224,15 @@ class TestLifecycleLookup(unittest.TestCase):
             root = Path(td) / ".hermes" / "skills"
             archived = _write_skill(root / ".archive", "foo", "foo")
             _link_in_tmp(root / "foo", archived.parent)
-            cur.fetchall.return_value = [("skill:hosta:foo:c0", "foo", str(root / "foo" / "SKILL.md"))]
-            with _home(Path(td)), patch.object(p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]):
+            cur.fetchall.return_value = [
+                ("skill:hosta:foo:c0", "foo", str(root / "foo" / "SKILL.md"))
+            ]
+            with (
+                _home(Path(td)),
+                patch.object(
+                    p, "_start_sync_thread", side_effect=lambda t: (t.run(), True)[1]
+                ),
+            ):
                 p.on_skill_lifecycle("archived", "foo")
         deletes = [s for s in _sqls(cur) if s.lstrip().upper().startswith("DELETE")]
         self.assertEqual(len(deletes), 1)
@@ -226,7 +275,9 @@ class TestLoopSafeWalk(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root, f = self._looped_root(td)
             out = []
-            t = threading.Thread(target=lambda: out.append(ss.discover_skills(dirs=[root])), daemon=True)
+            t = threading.Thread(
+                target=lambda: out.append(ss.discover_skills(dirs=[root])), daemon=True
+            )
             t.start()
             t.join(timeout=20)
             self.assertFalse(t.is_alive(), "discovery did not finish")
@@ -261,14 +312,20 @@ class TestBackfillEdges(unittest.TestCase):
         cur.rowcount = 0  # (#41 per-row rowcount: the UPDATE guard matched nothing)
         cur.fetchall.return_value = [("m1", "stored text")]
         p._write_stop.set()
-        with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]) as emb, \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]) as emb,
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         emb.assert_called_once()
-        self.assertFalse([c for c in cur.execute.call_args_list if "IN (" in str(c[0][0])])
+        self.assertFalse(
+            [c for c in cur.execute.call_args_list if "IN (" in str(c[0][0])]
+        )
         self.assertEqual(list(p._embed_pending), [])
         self.assertNotIn("m1", p._embed_attempts)
-        self.assertTrue(any(oracle_plugin._NULL_EMBEDDING_FATE in m for m in logs.output))
+        self.assertTrue(
+            any(oracle_plugin._NULL_EMBEDDING_FATE in m for m in logs.output)
+        )
 
 
 if __name__ == "__main__":

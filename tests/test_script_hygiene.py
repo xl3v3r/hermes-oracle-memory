@@ -1,4 +1,5 @@
 """Helper-script and packaging hygiene (#12). No DB."""
+
 import os
 import re
 import sys
@@ -23,14 +24,19 @@ class TestEnvFileHygiene(unittest.TestCase):
     def test_no_script_reads_the_hermes_env_file_by_default(self):
         for f in sorted((REPO / "scripts").glob("*.py")):
             src = f.read_text(encoding="utf-8")
-            self.assertNotRegex(src, r'Path\.home\(\)\s*/\s*"\.hermes"\s*/\s*"\.env"', f.name)
+            self.assertNotRegex(
+                src, r'Path\.home\(\)\s*/\s*"\.hermes"\s*/\s*"\.env"', f.name
+            )
             if "def load_env" in src:
                 self.assertIn("--env-file", src, f.name)
 
     def test_load_env_requires_a_path(self):
         from scripts import audit_embeddings
 
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(os.environ, {}, clear=False),
+        ):
             os.environ.pop("HOM_TEST_KEY", None)
             audit_embeddings.load_env(None)
             self.assertNotIn("HOM_TEST_KEY", os.environ)
@@ -68,8 +74,12 @@ class TestPackaging(unittest.TestCase):
         # every file the provider or the registration reads from its own directory
         import fnmatch
 
-        for rel in ("scripts/sync_skills.py", "scripts/_common.py",
-                    "skills/oracle-import/SKILL.md", "skills/oracle-skill-corpus/SKILL.md"):
+        for rel in (
+            "scripts/sync_skills.py",
+            "scripts/_common.py",
+            "skills/oracle-import/SKILL.md",
+            "skills/oracle-skill-corpus/SKILL.md",
+        ):
             self.assertTrue((REPO / rel).is_file(), rel)
             self.assertTrue(any(fnmatch.fnmatch(rel, pat) for pat in patterns), rel)
 
@@ -79,9 +89,14 @@ class TestPackaging(unittest.TestCase):
         for pat in self._package_data():
             self.assertNotIn("**", pat, pat)
             self.assertFalse(pat.endswith("*"), pat)
-            for junk in ("scripts/__pycache__/sync_skills.cpython-313.pyc",
-                         "skills/oracle-import/__pycache__/x.cpython-313.pyc"):
-                self.assertFalse(fnmatch.fnmatch(junk, pat) and "/" not in pat.split("*")[-1], (pat, junk))
+            for junk in (
+                "scripts/__pycache__/sync_skills.cpython-313.pyc",
+                "skills/oracle-import/__pycache__/x.cpython-313.pyc",
+            ):
+                self.assertFalse(
+                    fnmatch.fnmatch(junk, pat) and "/" not in pat.split("*")[-1],
+                    (pat, junk),
+                )
 
     def test_wheel_check_requires_files_that_exist(self):
         src = (REPO / "tests" / "check_wheel.py").read_text(encoding="utf-8")
@@ -93,7 +108,11 @@ class TestPackaging(unittest.TestCase):
     def test_manifest_names_no_missing_file(self):
         for line in (REPO / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
             parts = line.split()
-            if len(parts) == 2 and parts[0] in ("include", "exclude") and "*" not in parts[1]:
+            if (
+                len(parts) == 2
+                and parts[0] in ("include", "exclude")
+                and "*" not in parts[1]
+            ):
                 self.assertTrue((REPO / parts[1]).exists(), line)
 
     def test_ci_builds_and_installs_the_wheel(self):

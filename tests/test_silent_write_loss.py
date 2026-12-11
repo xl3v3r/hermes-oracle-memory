@@ -67,9 +67,11 @@ def _shut_down_provider():
     """Initialize a provider against mocked secrets and driver, then shut it
     down: what a retired hook-bound instance looks like (#40 scenario 1)."""
     p = oracle_plugin.OracleMemoryProvider()
-    with patch.object(oracle_plugin, "get_secret", side_effect=_get_secret), \
-         patch("oracledb.SessionPool", return_value=MagicMock()), \
-         patch.object(p, "_ensure_schema"):
+    with (
+        patch.object(oracle_plugin, "get_secret", side_effect=_get_secret),
+        patch("oracledb.SessionPool", return_value=MagicMock()),
+        patch.object(p, "_ensure_schema"),
+    ):
         p.initialize("sess-1")
     assert p._pool is not None, p._init_error
     p.shutdown()
@@ -109,12 +111,14 @@ class TestContentEventOnDeadProvider(unittest.TestCase):
         pool2, _conn2, _cur2 = _mocked_pool(fetchone=None)  # no stored copy
         with tempfile.TemporaryDirectory() as td:
             _skill_home(Path(td), "revive-skill")
-            with patch("pathlib.Path.home", return_value=Path(td)), \
-                 patch.dict(sys.modules, {"hermes_constants": None}), \
-                 patch.object(oracle_plugin, "get_secret", side_effect=_get_secret), \
-                 patch("oracledb.SessionPool", return_value=pool2), \
-                 patch.object(p, "_ensure_schema"), \
-                 patch.object(p, "_insert_many", return_value=[]) as ins:
+            with (
+                patch("pathlib.Path.home", return_value=Path(td)),
+                patch.dict(sys.modules, {"hermes_constants": None}),
+                patch.object(oracle_plugin, "get_secret", side_effect=_get_secret),
+                patch("oracledb.SessionPool", return_value=pool2),
+                patch.object(p, "_ensure_schema"),
+                patch.object(p, "_insert_many", return_value=[]) as ins,
+            ):
                 p.on_skill_lifecycle("created", "revive-skill")
                 for t in list(p._sync_threads):
                     t.join(10)
@@ -150,10 +154,12 @@ class TestUsageEventsOnDeadProvider(unittest.TestCase):
             capture=frozenset({"skill_usage"}),
         )
         pool2, _conn2, _cur2 = _mocked_pool()
-        with patch.object(oracle_plugin, "get_secret", side_effect=_get_secret), \
-             patch("oracledb.SessionPool", return_value=pool2), \
-             patch.object(p, "_ensure_schema"), \
-             patch.object(p, "_insert") as ins:
+        with (
+            patch.object(oracle_plugin, "get_secret", side_effect=_get_secret),
+            patch("oracledb.SessionPool", return_value=pool2),
+            patch.object(p, "_ensure_schema"),
+            patch.object(p, "_insert") as ins,
+        ):
             p.on_skill_lifecycle("loaded", skill_name="probe", session_id="sess-1")
             p.on_skill_lifecycle("loaded", skill_name="probe", session_id="sess-1")
             p._write_stop.set()  # let the worker drain, then exit
@@ -195,11 +201,13 @@ class TestShutdownRaceReroutes(unittest.TestCase):
     def test_refused_writer_start_reroutes_to_a_live_peer(self):
         a = _live_provider("sess-A")
         b = _live_provider("sess-B")
-        with tempfile.TemporaryDirectory() as td, \
-             patch("pathlib.Path.home", return_value=Path(td)), \
-             patch.dict(sys.modules, {"hermes_constants": None}), \
-             patch.object(a, "_start_sync_thread", return_value=False), \
-             patch.object(b, "_skill_ingest_once") as b_ingest:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(a, "_start_sync_thread", return_value=False),
+            patch.object(b, "_skill_ingest_once") as b_ingest,
+        ):
             a.on_skill_lifecycle("edited", "race-skill")
             self.assertTrue(_wait_for(lambda: b_ingest.called))
             for t in list(b._sync_threads):
@@ -237,10 +245,12 @@ class TestScopeMismatchIsNotSilent(unittest.TestCase):
         # so the event crosses the scope boundary instead of dying with self.
         dead = self._dead_bound("scope-a")
         b = _live_provider("sess-B", scope=oracle_plugin._SCOPE_GLOBAL)
-        with tempfile.TemporaryDirectory() as td, \
-             patch("pathlib.Path.home", return_value=Path(td)), \
-             patch.dict(sys.modules, {"hermes_constants": None}), \
-             patch.object(b, "_skill_ingest_once") as b_ingest:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("pathlib.Path.home", return_value=Path(td)),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+            patch.object(b, "_skill_ingest_once") as b_ingest,
+        ):
             dead.on_skill_lifecycle("edited", "scoped-skill")
             self.assertTrue(_wait_for(lambda: b_ingest.called))
             for t in list(b._sync_threads):
@@ -253,7 +263,7 @@ class TestScopeMismatchIsNotSilent(unittest.TestCase):
         # writes by design, so no peer can take the event. Every drop must be
         # reported, never silent.
         dead = self._dead_bound("scope-a")
-        b = _live_provider("sess-B", scope="scope-b")
+        _b = _live_provider("sess-B", scope="scope-b")
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             dead.on_skill_lifecycle("loaded", skill_name="probe", session_id="")
             dead.on_skill_lifecycle("loaded", skill_name="probe", session_id="")
@@ -276,8 +286,12 @@ class TestBackgroundWriterVisibility(unittest.TestCase):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             for i in range(3):
                 b._queue_background_insert(
-                    memory_id=f"m{i}", session_id="s", role="fact",
-                    content="c", target="memory", metadata={"kind": "turn"},
+                    memory_id=f"m{i}",
+                    session_id="s",
+                    role="fact",
+                    content="c",
+                    target="memory",
+                    metadata={"kind": "turn"},
                 )
         msgs = [r.getMessage() for r in cm.records]
         self.assertEqual(len(msgs), 3)
@@ -296,12 +310,18 @@ class TestBackgroundWriterVisibility(unittest.TestCase):
             raise RuntimeError("DPY-4005: timed out waiting for the connection pool")
 
         item = {
-            "memory_id": "mX", "session_id": "sX", "role": "fact", "content": "c",
-            "target": "memory", "metadata": {"kind": "turn"},
+            "memory_id": "mX",
+            "session_id": "sX",
+            "role": "fact",
+            "content": "c",
+            "target": "memory",
+            "metadata": {"kind": "turn"},
         }
-        with patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-             patch.object(p, "_insert", side_effect=flaky), \
-             self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            patch.object(p, "_insert", side_effect=flaky),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._write_item_with_retry(item)
         self.assertEqual(len(calls), oracle_plugin._BG_INSERT_ATTEMPTS)
         msg = cm.output[-1]
@@ -324,11 +344,17 @@ class TestBackgroundWriterVisibility(unittest.TestCase):
             raise RuntimeError("pool not initialized")
 
         item = {
-            "memory_id": "mY", "session_id": "sY", "role": "session", "content": "c",
-            "target": "memory", "metadata": {"kind": "session_end"},
+            "memory_id": "mY",
+            "session_id": "sY",
+            "role": "session",
+            "content": "c",
+            "target": "memory",
+            "metadata": {"kind": "session_end"},
         }
-        with patch.object(p, "_insert", side_effect=flaky), \
-             self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_insert", side_effect=flaky),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p._write_item_with_retry(item)
         self.assertEqual(len(calls), 1)
         self.assertIn("mY", cm.output[-1])

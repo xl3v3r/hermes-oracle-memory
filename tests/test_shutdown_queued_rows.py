@@ -41,7 +41,9 @@ CONTENT_MARK = "the deploy window is Tuesday and nobody may read it here"
 
 
 def _tuning(*capture):
-    return dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture))
+    return dict(
+        oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture)
+    )
 
 
 def _pooled(*capture):
@@ -71,8 +73,13 @@ def _queue_rows(p, n=2):
     with patch.object(p, "_ensure_write_worker"):
         for i in range(n):
             p._queue_background_insert(
-                memory_id=_row_id(i), session_id="sess-1", role="fact",
-                content=CONTENT_MARK, target="memory", metadata={"kind": "turn"}, embed=False,
+                memory_id=_row_id(i),
+                session_id="sess-1",
+                role="fact",
+                content=CONTENT_MARK,
+                target="memory",
+                metadata={"kind": "turn"},
+                embed=False,
             )
     assert p._write_queue.qsize() == n, p._write_queue.qsize()
     assert p._write_worker is None
@@ -80,9 +87,18 @@ def _queue_rows(p, n=2):
 
 def _mirror_unit():
     return {
-        "action": "add", "target": "memory", "session_id": "sess-1", "host": "h",
-        "insert": {"memory_id": "md_00000000000000aa", "session_id": "sess-1", "role": "fact",
-                   "content": CONTENT_MARK, "target": "memory", "metadata": {"kind": "builtin"}},
+        "action": "add",
+        "target": "memory",
+        "session_id": "sess-1",
+        "host": "h",
+        "insert": {
+            "memory_id": "md_00000000000000aa",
+            "session_id": "sess-1",
+            "role": "fact",
+            "content": CONTENT_MARK,
+            "target": "memory",
+            "metadata": {"kind": "builtin"},
+        },
         "delete": None,
     }
 
@@ -114,8 +130,10 @@ class TestTheWriterStartsAtShutdownAndDrains(unittest.TestCase):
     def test_queued_background_rows_are_written_and_nothing_is_reported(self):
         p = _pooled()
         _queue_rows(p, 2)
-        with patch.object(p, "_insert") as ins, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_insert") as ins,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.shutdown()
         self.assertEqual(ins.call_count, 2)
         self.assertTrue(p._write_queue.empty())
@@ -126,8 +144,10 @@ class TestTheWriterStartsAtShutdownAndDrains(unittest.TestCase):
     def test_a_queued_mirror_unit_is_applied_and_nothing_is_reported(self):
         p = _pooled()
         _queue_mirror(p)
-        with patch.object(p, "_apply_memory_mirror") as apply_mirror, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(p, "_apply_memory_mirror") as apply_mirror,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.shutdown()
         apply_mirror.assert_called_once()
         self.assertTrue(p._write_queue.empty())
@@ -155,8 +175,14 @@ class TestTheSecondStartFailsEveryRowIsReported(unittest.TestCase):
     def test_each_queued_background_row_is_reported_and_counted(self):
         p = _pooled()
         _queue_rows(p, 3)
-        with patch.object(p, "_ensure_write_worker", side_effect=RuntimeError("can't start new thread")), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(
+                p,
+                "_ensure_write_worker",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         dropped = _dropped(cm, "oracle background insert dropped:")
         self.assertEqual(len(dropped), 3, _messages(cm))
@@ -173,8 +199,14 @@ class TestTheSecondStartFailsEveryRowIsReported(unittest.TestCase):
     def test_a_queued_mirror_unit_is_reported_and_counted(self):
         p = _pooled()
         _queue_mirror(p)
-        with patch.object(p, "_ensure_write_worker", side_effect=RuntimeError("can't start new thread")), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(
+                p,
+                "_ensure_write_worker",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         dropped = _dropped(cm, "oracle memory mirror dropped:")
         self.assertEqual(len(dropped), 1, _messages(cm))
@@ -190,7 +222,11 @@ class TestTheSecondStartFailsEveryRowIsReported(unittest.TestCase):
     def test_shutdown_does_not_raise_when_the_second_start_fails(self):
         p = _pooled()
         _queue_rows(p, 1)
-        with patch.object(p, "_ensure_write_worker", side_effect=RuntimeError("can't start new thread")):
+        with patch.object(
+            p,
+            "_ensure_write_worker",
+            side_effect=RuntimeError("can't start new thread"),
+        ):
             p.shutdown()  # must not raise into the caller
 
 
@@ -206,9 +242,11 @@ class TestTheBudgetRunningOut(unittest.TestCase):
         p = _pooled()
         _queue_rows(p, 2)
         # The writer starts at shutdown but ends without writing a single row.
-        with patch.object(p, "_write_worker_loop", lambda: None), \
-                patch.object(p, "_insert") as ins, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_write_worker_loop", lambda: None),
+            patch.object(p, "_insert") as ins,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         ins.assert_not_called()
         dropped = _dropped(cm, "oracle background insert dropped:")
@@ -221,8 +259,10 @@ class TestTheBudgetRunningOut(unittest.TestCase):
         busy = MagicMock()
         busy.is_alive.return_value = True  # still draining when the budget runs out
         p._write_worker = busy
-        with patch.object(oracle_plugin, "_spawn_thread"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(oracle_plugin, "_spawn_thread"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         # In-flight rows belong to the live writer: no false loss, teardown deferred.
         self.assertEqual(_dropped(cm, "oracle background insert dropped:"), [])
@@ -242,8 +282,13 @@ class TestRefusedAndNoMemoryAreQuiet(unittest.TestCase):
         p = _pooled()
         setattr(p, flag, True)
         p._queue_background_insert(
-            memory_id=_row_id(0), session_id="sess-1", role="fact", content=CONTENT_MARK,
-            target="memory", metadata={"kind": "turn"}, embed=False,
+            memory_id=_row_id(0),
+            session_id="sess-1",
+            role="fact",
+            content=CONTENT_MARK,
+            target="memory",
+            metadata={"kind": "turn"},
+            embed=False,
         )
         p._queue_memory_mirror(_mirror_unit())
         self.assertTrue(p._write_queue.empty())  # nothing was queued
@@ -272,8 +317,10 @@ class TestAReleasedPoolIsNotUsed(unittest.TestCase):
         p = _pooled()
         _queue_rows(p, 2)
         p._pool = None  # the pool reference was released; the pool is gone
-        with patch.object(p, "_ensure_write_worker") as ensure, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker") as ensure,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         ensure.assert_not_called()
         self.assertEqual(len(_dropped(cm, "oracle background insert dropped:")), 2)
@@ -284,9 +331,11 @@ class TestAReleasedPoolIsNotUsed(unittest.TestCase):
         p = _pooled()
         _queue_rows(p, 2)
         p._pool_ref = SimpleNamespace(shared=SimpleNamespace(retired=True))
-        with patch.object(oracle_plugin, "_release_pool_ref"), \
-                patch.object(p, "_ensure_write_worker") as ensure, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(oracle_plugin, "_release_pool_ref"),
+            patch.object(p, "_ensure_write_worker") as ensure,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         ensure.assert_not_called()
         self.assertEqual(len(_dropped(cm, "oracle background insert dropped:")), 2)

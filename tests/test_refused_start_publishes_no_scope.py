@@ -22,7 +22,7 @@ timer or a bare sleep. Scope-binding inputs are built at runtime by
 keyword name in this source. The fixtures mirror TestScopeBound in
 test_write_backlog.py; the shared base _Home carries no test methods of its own.
 """
-import threading
+
 from unittest.mock import patch
 
 import tests.conftest  # noqa: F401
@@ -35,9 +35,9 @@ from tests.test_write_backlog import _Home, _DriverPool, _item, _rows, _settle
 _CLI = "cli"
 _WEBUI = "webui"
 _TELEGRAM = "telegram"
-_OPERATOR = oracle_plugin._SCOPE_GLOBAL          # the operator's rows
-_ALICE = "u:" + _WEBUI + ":alice"                # one user's rows
-_NOTE = "a builtin memory note"                  # mirror content
+_OPERATOR = oracle_plugin._SCOPE_GLOBAL  # the operator's rows
+_ALICE = "u:" + _WEBUI + ":alice"  # one user's rows
+_NOTE = "a builtin memory note"  # mirror content
 
 
 def _start_kwargs(home, platform, user=None):
@@ -53,8 +53,16 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
     # ---- fixtures (restated from TestScopeBound; _Home has no tests) ------
     def setUp(self):
         super().setUp()
-        self.secrets = {"OCI_DB_USER": "MEM", "OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low"}
-        get_secret = patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: self.secrets.get(k, d))
+        self.secrets = {
+            "OCI_DB_USER": "MEM",
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+        }
+        get_secret = patch.object(
+            oracle_plugin,
+            "get_secret",
+            side_effect=lambda k, d=None: self.secrets.get(k, d),
+        )
         get_secret.start()
         self.addCleanup(get_secret.stop)
         oracle_plugin._reset_pool_registry()
@@ -67,7 +75,11 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
         work and no startup scan."""
         for target, attribute, value in (
             (oracle_plugin.OracleMemoryProvider, "_ensure_schema", lambda self: None),
-            (oracle_plugin.OracleMemoryProvider, "_start_backfill_scan", lambda self: None),
+            (
+                oracle_plugin.OracleMemoryProvider,
+                "_start_backfill_scan",
+                lambda self: None,
+            ),
         ):
             patcher = patch.object(target, attribute, value)
             patcher.start()
@@ -146,7 +158,9 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
         self.assertFalse(seen["refused"])
         self.assertTrue(seen["pool_open"])
 
-    def test_a_refused_second_start_still_reads_the_operators_scope_of_the_earlier_start(self):
+    def test_a_refused_second_start_still_reads_the_operators_scope_of_the_earlier_start(
+        self,
+    ):
         first = _DriverPool()
         self.driver(first, _DriverPool())
         p = self._required_mode_provider()
@@ -165,44 +179,72 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
     # An item queued in that moment is stored under the scope it was queued
     # under, or is not stored at all; never stored without that scope.
     # ======================================================================
-    def test_a_mirror_unit_queued_while_a_start_is_being_refused_is_stored_under_the_scope_it_was_queued_under_or_not_at_all(self):
+    def test_a_mirror_unit_queued_while_a_start_is_being_refused_is_stored_under_the_scope_it_was_queued_under_or_not_at_all(
+        self,
+    ):
         first = _DriverPool()
         self.driver(first, _DriverPool())
         p = self._required_mode_provider()
         p.initialize("sess-1", **_start_kwargs(self.home, _WEBUI, "alice"))
         self.assertEqual(p._scope_id, _ALICE)
         _settle(p)
-        self._act_inside_the_refusal(p, lambda: p.on_memory_write("add", "memory", _NOTE))
+        self._act_inside_the_refusal(
+            p, lambda: p.on_memory_write("add", "memory", _NOTE)
+        )
         self._refuse_a_second_start(p)
         # Every mirror row stored carries the user's scope in its binds; a row
         # stored without it fails this. None stored at all also passes.
         written = self._written(first, prefix="md_")
         for sql, binds in written:
-            self.assertIn(_ALICE, binds, "a mirror row stored in the refusal window lacks the user's scope")
+            self.assertIn(
+                _ALICE,
+                binds,
+                "a mirror row stored in the refusal window lacks the user's scope",
+            )
 
-    def test_a_background_row_queued_while_a_start_is_being_refused_is_stored_under_the_scope_it_was_queued_under_or_not_at_all(self):
+    def test_a_background_row_queued_while_a_start_is_being_refused_is_stored_under_the_scope_it_was_queued_under_or_not_at_all(
+        self,
+    ):
         first = _DriverPool()
         self.driver(first, _DriverPool())
         p = self._required_mode_provider()
         p.initialize("sess-1", **_start_kwargs(self.home, _CLI))
         self.assertEqual(p._scope_id, _OPERATOR)
         _settle(p)
-        self._act_inside_the_refusal(p, lambda: p._queue_background_insert(**_item(memory_id="turn_window")))
+        self._act_inside_the_refusal(
+            p, lambda: p._queue_background_insert(**_item(memory_id="turn_window"))
+        )
         self._refuse_a_second_start(p)
         written = self._written(first, mid="turn_window")
         for sql, binds in written:
-            self.assertIn(_OPERATOR, binds, "a background row stored in the refusal window lacks the operator's scope")
+            self.assertIn(
+                _OPERATOR,
+                binds,
+                "a background row stored in the refusal window lacks the operator's scope",
+            )
         # And it is not kept in the local store without that scope either.
         backlog = oracle_plugin._backlog_file(self.home)
-        kept = [r for r in (_rows(self.home) if backlog is not None and backlog.exists() else []) if r["memory_id"] == "turn_window"]
+        kept = [
+            r
+            for r in (
+                _rows(self.home) if backlog is not None and backlog.exists() else []
+            )
+            if r["memory_id"] == "turn_window"
+        ]
         for r in kept:
-            self.assertEqual(r["scope_id"], _OPERATOR, "a kept row from the refusal window lacks the operator's scope")
+            self.assertEqual(
+                r["scope_id"],
+                _OPERATOR,
+                "a kept row from the refusal window lacks the operator's scope",
+            )
 
     # ======================================================================
     # After the refused start has ended: unbound, refused, no pool, and a
     # write is neither queued nor kept.
     # ======================================================================
-    def test_after_a_refused_start_the_instance_reads_unbound_and_is_refused_with_no_pool(self):
+    def test_after_a_refused_start_the_instance_reads_unbound_and_is_refused_with_no_pool(
+        self,
+    ):
         first = _DriverPool()
         self.driver(first, _DriverPool())
         p = self._required_mode_provider()
@@ -218,7 +260,13 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
         p._queue_background_insert(**_item(memory_id="turn_after"))
         self.assertTrue(p._write_queue.empty())
         backlog = oracle_plugin._backlog_file(self.home)
-        kept = [r for r in (_rows(self.home) if backlog is not None and backlog.exists() else []) if r["memory_id"] == "turn_after"]
+        kept = [
+            r
+            for r in (
+                _rows(self.home) if backlog is not None and backlog.exists() else []
+            )
+            if r["memory_id"] == "turn_after"
+        ]
         self.assertEqual(kept, [])
         self.assertEqual(first.inserts, [])
 
@@ -246,4 +294,8 @@ class TestARefusedStartPublishesNoScopeOfItsOwn(_Home):
         _settle(p)
         written = self._written(first, mid="turn_served")
         self.assertEqual(len(written), 1, f"turn_served written {len(written)} times")
-        self.assertIn(_ALICE, written[0][1], "a row of the serving start was not stored under its scope")
+        self.assertIn(
+            _ALICE,
+            written[0][1],
+            "a row of the serving start was not stored under its scope",
+        )

@@ -12,7 +12,7 @@ scripts_dir = os.path.join(root_dir, "scripts")
 if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import reembed_embeddings
 
 
@@ -21,7 +21,9 @@ class TestReembedEmbeddings(unittest.TestCase):
         cur = MagicMock()
         reembed_embeddings.guard_serial(cur)
         executed_stmts = [call[0][0] for call in cur.execute.call_args_list]
-        self.assertIn("ALTER SESSION SET parallel_degree_policy = MANUAL", executed_stmts)
+        self.assertIn(
+            "ALTER SESSION SET parallel_degree_policy = MANUAL", executed_stmts
+        )
         self.assertIn("ALTER SESSION DISABLE PARALLEL QUERY", executed_stmts)
         self.assertIn("ALTER SESSION DISABLE PARALLEL DML", executed_stmts)
 
@@ -60,7 +62,9 @@ class TestReembedEmbeddings(unittest.TestCase):
         self.assertEqual(len(bounds), 3)
         self.assertEqual(bounds[0], None)
         all_stmts = [c[0][0] for c in cur.execute.call_args_list]
-        self.assertTrue(any("embedding IS NULL OR embedding_model IS NULL" in s for s in all_stmts))
+        self.assertTrue(
+            any("embedding IS NULL OR embedding_model IS NULL" in s for s in all_stmts)
+        )
 
     @patch("reembed_embeddings.connect")
     def test_run_worker_nulls_mode_sql(self, mock_connect):
@@ -102,9 +106,17 @@ class TestReembedEmbeddings(unittest.TestCase):
         )
 
         all_stmts = [c[0][0] for c in cur.execute.call_args_list]
-        self.assertTrue(any("embedding IS NULL OR m.embedding_model IS NULL" in s for s in all_stmts))
+        self.assertTrue(
+            any(
+                "embedding IS NULL OR m.embedding_model IS NULL" in s for s in all_stmts
+            )
+        )
 
-        update_stmts = [s for s in all_stmts if "UPDATE /*+ NO_PARALLEL(m) */ HERMES_AGENT_MEMORY" in s]
+        update_stmts = [
+            s
+            for s in all_stmts
+            if "UPDATE /*+ NO_PARALLEL(m) */ HERMES_AGENT_MEMORY" in s
+        ]
         self.assertTrue(len(update_stmts) > 0)
         self.assertIn("m.embedding_model = :model", update_stmts[0])
         self.assertIn("m.embedding_updated_at = SYSTIMESTAMP", update_stmts[0])
@@ -153,7 +165,11 @@ class TestReembedEmbeddings(unittest.TestCase):
             stop=stop,
         )
 
-        merge_calls = [c for c in cur.execute.call_args_list if "MERGE /*+ NO_PARALLEL */ INTO" in c[0][0]]
+        merge_calls = [
+            c
+            for c in cur.execute.call_args_list
+            if "MERGE /*+ NO_PARALLEL */ INTO" in c[0][0]
+        ]
         self.assertEqual(len(merge_calls), 1)
         sql, binds = merge_calls[0][0]
         self.assertIn("t.embedding_model = :model", sql)
@@ -200,7 +216,11 @@ class TestReembedEmbeddings(unittest.TestCase):
             stop=stop,
         )
 
-        update_calls = [c for c in cur.execute.call_args_list if "UPDATE /*+ NO_PARALLEL(m) */ HERMES_AGENT_MEMORY" in c[0][0]]
+        update_calls = [
+            c
+            for c in cur.execute.call_args_list
+            if "UPDATE /*+ NO_PARALLEL(m) */ HERMES_AGENT_MEMORY" in c[0][0]
+        ]
         self.assertEqual(len(update_calls), 1)
         sql, binds = update_calls[0][0]
         self.assertIn("m.embedding_model = :model", sql)
@@ -210,21 +230,27 @@ class TestReembedEmbeddings(unittest.TestCase):
     def test_assert_no_px_without_access_to_the_view_does_not_abort(self):
         # A schema user without SELECT on V$PX_SESSION (anything but an ADB
         # admin) made every worker abort after its first batch.
-        for err in ('ORA-00942: table or view "SYS"."V_$PX_SESSION" does not exist',
-                    "ORA-01031: insufficient privileges"):
+        for err in (
+            'ORA-00942: table or view "SYS"."V_$PX_SESSION" does not exist',
+            "ORA-01031: insufficient privileges",
+        ):
             reembed_embeddings._PX_CHECK_UNAVAILABLE.clear()
             cur = MagicMock()
             cur.execute.side_effect = Exception(err)
             with self.assertLogs(reembed_embeddings.logger, level="INFO") as logs:
                 reembed_embeddings.assert_no_px(cur)
                 reembed_embeddings.assert_no_px(cur)  # said once, not per batch
-            self.assertEqual(len([m for m in logs.output if "V$PX_SESSION" in m]), 1, err)
+            self.assertEqual(
+                len([m for m in logs.output if "V$PX_SESSION" in m]), 1, err
+            )
         reembed_embeddings._PX_CHECK_UNAVAILABLE.clear()
 
     def test_assert_no_px_other_errors_still_abort(self):
         reembed_embeddings._PX_CHECK_UNAVAILABLE.clear()
         cur = MagicMock()
-        cur.execute.side_effect = Exception("ORA-03113: end-of-file on communication channel")
+        cur.execute.side_effect = Exception(
+            "ORA-03113: end-of-file on communication channel"
+        )
         with self.assertRaisesRegex(Exception, "ORA-03113"):
             reembed_embeddings.assert_no_px(cur)
 
@@ -273,8 +299,10 @@ class TestReembedEmbeddings(unittest.TestCase):
         self.assertEqual(reembed_embeddings.eta_text(100, 500, 10.0), "eta 0.0 min")
 
     def test_total_rows_has_no_built_in_count(self):
-        with patch("reembed_embeddings.run", return_value=0) as run, \
-                patch.object(sys, "argv", ["reembed_embeddings.py", "--mode", "verify"]):
+        with (
+            patch("reembed_embeddings.run", return_value=0) as run,
+            patch.object(sys, "argv", ["reembed_embeddings.py", "--mode", "verify"]),
+        ):
             with self.assertRaises(SystemExit):
                 reembed_embeddings.main()
         self.assertEqual(run.call_args[0][0].total_rows, 0)

@@ -68,19 +68,43 @@ def settings(mode=None, **more):
     """The profile's settings as the provider reads them: the database settings
     as placeholders, the scope mode under test, and the environment cleared of
     the settings a test must not inherit."""
-    secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM", **more}
+    secrets = {
+        "OCI_DB_PASSWORD": "pw",
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        **more,
+    }
     if mode is not None:
         secrets["HERMES_ORACLE_SCOPE_MODE"] = mode
-    with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-            patch.dict(os.environ, {}, clear=False):
-        for name in (SETTING, "HERMES_ORACLE_SCOPE_MODE", "HERMES_ORACLE_SCOPE_API_SESSION",
-                     "HERMES_ORACLE_OPTIONAL_RULES", "HERMES_ORACLE_CAPTURE"):
+    with (
+        patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+        ),
+        patch.dict(os.environ, {}, clear=False),
+    ):
+        for name in (
+            SETTING,
+            "HERMES_ORACLE_SCOPE_MODE",
+            "HERMES_ORACLE_SCOPE_API_SESSION",
+            "HERMES_ORACLE_OPTIONAL_RULES",
+            "HERMES_ORACLE_CAPTURE",
+        ):
             os.environ.pop(name, None)
         yield
 
 
-def start(home, session_id, *, mode="off", platform="cli", user_id=None, key=None, setting=None,
-          provider=None, **over):
+def start(
+    home,
+    session_id,
+    *,
+    mode="off",
+    platform="cli",
+    user_id=None,
+    key=None,
+    setting=None,
+    provider=None,
+    **over,
+):
     """initialize() with the pool build replaced. A provider that reaches the
     pool build gets a mock pool and is registered as live, as the real build
     does; one refused for its scope never reaches it. Returns (provider, the
@@ -98,12 +122,21 @@ def start(home, session_id, *, mode="off", platform="cli", user_id=None, key=Non
     if key:
         kwargs["gateway_session_key"] = key
     kwargs.update(over)
-    secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM",
-               "HERMES_ORACLE_CAPTURE": "all", "HERMES_ORACLE_SCOPE_MODE": mode}
+    secrets = {
+        "OCI_DB_PASSWORD": "pw",
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        "HERMES_ORACLE_CAPTURE": "all",
+        "HERMES_ORACLE_SCOPE_MODE": mode,
+    }
     if setting is not None:
         secrets["HERMES_ORACLE_SCOPE_API_SESSION"] = setting
-    with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-            patch.object(p, "_initialize_pool_locked", side_effect=build) as builder:
+    with (
+        patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+        ),
+        patch.object(p, "_initialize_pool_locked", side_effect=build) as builder,
+    ):
         p.initialize(session_id, **kwargs)
     return p, builder
 
@@ -145,20 +178,54 @@ TOOL_ARGS = {
 # to initialize(), words of the refusal. Every one is a session that got no
 # memory scope.
 REFUSED = (
-    ("API session without a key, required", "required", "", API, "without a session route or key"),
+    (
+        "API session without a key, required",
+        "required",
+        "",
+        API,
+        "without a session route or key",
+    ),
     ("API session without a key, auto", "auto", "", API, "so it has no memory"),
-    ("route, setting unset, required", "required", "",
-     dict(API, gateway_session_key="agent:main:api_server:dm:ROUTEMARK-chat"), "is not set"),
-    ("route that names no user, required", "required", "owui",
-     dict(API, gateway_session_key="agent:main:api_server:dm:plain-chat-1"), "names no user"),
-    ("other platform without an identity, required", "required", "", {"platform": "telegram"},
-     "no session key or user id"),
-    ("fork whose parent has no live provider", "auto", "",
-     {"platform": "subagent", "agent_context": "subagent", "parent_session_id": "parent-gone"},
-     "parent session has no live memory provider"),
+    (
+        "route, setting unset, required",
+        "required",
+        "",
+        dict(API, gateway_session_key="agent:main:api_server:dm:ROUTEMARK-chat"),
+        "is not set",
+    ),
+    (
+        "route that names no user, required",
+        "required",
+        "owui",
+        dict(API, gateway_session_key="agent:main:api_server:dm:plain-chat-1"),
+        "names no user",
+    ),
+    (
+        "other platform without an identity, required",
+        "required",
+        "",
+        {"platform": "telegram"},
+        "no session key or user id",
+    ),
+    (
+        "fork whose parent has no live provider",
+        "auto",
+        "",
+        {
+            "platform": "subagent",
+            "agent_context": "subagent",
+            "parent_session_id": "parent-gone",
+        },
+        "parent session has no live memory provider",
+    ),
     ("unknown mode", "strict", "", {"platform": "cli"}, "is not one of"),
-    ("setting that cannot be read", "auto", "nosuchpreset",
-     dict(API, gateway_session_key="agent:main:api_server:dm:ROUTEMARK-chat"), "neither a known preset"),
+    (
+        "setting that cannot be read",
+        "auto",
+        "nosuchpreset",
+        dict(API, gateway_session_key="agent:main:api_server:dm:ROUTEMARK-chat"),
+        "neither a known preset",
+    ),
 )
 
 
@@ -177,7 +244,9 @@ class _Case(unittest.TestCase):
         p, builder = start(self.home, session_id, mode=mode, platform=platform, **over)
         builder.assert_called_once()
         self.assertTrue(is_live(p))
-        p._tuning = dict(p._tuning, capture=frozenset({"turn", "session", "skill_usage"}))
+        p._tuning = dict(
+            p._tuning, capture=frozenset({"turn", "session", "skill_usage"})
+        )
         return p
 
     def scope_refused(self, case, session_id="api-9", **over):
@@ -188,7 +257,9 @@ class _Case(unittest.TestCase):
         kw = dict(kwargs)
         kw.update(over)
         with self.assertLogs(oracle_plugin.logger, level="ERROR") as logs:
-            p, builder = start(self.home, session_id, mode=mode, setting=setting or None, **kw)
+            p, builder = start(
+                self.home, session_id, mode=mode, setting=setting or None, **kw
+            )
         self.assertEqual(len(logs.records), 1, messages(logs))
         builder.assert_not_called()
         self.assertIsNone(p._pool)
@@ -206,7 +277,9 @@ class _Case(unittest.TestCase):
         self.assertEqual(json.loads(reply), {"error": sentence})
 
     def assertStoreUntouched(self):
-        self.assertFalse((self.home / "oracle_backlog").exists(), "a local store was created")
+        self.assertFalse(
+            (self.home / "oracle_backlog").exists(), "a local store was created"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -220,8 +293,16 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
     session, on the toolset copy, on the first-turn digest and on the skill
     hook alike."""
 
-    PATCHED = ("_queue_background_insert", "_queue_memory_mirror", "handle_tool_call", "_keep_row",
-               "_on_skill_lifecycle_impl", "_schedule_skill_lifecycle", "_standing_rows", "_search")
+    PATCHED = (
+        "_queue_background_insert",
+        "_queue_memory_mirror",
+        "handle_tool_call",
+        "_keep_row",
+        "_on_skill_lifecycle_impl",
+        "_schedule_skill_lifecycle",
+        "_standing_rows",
+        "_search",
+    )
 
     def setUp(self):
         super().setUp()
@@ -229,7 +310,9 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
         oracle_plugin._REGISTRY_PROVIDER = self.other_p
         oracle_plugin._TOOLSET_REGISTERED = True
         for name in self.PATCHED:
-            patcher = patch.object(self.other_p, name, return_value='{"rows": ["operator row"]}')
+            patcher = patch.object(
+                self.other_p, name, return_value='{"rows": ["operator row"]}'
+            )
             setattr(self, "other_" + name.lstrip("_"), patcher.start())
             self.addCleanup(patcher.stop)
 
@@ -251,24 +334,53 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
     def test_every_tool_of_the_plugins_toolset_answers_with_the_sentence(self):
         p = self.scope_refused(REFUSED[0])
         for name in TOOL_NAMES:
-            with self.subTest(tool=name), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-                self.assertRefusal(self.registry_call(name, p._session_id), SCOPE_REFUSAL)
+            with (
+                self.subTest(tool=name),
+                self.assertNoLogs(oracle_plugin.logger, level="INFO"),
+            ):
+                self.assertRefusal(
+                    self.registry_call(name, p._session_id), SCOPE_REFUSAL
+                )
         self.assertNothingReachedTheOther()
 
-    def test_no_rules_digest_on_the_first_turn_whatever_provider_the_hook_is_bound_to(self):
+    def test_no_rules_digest_on_the_first_turn_whatever_provider_the_hook_is_bound_to(
+        self,
+    ):
         # Hermes binds the hook to one provider of the process, whichever session the turn belongs to
         for bound in (self.scope_refused(REFUSED[0]), self.other_p):
-            bound._tuning = dict(bound._tuning, optional_rules=frozenset({"oracle_only"}))
-            with self.subTest(bound=getattr(bound, "_platform", "?")), \
-                    patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                    patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), \
-                    patch.object(bound, "_standing_for_session") as standing, \
-                    self.assertNoLogs(oracle_plugin.logger, level="INFO"), settings():
+            bound._tuning = dict(
+                bound._tuning, optional_rules=frozenset({"oracle_only"})
+            )
+            with (
+                self.subTest(bound=getattr(bound, "_platform", "?")),
+                patch.object(
+                    oracle_plugin, "_memory_block_withheld", return_value=True
+                ),
+                patch.object(
+                    oracle_plugin, "_oracle_toolset_disabled", return_value=False
+                ),
+                patch.object(bound, "_standing_for_session") as standing,
+                self.assertNoLogs(oracle_plugin.logger, level="INFO"),
+                settings(),
+            ):
                 for first in (True, False):
-                    self.assertIsNone(bound.pre_llm_call(
-                        platform="api_server", is_first_turn=first, session_id="api-9", user_message="PAYLOADMARK"))
-                    self.assertIsNone(bound.pre_llm_call(
-                        {"platform": "api_server", "is_first_turn": first, "session_id": "api-9"}))
+                    self.assertIsNone(
+                        bound.pre_llm_call(
+                            platform="api_server",
+                            is_first_turn=first,
+                            session_id="api-9",
+                            user_message="PAYLOADMARK",
+                        )
+                    )
+                    self.assertIsNone(
+                        bound.pre_llm_call(
+                            {
+                                "platform": "api_server",
+                                "is_first_turn": first,
+                                "session_id": "api-9",
+                            }
+                        )
+                    )
                 standing.assert_not_called()
         self.assertNothingReachedTheOther()
 
@@ -277,11 +389,22 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
         p = self.scope_refused(REFUSED[0])
         for bound in (p, self.other_p):
             for action in ("used", "loaded"):
-                with self.subTest(bound=getattr(bound, "_platform", "?"), action=action), \
-                        patch.object(bound, "_revive_with_last_config") as revive, \
-                        self.assertNoLogs(oracle_plugin.logger, level="INFO"), settings():
-                    bound.on_skill_lifecycle(action=action, skill_name="pdf", session_id=p._session_id)
-                    bound.on_skill_lifecycle({"action": action, "skill_name": "pdf", "session_id": p._session_id})
+                with (
+                    self.subTest(bound=getattr(bound, "_platform", "?"), action=action),
+                    patch.object(bound, "_revive_with_last_config") as revive,
+                    self.assertNoLogs(oracle_plugin.logger, level="INFO"),
+                    settings(),
+                ):
+                    bound.on_skill_lifecycle(
+                        action=action, skill_name="pdf", session_id=p._session_id
+                    )
+                    bound.on_skill_lifecycle(
+                        {
+                            "action": action,
+                            "skill_name": "pdf",
+                            "session_id": p._session_id,
+                        }
+                    )
                     revive.assert_not_called()
         self.assertNothingReachedTheOther()
         self.assertStoreUntouched()
@@ -296,7 +419,9 @@ class TestAScopeRefusedSessionGetsNothing(_Case):
                     self.assertNotIn(marker, reply)
                 self.assertNotIn(p._session_id, reply)
 
-    def test_a_session_id_the_provider_is_switched_to_is_refused_for_its_scope_as_well(self):
+    def test_a_session_id_the_provider_is_switched_to_is_refused_for_its_scope_as_well(
+        self,
+    ):
         # The refusal goes with the provider: a session refused for its scope
         # keeps the refusal under the session id Hermes switches it to, kept
         # in the registry of that reason and nowhere else.
@@ -317,7 +442,11 @@ class TestTheAutoModeCase(_Case):
         self.other_p = self.other()
         oracle_plugin._REGISTRY_PROVIDER = self.other_p
         oracle_plugin._TOOLSET_REGISTERED = True
-        for name in ("handle_tool_call", "_on_skill_lifecycle_impl", "_queue_background_insert"):
+        for name in (
+            "handle_tool_call",
+            "_on_skill_lifecycle_impl",
+            "_queue_background_insert",
+        ):
             patcher = patch.object(self.other_p, name, return_value='{"rows": []}')
             setattr(self, "other_" + name.lstrip("_"), patcher.start())
             self.addCleanup(patcher.stop)
@@ -325,14 +454,24 @@ class TestTheAutoModeCase(_Case):
     def test_an_auto_mode_session_without_a_key_is_refused_on_every_path(self):
         p = self.scope_refused(REFUSED[1])  # API session without a key, auto
         self.assertIn("so it has no memory", p._init_error)
-        self.assertRefusal(self.registry_call("oracle_get", p._session_id), SCOPE_REFUSAL)
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
-            self.assertIsNone(self.other_p.pre_llm_call(
-                platform="api_server", is_first_turn=True, session_id=p._session_id))
+        self.assertRefusal(
+            self.registry_call("oracle_get", p._session_id), SCOPE_REFUSAL
+        )
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
+            self.assertIsNone(
+                self.other_p.pre_llm_call(
+                    platform="api_server", is_first_turn=True, session_id=p._session_id
+                )
+            )
         with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-            self.other_p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=p._session_id)
+            self.other_p.on_skill_lifecycle(
+                action="used", skill_name="pdf", session_id=p._session_id
+            )
         self.other_handle_tool_call.assert_not_called()
         self.other_on_skill_lifecycle_impl.assert_not_called()
         self.other_queue_background_insert.assert_not_called()
@@ -350,26 +489,43 @@ class TestSessionsThatAreNotRefusedAreUnchanged(_Case):
         oracle_plugin._TOOLSET_REGISTERED = True
 
     def test_a_served_session_is_answered_by_its_own_provider(self):
-        with patch.object(self.served, "handle_tool_call", return_value='{"rows": ["mine"]}') as handle:
-            self.assertEqual(self.registry_call("oracle_get", "tg-1"), '{"rows": ["mine"]}')
+        with patch.object(
+            self.served, "handle_tool_call", return_value='{"rows": ["mine"]}'
+        ) as handle:
+            self.assertEqual(
+                self.registry_call("oracle_get", "tg-1"), '{"rows": ["mine"]}'
+            )
         handle.assert_called_once()
 
-    def test_a_session_nobody_refused_and_without_a_provider_is_answered_as_before(self):
-        with patch.object(self.served, "handle_tool_call", return_value='{"rows": []}') as handle:
-            self.assertEqual(self.registry_call("oracle_get", "tg-child"), '{"rows": []}')
+    def test_a_session_nobody_refused_and_without_a_provider_is_answered_as_before(
+        self,
+    ):
+        with patch.object(
+            self.served, "handle_tool_call", return_value='{"rows": []}'
+        ) as handle:
+            self.assertEqual(
+                self.registry_call("oracle_get", "tg-child"), '{"rows": []}'
+            )
         handle.assert_called_once()
 
     def test_a_served_session_still_stores_its_skill_event(self):
         with patch.object(self.served, "_on_skill_lifecycle_impl") as impl:
             with settings():
-                self.served.on_skill_lifecycle(action="used", skill_name="pdf", session_id="tg-1")
+                self.served.on_skill_lifecycle(
+                    action="used", skill_name="pdf", session_id="tg-1"
+                )
         impl.assert_called_once()
 
     def test_a_served_session_gets_its_rules_digest(self):
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
-            result = self.served.pre_llm_call(platform="cli", is_first_turn=True, session_id="tg-1")
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
+            result = self.served.pre_llm_call(
+                platform="cli", is_first_turn=True, session_id="tg-1"
+            )
         self.assertIsInstance(result, dict)
         self.assertIn("Oracle 26ai Memory Rules", result["context"])
 
@@ -395,29 +551,54 @@ class TestSubAgentsOfAScopeRefusedSession(_Case):
 
     def test_a_sub_agent_without_a_provider_is_refused(self):
         p = self.scope_refused(REFUSED[0])
-        oracle_plugin._on_subagent_start(parent_session_id=p._session_id, child_session_id="child-a")
-        self.assertRefusal(self.registry_call("oracle_search", "child-a"), SCOPE_REFUSAL)
+        oracle_plugin._on_subagent_start(
+            parent_session_id=p._session_id, child_session_id="child-a"
+        )
+        self.assertRefusal(
+            self.registry_call("oracle_search", "child-a"), SCOPE_REFUSAL
+        )
         with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-            self.other_p.on_skill_lifecycle(action="used", skill_name="pdf", session_id="child-a")
+            self.other_p.on_skill_lifecycle(
+                action="used", skill_name="pdf", session_id="child-a"
+            )
         self.other_handle_tool_call.assert_not_called()
         self.other_on_skill_lifecycle_impl.assert_not_called()
 
     def test_a_sub_agent_is_learned_from_its_first_turn(self):
         p = self.scope_refused(REFUSED[0])
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
-            self.assertIsNone(self.other_p.pre_llm_call(
-                platform="subagent", session_id="child-b", parent_session_id=p._session_id, is_first_turn=True))
-        self.assertRefusal(self.registry_call("oracle_search", "child-b"), SCOPE_REFUSAL)
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
+            self.assertIsNone(
+                self.other_p.pre_llm_call(
+                    platform="subagent",
+                    session_id="child-b",
+                    parent_session_id=p._session_id,
+                    is_first_turn=True,
+                )
+            )
+        self.assertRefusal(
+            self.registry_call("oracle_search", "child-b"), SCOPE_REFUSAL
+        )
 
     def test_a_sub_agent_of_a_served_session_is_still_served(self):
-        oracle_plugin._on_subagent_start(parent_session_id="tg-1", child_session_id="tg-child")
-        with patch.object(self.other_p, "handle_tool_call", return_value='{"rows": []}') as handle:
-            self.assertEqual(self.registry_call("oracle_get", "tg-child"), '{"rows": []}')
+        oracle_plugin._on_subagent_start(
+            parent_session_id="tg-1", child_session_id="tg-child"
+        )
+        with patch.object(
+            self.other_p, "handle_tool_call", return_value='{"rows": []}'
+        ) as handle:
+            self.assertEqual(
+                self.registry_call("oracle_get", "tg-child"), '{"rows": []}'
+            )
         handle.assert_called_once()
 
-    def test_a_live_provider_learned_as_refused_for_its_scope_is_kept_in_the_scope_registry(self):
+    def test_a_live_provider_learned_as_refused_for_its_scope_is_kept_in_the_scope_registry(
+        self,
+    ):
         # A session that was served before Hermes said whose sub-agent it is:
         # the turn learns it as refused for its scope, its provider stops
         # serving here, and the id is kept in the registry of that reason.
@@ -425,11 +606,20 @@ class TestSubAgentsOfAScopeRefusedSession(_Case):
         x, builder = start(self.home, "x-1", mode="off", platform="cli")
         builder.assert_called_once()
         self.assertTrue(is_live(x))
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
-            self.assertIsNone(self.other_p.pre_llm_call(
-                platform="subagent", session_id="x-1", parent_session_id="api-9", is_first_turn=True))
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
+            self.assertIsNone(
+                self.other_p.pre_llm_call(
+                    platform="subagent",
+                    session_id="x-1",
+                    parent_session_id="api-9",
+                    is_first_turn=True,
+                )
+            )
         self.assertFalse(is_live(x))
         self.assertTrue(x._refused)
         self.assertIn("x-1", oracle_plugin._SCOPE_REFUSED_SESSIONS)
@@ -456,7 +646,11 @@ class TestTheScopeBound(_Case):
         self.other_p = self.other()
         oracle_plugin._REGISTRY_PROVIDER = self.other_p
         oracle_plugin._TOOLSET_REGISTERED = True
-        for name in ("handle_tool_call", "_on_skill_lifecycle_impl", "_queue_background_insert"):
+        for name in (
+            "handle_tool_call",
+            "_on_skill_lifecycle_impl",
+            "_queue_background_insert",
+        ):
             patcher = patch.object(self.other_p, name, return_value='{"rows": []}')
             setattr(self, "other_" + name.lstrip("_"), patcher.start())
             self.addCleanup(patcher.stop)
@@ -497,22 +691,33 @@ class TestTheScopeBound(_Case):
         with self.assertLogs(oracle_plugin.logger, level="ERROR") as logs:
             self.refuse_scope(self.MAX + 3)
         self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
-        self.assertFalse(oracle_plugin._NO_MEMORY_FORGOT)  # the no-memory flag is untouched
+        self.assertFalse(
+            oracle_plugin._NO_MEMORY_FORGOT
+        )  # the no-memory flag is untouched
         for sid in ("w-1", "w-2"):  # the no-memory refusals are still kept
             self.assertIn(sid, oracle_plugin._NO_MEMORY_SESSIONS)
         said = messages(logs)
-        self.assertFalse(any(SETTING in m for m in said), said)  # the line naming the no-memory list
-        self.assertTrue(any("memory scope" in m for m in said), said)  # a line of its own, naming the scope
-        self.assertTrue(any("kept track of" in m for m in said), said)  # the eviction line itself
+        self.assertFalse(
+            any(SETTING in m for m in said), said
+        )  # the line naming the no-memory list
+        self.assertTrue(
+            any("memory scope" in m for m in said), said
+        )  # a line of its own, naming the scope
+        self.assertTrue(
+            any("kept track of" in m for m in said), said
+        )  # the eviction line itself
 
     def test_past_the_scope_bound_no_refused_session_is_served(self):
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
             ids = self.refuse_scope(self.MAX + 2)
-        kept = ids[-self.MAX:]
+        kept = ids[-self.MAX :]
         self.assertEqual(self.kept_scope(), kept)  # the oldest were dropped
         self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
         for sid in ids:
-            self.assertRefusal(self.registry_call("oracle_get", sid), SCOPE_REFUSAL if sid in kept else SCOPE_UNKNOWN)
+            self.assertRefusal(
+                self.registry_call("oracle_get", sid),
+                SCOPE_REFUSAL if sid in kept else SCOPE_UNKNOWN,
+            )
         self.other_handle_tool_call.assert_not_called()
 
     def test_past_the_scope_bound_a_session_with_a_live_provider_is_served(self):
@@ -526,7 +731,9 @@ class TestTheScopeBound(_Case):
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
             self.refuse_scope(self.MAX + 1)
         with settings(), self.assertLogs(oracle_plugin.logger, level="INFO") as cm:
-            self.other_p.on_skill_lifecycle(action="used", skill_name="pdf", session_id="never-seen")
+            self.other_p.on_skill_lifecycle(
+                action="used", skill_name="pdf", session_id="never-seen"
+            )
         self.assertEqual(messages(cm), [scope_not_known("used")])
         self.other_on_skill_lifecycle_impl.assert_not_called()
         self.other_queue_background_insert.assert_not_called()
@@ -540,7 +747,9 @@ class TestTheScopeBound(_Case):
         self.assertRefusal(self.registry_call("oracle_get", "w-1"), WEBHOOK_REFUSAL)
         self.other_handle_tool_call.assert_not_called()
 
-    def test_past_the_scope_bound_a_use_event_of_an_unknown_session_is_silent_when_skill_usage_is_not_captured(self):
+    def test_past_the_scope_bound_a_use_event_of_an_unknown_session_is_silent_when_skill_usage_is_not_captured(
+        self,
+    ):
         """The twin of the no-memory bound's silence test: no row would have
         been written whatever the bound, so the event is neither reported nor
         counted -- #96's principle, pinned here."""
@@ -548,14 +757,24 @@ class TestTheScopeBound(_Case):
             self.refuse_scope(self.MAX + 1)
         self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
         quiet, _ = start(self.home, "tg-quiet", platform="cli")
-        quiet._tuning = dict(quiet._tuning or {}, capture=frozenset({"turn", "session"}))
+        quiet._tuning = dict(
+            quiet._tuning or {}, capture=frozenset({"turn", "session"})
+        )
         self.assertNotIn("skill_usage", quiet._tune("capture"))
         for action in ("used", "loaded"):
             with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-                quiet.on_skill_lifecycle(action=action, skill_name="pdf", session_id="never-seen")
+                quiet.on_skill_lifecycle(
+                    action=action, skill_name="pdf", session_id="never-seen"
+                )
         health = quiet.health()
-        self.assertEqual((health["write_drops"]["background"], health["write_drops"]["lifecycle"],
-                          health["write_failures"]), (0, 0, 0))
+        self.assertEqual(
+            (
+                health["write_drops"]["background"],
+                health["write_drops"]["lifecycle"],
+                health["write_failures"],
+            ),
+            (0, 0, 0),
+        )
         self.other_on_skill_lifecycle_impl.assert_not_called()
 
     def test_a_failed_re_initialization_does_not_move_a_record_in_the_queue(self):
@@ -570,7 +789,13 @@ class TestTheScopeBound(_Case):
             start(self.home, "a-1", mode="strict", platform="cli")  # refused again
         self.assertEqual(self.kept_scope(), ids)
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
-            start(self.home, "a-new", mode="required", platform="api_server", user_id="api")
+            start(
+                self.home,
+                "a-new",
+                mode="required",
+                platform="api_server",
+                user_id="api",
+            )
         self.assertEqual(self.kept_scope(), ids[1:] + ["a-new"])  # the oldest left
         self.assertRefusal(self.registry_call("oracle_get", "a-1"), SCOPE_UNKNOWN)
         self.assertRefusal(self.registry_call("oracle_get", "a-2"), SCOPE_REFUSAL)
@@ -595,7 +820,11 @@ class TestASessionServedAfterItsRefusal(_Case):
         self.other_p = self.other(agent_identity="default")
         oracle_plugin._REGISTRY_PROVIDER = self.other_p
         oracle_plugin._TOOLSET_REGISTERED = True
-        for name in ("handle_tool_call", "_on_skill_lifecycle_impl", "_queue_background_insert"):
+        for name in (
+            "handle_tool_call",
+            "_on_skill_lifecycle_impl",
+            "_queue_background_insert",
+        ):
             patcher = patch.object(self.other_p, name, return_value='{"rows": []}')
             setattr(self, "other_" + name.lstrip("_"), patcher.start())
             self.addCleanup(patcher.stop)
@@ -616,15 +845,20 @@ class TestASessionServedAfterItsRefusal(_Case):
         _p, q = self.refuse_then_restart_served()
         # The record of the earlier refusal ends where the session is served.
         self.assertNotIn("api-9", oracle_plugin._SCOPE_REFUSED_SESSIONS)
-        with patch.object(q, "handle_tool_call", return_value='{"rows": ["mine"]}') as htc:
+        with patch.object(
+            q, "handle_tool_call", return_value='{"rows": ["mine"]}'
+        ) as htc:
             reply = self.registry_call("oracle_get", "api-9")
         self.assertEqual(reply, '{"rows": ["mine"]}')
         htc.assert_called_once()
 
     def test_a_turn_after_the_restart_leaves_the_serving_provider_alive(self):
         _p, q = self.refuse_then_restart_served()
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
             q.pre_llm_call(platform="cli", is_first_turn=True, session_id="api-9")
         self.assertTrue(is_live(q))
         self.assertFalse(q._refused)
@@ -633,18 +867,30 @@ class TestASessionServedAfterItsRefusal(_Case):
 
     def test_a_child_of_a_refused_session_stays_refused_after_its_own_initialize(self):
         self.scope_refused(REFUSED[0], session_id="api-9")
-        oracle_plugin._on_subagent_start(parent_session_id="api-9", child_session_id="child-a")
+        oracle_plugin._on_subagent_start(
+            parent_session_id="api-9", child_session_id="child-a"
+        )
         self.assertIn("child-a", oracle_plugin._SCOPE_REFUSED_SESSIONS)
         self.assertNotIn("child-a", oracle_plugin._NO_MEMORY_SESSIONS)
         # The child's own initialize: its parent has no live provider, so it
         # is refused again -- and kept as refused.
-        case = ("fork of the refused session", "auto", "",
-                {"platform": "subagent", "agent_context": "subagent", "parent_session_id": "api-9"},
-                "parent session has no live memory provider")
+        case = (
+            "fork of the refused session",
+            "auto",
+            "",
+            {
+                "platform": "subagent",
+                "agent_context": "subagent",
+                "parent_session_id": "api-9",
+            },
+            "parent session has no live memory provider",
+        )
         self.scope_refused(case, session_id="child-a")
         self.assertIn("child-a", oracle_plugin._SCOPE_REFUSED_SESSIONS)
         self.assertNotIn("child-a", oracle_plugin._NO_MEMORY_SESSIONS)
-        self.assertRefusal(self.registry_call("oracle_search", "child-a"), SCOPE_REFUSAL)
+        self.assertRefusal(
+            self.registry_call("oracle_search", "child-a"), SCOPE_REFUSAL
+        )
 
     def test_a_session_that_is_never_served_keeps_its_record(self):
         sid = "api-9"
@@ -659,13 +905,21 @@ class TestASessionServedAfterItsRefusal(_Case):
         self.assertIn(sid, oracle_plugin._SCOPE_REFUSED_SESSIONS)
         # And every path still refuses it.
         self.assertRefusal(self.registry_call("oracle_get", sid), SCOPE_REFUSAL)
-        with patch.object(oracle_plugin, "_memory_block_withheld", return_value=True), \
-                patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True), \
-                patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False), settings():
-            self.assertIsNone(self.other_p.pre_llm_call(
-                platform="api_server", is_first_turn=True, session_id=sid))
+        with (
+            patch.object(oracle_plugin, "_memory_block_withheld", return_value=True),
+            patch.object(oracle_plugin, "_TOOLSET_REGISTERED", True),
+            patch.object(oracle_plugin, "_oracle_toolset_disabled", return_value=False),
+            settings(),
+        ):
+            self.assertIsNone(
+                self.other_p.pre_llm_call(
+                    platform="api_server", is_first_turn=True, session_id=sid
+                )
+            )
         with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-            self.other_p.on_skill_lifecycle(action="used", skill_name="pdf", session_id=sid)
+            self.other_p.on_skill_lifecycle(
+                action="used", skill_name="pdf", session_id=sid
+            )
         self.other_handle_tool_call.assert_not_called()
         self.other_on_skill_lifecycle_impl.assert_not_called()
 
@@ -676,11 +930,15 @@ class TestASessionServedAfterItsRefusal(_Case):
         self.scope_refused(REFUSED[0], session_id="api-9")
         for action in ("created", "edited"):
             with self.subTest(action=action), settings():
-                self.other_p.on_skill_lifecycle(action=action, skill_name="pdf", session_id="api-9")
+                self.other_p.on_skill_lifecycle(
+                    action=action, skill_name="pdf", session_id="api-9"
+                )
         self.assertEqual(self.other_on_skill_lifecycle_impl.call_count, 2)
         # A skill-use row of the same session is still skipped in silence.
         with settings(), self.assertNoLogs(oracle_plugin.logger, level="INFO"):
-            self.other_p.on_skill_lifecycle(action="used", skill_name="pdf", session_id="api-9")
+            self.other_p.on_skill_lifecycle(
+                action="used", skill_name="pdf", session_id="api-9"
+            )
         self.assertEqual(self.other_on_skill_lifecycle_impl.call_count, 2)
         self.assertStoreUntouched()
 
@@ -706,7 +964,11 @@ class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
         self.other_p = self.other()  # tg-1: a live provider, so its session is served
         oracle_plugin._REGISTRY_PROVIDER = self.other_p
         oracle_plugin._TOOLSET_REGISTERED = True
-        for name in ("handle_tool_call", "_on_skill_lifecycle_impl", "_queue_background_insert"):
+        for name in (
+            "handle_tool_call",
+            "_on_skill_lifecycle_impl",
+            "_queue_background_insert",
+        ):
             patcher = patch.object(self.other_p, name, return_value='{"rows": []}')
             setattr(self, "other_" + name.lstrip("_"), patcher.start())
             self.addCleanup(patcher.stop)
@@ -717,13 +979,21 @@ class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
     def keep_as_served(self, session_id, parent_id="tg-1"):
         """Hermes announces *session_id* as the sub-agent of the served
         *parent_id*: it is kept as served, with no provider of its own."""
-        oracle_plugin._on_subagent_start(parent_session_id=parent_id, child_session_id=session_id)
+        oracle_plugin._on_subagent_start(
+            parent_session_id=parent_id, child_session_id=session_id
+        )
         self.assertIn(session_id, oracle_plugin._NO_MEMORY_SERVED)
 
     def flood_past_the_scope_bound(self):
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
             for n in range(self.MAX + 1):
-                start(self.home, f"a-{n}", mode="required", platform="api_server", user_id="api")
+                start(
+                    self.home,
+                    f"a-{n}",
+                    mode="required",
+                    platform="api_server",
+                    user_id="api",
+                )
         self.assertTrue(oracle_plugin._SCOPE_REFUSAL_FORGOT)
 
     def test_a_scope_refusal_takes_the_session_off_the_record_of_served_sessions(self):
@@ -733,7 +1003,9 @@ class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
         self.assertIn("kid-1", oracle_plugin._SCOPE_REFUSED_SESSIONS)
         self.assertEqual(oracle_plugin._no_memory_session("kid-1"), SCOPE_REFUSAL)
 
-    def test_past_the_bound_a_scope_refused_session_is_still_refused_and_never_served(self):
+    def test_past_the_bound_a_scope_refused_session_is_still_refused_and_never_served(
+        self,
+    ):
         self.keep_as_served("kid-1")
         self.scope_refused(REFUSED[0], session_id="kid-1")
         self.flood_past_the_scope_bound()  # kid-1 is the oldest and is dropped
@@ -743,10 +1015,14 @@ class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
         self.assertRefusal(self.registry_call("oracle_get", "kid-1"), SCOPE_UNKNOWN)
         self.other_handle_tool_call.assert_not_called()
 
-    def test_a_served_sub_agent_announced_again_under_a_scope_refused_parent_is_no_longer_served(self):
+    def test_a_served_sub_agent_announced_again_under_a_scope_refused_parent_is_no_longer_served(
+        self,
+    ):
         self.keep_as_served("kid-2")  # served under tg-1
         self.scope_refused(REFUSED[0], session_id="par-r")
-        oracle_plugin._on_subagent_start(parent_session_id="par-r", child_session_id="kid-2")
+        oracle_plugin._on_subagent_start(
+            parent_session_id="par-r", child_session_id="kid-2"
+        )
         self.assertNotIn("kid-2", oracle_plugin._NO_MEMORY_SERVED)
         self.assertIn("kid-2", oracle_plugin._SCOPE_REFUSED_SESSIONS)
         self.assertEqual(oracle_plugin._no_memory_session("kid-2"), SCOPE_REFUSAL)
@@ -764,12 +1040,16 @@ class TestAScopeRefusalTakesTheSessionOffTheServedRecord(_Case):
         self.keep_as_served("kid-3")
         self.assertEqual(oracle_plugin._no_memory_session("kid-3"), "")
         self.flood_past_the_scope_bound()
-        self.assertIn("kid-3", oracle_plugin._NO_MEMORY_SERVED)  # never refused: it stays
+        self.assertIn(
+            "kid-3", oracle_plugin._NO_MEMORY_SERVED
+        )  # never refused: it stays
         self.assertEqual(oracle_plugin._no_memory_session("kid-3"), "")
 
     def test_a_no_memory_refusal_still_takes_the_session_off_the_served_record(self):
         self.keep_as_served("kid-4")
-        start(self.home, "kid-4", mode="off", platform="webhook")  # refused for its platform
+        start(
+            self.home, "kid-4", mode="off", platform="webhook"
+        )  # refused for its platform
         self.assertNotIn("kid-4", oracle_plugin._NO_MEMORY_SERVED)
         self.assertIn("kid-4", oracle_plugin._NO_MEMORY_SESSIONS)
         self.assertEqual(oracle_plugin._no_memory_session("kid-4"), WEBHOOK_REFUSAL)

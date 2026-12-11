@@ -38,9 +38,21 @@ REQUIRED = (
 def check_archive(wheel: Path) -> list[str]:
     """Problems with the wheel file itself."""
     names = zipfile.ZipFile(wheel).namelist()
-    problems = [f"missing from the wheel: {PACKAGE}/{f}" for f in REQUIRED if f"{PACKAGE}/{f}" not in names]
-    problems += [f"compiled file in the wheel: {n}" for n in names if "__pycache__" in n or n.endswith((".pyc", ".pyo"))]
-    problems += [f"test file in the wheel: {n}" for n in names if n.startswith(f"{PACKAGE}/tests/")]
+    problems = [
+        f"missing from the wheel: {PACKAGE}/{f}"
+        for f in REQUIRED
+        if f"{PACKAGE}/{f}" not in names
+    ]
+    problems += [
+        f"compiled file in the wheel: {n}"
+        for n in names
+        if "__pycache__" in n or n.endswith((".pyc", ".pyo"))
+    ]
+    problems += [
+        f"test file in the wheel: {n}"
+        for n in names
+        if n.startswith(f"{PACKAGE}/tests/")
+    ]
     return problems
 
 
@@ -57,7 +69,11 @@ def check_installed() -> list[str]:
     # Outside Hermes the plugin's imports need the host shims, which ship in
     # the package (scripts/_common.py).
     helper = package_dir / "scripts" / "_common.py"
-    spec = importlib.util.spec_from_file_location("installed_scripts_common", helper) if helper.is_file() else None
+    spec = (
+        importlib.util.spec_from_file_location("installed_scripts_common", helper)
+        if helper.is_file()
+        else None
+    )
     if spec is None or spec.loader is None:
         return [f"not installed: {helper}"]
     common = importlib.util.module_from_spec(spec)
@@ -66,9 +82,13 @@ def check_installed() -> list[str]:
 
     plugin = importlib.import_module(PACKAGE)
     if Path(str(plugin.__file__)).resolve().parent != package_dir:
-        problems.append(f"imported {plugin.__file__}, expected the package in {package_dir}")
+        problems.append(
+            f"imported {plugin.__file__}, expected the package in {package_dir}"
+        )
     if plugin.__version__ != dist.version:
-        problems.append(f"__version__ {plugin.__version__} != distribution version {dist.version}")
+        problems.append(
+            f"__version__ {plugin.__version__} != distribution version {dist.version}"
+        )
     manifest = (package_dir / "plugin.yaml").read_text(encoding="utf-8")
     if f"version: {dist.version}\n" not in manifest:
         problems.append(f"plugin.yaml does not carry version {dist.version}")
@@ -97,7 +117,9 @@ def check_installed() -> list[str]:
         if name not in registered:
             problems.append(f"bundled skill {name} was not registered")
         elif not registered[name].exists():
-            problems.append(f"bundled skill {name} points at a missing file: {registered[name]}")
+            problems.append(
+                f"bundled skill {name} points at a missing file: {registered[name]}"
+            )
     return problems
 
 
@@ -112,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {p}")
     if not problems:
         dist = importlib.metadata.distribution("hermes-oracle-memory")
-        print(f"ok: {wheel.name} installs as {PACKAGE} {dist.version} and loads its skill sync module")
+        print(
+            f"ok: {wheel.name} installs as {PACKAGE} {dist.version} and loads its skill sync module"
+        )
     return 1 if problems else 0
 
 

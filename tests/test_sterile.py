@@ -9,6 +9,7 @@ Three checks over the tracked files:
 3. Shapes that are site-specific whatever their value: cloud region ids,
    OCIDs and email addresses.
 """
+
 import hashlib
 import os
 import re
@@ -27,35 +28,42 @@ _FORBIDDEN_NAMES = frozenset({"AGENTS.md", "NEEDS.md", "CLAUDE.md"})
 # The CLA bot's storage holds the names of the people who signed.
 _NOT_SCANNED = ("signatures/",)
 
-_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", "build", "dist", ".venv"})
+_SKIP_DIRS = frozenset(
+    {".git", "__pycache__", ".pytest_cache", "build", "dist", ".venv"}
+)
 
 _COMPOUND_RE = re.compile(r"[a-z0-9]+(?:[-_.,][a-z0-9]+)*")
 _ATOM_RE = re.compile(r"[a-z0-9]+")
 _MAX_ATOMS = 4
 
 # sha256 of the normalised term (see _normalise).
-_BLOCKED = frozenset({
-    "15d812cf61a26dc218739a43a65122165569a5667f751e7172d74e79f0c59806",
-    "1ef7ae41aa689706e5d5c6763f5c74972fa547a6fff0c670222c14da5442e198",
-    "29c158c83715d98404f4a3c3e5a3978a24fad26ba59cc25dfa6300c4a632b7d6",
-    "4bc4c4b6671e39aa9b59b7cdce1bef44e68468396831e36da10b3d5b4e1e5740",
-    "4c713b660433b668d55b00b87f5c64ce2ad5aeb94207d3fbfc51634feefe9088",
-    "65b73f818d9cb50ff4f456c9607660df95919dae3184730bc30e0fc545618a0e",
-    "8f6a9f6e2c6f241a1e8a2bb6cc81aa91c0f4bdbd04647468ad274798521039b3",
-    "96a4bc2602655473120fcc571ee3d8cfe5f8801f8038ccc06323d305e323331c",
-    "a42bd9768ab78d0c2a346dfe6c42bfa5d0db6869a4214ba93e31fdd2ea56e33c",
-    "afa71fd643a35ef93ea31e12d5502f72587e8a462f92b5b4582e2c051ff04771",
-    "b53f301148bbbbfd414229124c2a3f6d8453023d03e14fc4ec5f679b2b3e8db8",
-    "be823b1486cd0f861df83a9cb744ae9a0a3c68fbae2c5c8e3cfec9a3ca872b61",
-    "c2fef3878f02033fffaf58c69cfed22a28414487700df17170964952736267a1",
-    "c70f8edd66571775ed28895725defdefdf372639aeb625fdc55bbd28105cbe6c",
-    "fc75bb468877a83692705d1351c6e876fdc9ee20d0fcecc38c9cee8f84388952",
-})
+_BLOCKED = frozenset(
+    {
+        "15d812cf61a26dc218739a43a65122165569a5667f751e7172d74e79f0c59806",
+        "1ef7ae41aa689706e5d5c6763f5c74972fa547a6fff0c670222c14da5442e198",
+        "29c158c83715d98404f4a3c3e5a3978a24fad26ba59cc25dfa6300c4a632b7d6",
+        "4bc4c4b6671e39aa9b59b7cdce1bef44e68468396831e36da10b3d5b4e1e5740",
+        "4c713b660433b668d55b00b87f5c64ce2ad5aeb94207d3fbfc51634feefe9088",
+        "65b73f818d9cb50ff4f456c9607660df95919dae3184730bc30e0fc545618a0e",
+        "8f6a9f6e2c6f241a1e8a2bb6cc81aa91c0f4bdbd04647468ad274798521039b3",
+        "96a4bc2602655473120fcc571ee3d8cfe5f8801f8038ccc06323d305e323331c",
+        "a42bd9768ab78d0c2a346dfe6c42bfa5d0db6869a4214ba93e31fdd2ea56e33c",
+        "afa71fd643a35ef93ea31e12d5502f72587e8a462f92b5b4582e2c051ff04771",
+        "b53f301148bbbbfd414229124c2a3f6d8453023d03e14fc4ec5f679b2b3e8db8",
+        "be823b1486cd0f861df83a9cb744ae9a0a3c68fbae2c5c8e3cfec9a3ca872b61",
+        "c2fef3878f02033fffaf58c69cfed22a28414487700df17170964952736267a1",
+        "c70f8edd66571775ed28895725defdefdf372639aeb625fdc55bbd28105cbe6c",
+        "fc75bb468877a83692705d1351c6e876fdc9ee20d0fcecc38c9cee8f84388952",
+    }
+)
 
 _SHAPES = (
     ("cloud region id", re.compile(r"\b[a-z]{2}-[a-z]{4,}-\d\b")),
     ("OCID", re.compile(r"\bocid1\.[a-z0-9]+\.")),
-    ("email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[a-z]{2,}\b")),
+    (
+        "email address",
+        re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[a-z]{2,}\b"),
+    ),
 )
 
 
@@ -77,15 +85,25 @@ def _candidates(text: str):
             for n in range(1, _MAX_ATOMS + 1):
                 if i + n > len(atoms):
                     break
-                yield m.start(), "-".join(atoms[i:i + n])
+                yield m.start(), "-".join(atoms[i : i + n])
 
 
 def _tracked_files() -> list[str]:
     if (REPO / ".git").exists():
         try:
             out = subprocess.run(
-                ["git", "-C", str(REPO), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                capture_output=True, check=True,
+                [
+                    "git",
+                    "-C",
+                    str(REPO),
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ],
+                capture_output=True,
+                check=True,
             ).stdout.decode("utf-8")
             # a file deleted in the work tree is still listed until it is staged
             return sorted(f for f in out.split("\0") if f and (REPO / f).is_file())
@@ -93,10 +111,14 @@ def _tracked_files() -> list[str]:
             pass
     found = []
     for root, dirs, names in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info")]
+        dirs[:] = [
+            d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info")
+        ]
         for n in names:
             if not n.endswith((".pyc", ".pyo")):
-                found.append(str((Path(root) / n).relative_to(REPO)).replace(os.sep, "/"))
+                found.append(
+                    str((Path(root) / n).relative_to(REPO)).replace(os.sep, "/")
+                )
     return sorted(found)
 
 
@@ -125,8 +147,10 @@ def blocked_terms(text: str) -> list[tuple[int, str]]:
 class TestSterileTree(unittest.TestCase):
     def test_dev_tool_files_are_not_tracked(self):
         bad = [
-            f for f in _tracked_files()
-            if f.split("/", 1)[0] in _FORBIDDEN_DIRS or f.rsplit("/", 1)[-1] in _FORBIDDEN_NAMES
+            f
+            for f in _tracked_files()
+            if f.split("/", 1)[0] in _FORBIDDEN_DIRS
+            or f.rsplit("/", 1)[-1] in _FORBIDDEN_NAMES
         ]
         self.assertEqual(bad, [])
 
@@ -200,7 +224,10 @@ class TestTheCheckItself(unittest.TestCase):
             ):
                 self.assertEqual(len(blocked_terms(text)), 1, text)
             self.assertEqual(blocked_terms("zq example term"), [])
-            self.assertEqual(blocked_terms("line one\nline two zq-example-term"), [(2, _digest(term)[:12])])
+            self.assertEqual(
+                blocked_terms("line one\nline two zq-example-term"),
+                [(2, _digest(term)[:12])],
+            )
 
     def test_shapes(self):
         region, ocid, mail = (rx for _label, rx in _SHAPES)

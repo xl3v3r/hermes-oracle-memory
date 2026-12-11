@@ -69,8 +69,12 @@ from typing import Any
 # Oracle functions that write to memory (oracle_sync kept for deployments
 # whose transcripts predate the current tool set).
 WRITE_FUNCTIONS = {
-    "oracle_add", "oracle_update", "oracle_chunk", "oracle_delete",
-    "oracle_import", "oracle_sync",
+    "oracle_add",
+    "oracle_update",
+    "oracle_chunk",
+    "oracle_delete",
+    "oracle_import",
+    "oracle_sync",
 }
 READ_FUNCTIONS = {"oracle_get", "oracle_search"}
 
@@ -81,9 +85,16 @@ DEFAULT_TABLE = "hermes_agent_memory"
 FAILURE_SIGNATURES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ora-error", re.compile(r"\bORA-\d{4,5}\b")),
     ("dpy-driver-error", re.compile(r"\bDPY-\d{4,5}\b")),
-    ("provider-state-error", re.compile(
-        r"(?i)(pool|provider|connection pool) not initialized|oracle (is )?not (initialized|available)")),
-    ("background-insert-dropped", re.compile(r"(?i)background insert (dropped|failed)")),
+    (
+        "provider-state-error",
+        re.compile(
+            r"(?i)(pool|provider|connection pool) not initialized|oracle (is )?not (initialized|available)"
+        ),
+    ),
+    (
+        "background-insert-dropped",
+        re.compile(r"(?i)background insert (dropped|failed)"),
+    ),
     ("lifecycle-event-dropped", re.compile(r"(?i)on_skill_lifecycle: dropping")),
     ("embedding-failure", re.compile(r"(?i)onnx[^.\n]{0,80}(fail|unavailable|mark)")),
     ("write-loss-counter", re.compile(r"(?i)write_drops|write_failures")),
@@ -96,7 +107,10 @@ FAILURE_SIGNATURES: tuple[tuple[str, re.Pattern[str]], ...] = (
 # to the plugin source.
 REFUSAL_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("reserved-id-prefix", "is reserved for the skill corpus"),
-    ("skill-row-read-only", "skill-corpus rows (role='skill') are written by oracle_sync_skills"),
+    (
+        "skill-row-read-only",
+        "skill-corpus rows (role='skill') are written by oracle_sync_skills",
+    ),
     ("scope-caller-mismatch", "Oracle memory refused this call"),
     ("id-too-long", "memory_id must be at most"),
     ("invalid-id", "memory_id must be 1-128 chars"),
@@ -127,12 +141,17 @@ NOT_FOUND_FRAGMENT = "Memory not found"
 PRUNED_PLACEHOLDER = "[Old tool output cleared to save context space]"
 _STUB_DUPLICATE_PREFIX = "[Duplicate tool output"
 _STUB_DEMOTED_RE = re.compile(
-    r"\[[^\s\]]* output demoted at compaction \u2014 [\d,]+ chars preserved in session history\.")
+    r"\[[^\s\]]* output demoted at compaction \u2014 [\d,]+ chars preserved in session history\."
+)
 _STUB_POINTER_RE = re.compile(r" \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
 _STUB_SIZE_MARKS = (" chars)", " chars result)")
-_STUB_NOT_RUN_RE = re.compile(r"\[[^\s\]]+\].*(?:BLOCKED, not run|awaiting the user's approval, not run)")
+_STUB_NOT_RUN_RE = re.compile(
+    r"\[[^\s\]]+\].*(?:BLOCKED, not run|awaiting the user's approval, not run)"
+)
 # A stub keeps the outcome of a failed call after its size: " FAILED: <start of the error>".
-_STUB_FAILED_RE = re.compile(r" chars(?: result)?\) FAILED(?:: (?P<error>.*?))?(?: \u2014 full result: \S+)?$")
+_STUB_FAILED_RE = re.compile(
+    r" chars(?: result)?\) FAILED(?:: (?P<error>.*?))?(?: \u2014 full result: \S+)?$"
+)
 
 _ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY)-\d{4,5}\b")
 _TIMEOUT_RE = re.compile(r"(?i)\btim(?:ed|e)[ -]?out\b|\btimeout\b")
@@ -145,36 +164,81 @@ PROSE_CALL_RE = re.compile(
     r"oracle_(add|update|chunk|delete|import|sync)\s*\(([^)]{0,2000})",
     re.IGNORECASE | re.DOTALL,
 )
-MEMORY_ID_IN_PROSE_RE = re.compile(r"memory_id[\"'\s:=]+[\"']?([A-Za-z0-9_.:@/-]{2,128})")
+MEMORY_ID_IN_PROSE_RE = re.compile(
+    r"memory_id[\"'\s:=]+[\"']?([A-Za-z0-9_.:@/-]{2,128})"
+)
 
 # -- the plugin's loss WARNINGs (log scan, --logs) ---------------------------
 # (kind, pattern matched at the start of the log message). The formats are the
 # plugin's own; tests build every line from the format strings in its source,
 # so a reworded WARNING fails a test instead of going unseen here.
 LOG_LOSS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("background-insert-dropped", re.compile(r"oracle background insert dropped: (?P<reason>.*)", re.DOTALL)),
-    ("background-insert-failed", re.compile(r"oracle background insert failed: (?P<reason>.*)", re.DOTALL)),
-    ("memory-mirror-dropped", re.compile(r"oracle memory mirror dropped: (?P<reason>.*)", re.DOTALL)),
-    ("memory-mirror-failed", re.compile(r"oracle memory mirror failed: (?P<reason>.*)", re.DOTALL)),
-    ("lifecycle-event-dropped", re.compile(
-        r"on_skill_lifecycle: dropping (?P<action>\S+) event for skill '(?P<skill>[^']*)': (?P<reason>.*)",
-        re.DOTALL)),
-    ("lifecycle-event-dropped", re.compile(
-        r"on_skill_lifecycle: dropping (?P<action>\S+) of '(?P<skill>[^']*)': (?P<reason>.*)", re.DOTALL)),
-    ("lifecycle-event-dropped", re.compile(
-        r"on_skill_lifecycle: (?P<reason>provider closed); dropping (?P<action>\S+) of '(?P<skill>[^']*)'")),
-    ("lifecycle-event-dropped", re.compile(
-        r"on_skill_lifecycle: (?P<reason>provider shutting down); dropping coalesced (?P<action>\S+)"
-        r" of '(?P<skill>[^']*)'")),
-    ("lifecycle-write-failed", re.compile(
-        r"on_skill_lifecycle: (?P<action>\S+) of '(?P<skill>[^']*)' failed: (?P<reason>.*)", re.DOTALL)),
-    ("loss-summary", re.compile(
-        r"oracle write loss at (?P<when>[^:]+): (?P<total>\d+) write\(s\) dropped or failed since this provider"
-        r" started \(write_drops: (?P<drops>[^;]*); write_failures=(?P<failures>\d+)\); session=(?P<session>\S+)"
-        r"(?: kept_for_retry=(?P<kept>\d+))?")),
+    (
+        "background-insert-dropped",
+        re.compile(r"oracle background insert dropped: (?P<reason>.*)", re.DOTALL),
+    ),
+    (
+        "background-insert-failed",
+        re.compile(r"oracle background insert failed: (?P<reason>.*)", re.DOTALL),
+    ),
+    (
+        "memory-mirror-dropped",
+        re.compile(r"oracle memory mirror dropped: (?P<reason>.*)", re.DOTALL),
+    ),
+    (
+        "memory-mirror-failed",
+        re.compile(r"oracle memory mirror failed: (?P<reason>.*)", re.DOTALL),
+    ),
+    (
+        "lifecycle-event-dropped",
+        re.compile(
+            r"on_skill_lifecycle: dropping (?P<action>\S+) event for skill '(?P<skill>[^']*)': (?P<reason>.*)",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "lifecycle-event-dropped",
+        re.compile(
+            r"on_skill_lifecycle: dropping (?P<action>\S+) of '(?P<skill>[^']*)': (?P<reason>.*)",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "lifecycle-event-dropped",
+        re.compile(
+            r"on_skill_lifecycle: (?P<reason>provider closed); dropping (?P<action>\S+) of '(?P<skill>[^']*)'"
+        ),
+    ),
+    (
+        "lifecycle-event-dropped",
+        re.compile(
+            r"on_skill_lifecycle: (?P<reason>provider shutting down); dropping coalesced (?P<action>\S+)"
+            r" of '(?P<skill>[^']*)'"
+        ),
+    ),
+    (
+        "lifecycle-write-failed",
+        re.compile(
+            r"on_skill_lifecycle: (?P<action>\S+) of '(?P<skill>[^']*)' failed: (?P<reason>.*)",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "loss-summary",
+        re.compile(
+            r"oracle write loss at (?P<when>[^:]+): (?P<total>\d+) write\(s\) dropped or failed since this provider"
+            r" started \(write_drops: (?P<drops>[^;]*); write_failures=(?P<failures>\d+)\); session=(?P<session>\S+)"
+            r"(?: kept_for_retry=(?P<kept>\d+))?"
+        ),
+    ),
     # #63: the local store was full and its oldest kept row went, unwritten.
-    ("backlog-row-evicted", re.compile(
-        r"oracle write backlog: evicted the oldest waiting row to make room(?P<reason>.*)", re.DOTALL)),
+    (
+        "backlog-row-evicted",
+        re.compile(
+            r"oracle write backlog: evicted the oldest waiting row to make room(?P<reason>.*)",
+            re.DOTALL,
+        ),
+    ),
 )
 # WARNINGs of the plugin's local store that report no lost row (#63), and are
 # therefore not read: a parked row stays in the store, and a store that
@@ -219,11 +283,17 @@ BACKLOG_NOTE = (
 _LOG_STAMP = r"(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)"
 _LOG_LINE_RES = (
     # '%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s'
-    re.compile(_LOG_STAMP + r" \[?(?P<level>[A-Z]+)\]?(?: \[(?P<tag>[^\]]*)\])? (?P<logger>[^\s:]+): (?P<msg>.*)$",
-               re.DOTALL),
+    re.compile(
+        _LOG_STAMP
+        + r" \[?(?P<level>[A-Z]+)\]?(?: \[(?P<tag>[^\]]*)\])? (?P<logger>[^\s:]+): (?P<msg>.*)$",
+        re.DOTALL,
+    ),
     # '%(asctime)s - %(name)s - %(levelname)s%(session_tag)s - %(message)s'
-    re.compile(_LOG_STAMP + r" - (?P<logger>\S+) - (?P<level>[A-Z]+)(?: \[(?P<tag>[^\]]*)\])? - (?P<msg>.*)$",
-               re.DOTALL),
+    re.compile(
+        _LOG_STAMP
+        + r" - (?P<logger>\S+) - (?P<level>[A-Z]+)(?: \[(?P<tag>[^\]]*)\])? - (?P<msg>.*)$",
+        re.DOTALL,
+    ),
 )
 _LOG_DATED_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
 _LOG_LOSS_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL"})
@@ -294,16 +364,17 @@ def fetch_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         cur = conn.execute("SELECT * FROM sessions ORDER BY started_at DESC")
         return [_row_dict(r) for r in cur.fetchall()]
     except sqlite3.Error as e:
-        print(f"WARN: cannot read sessions table ({e}); continuing with messages only", file=sys.stderr)
+        print(
+            f"WARN: cannot read sessions table ({e}); continuing with messages only",
+            file=sys.stderr,
+        )
         return []
 
 
 def fetch_messages(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         # rowid breaks a tie of two timestamps: a tool result is stored after its call
-        cur = conn.execute(
-            "SELECT * FROM messages ORDER BY timestamp ASC, rowid ASC"
-        )
+        cur = conn.execute("SELECT * FROM messages ORDER BY timestamp ASC, rowid ASC")
         return [_row_dict(r) for r in cur.fetchall()]
     except sqlite3.Error as e:
         print(f"ERROR: cannot read messages table: {e}", file=sys.stderr)
@@ -324,7 +395,11 @@ def _all_tool_calls(tool_calls_json: Any) -> list[dict[str, Any]]:
     if not tool_calls_json or tool_calls_json == "null":
         return []
     try:
-        calls = json.loads(tool_calls_json) if isinstance(tool_calls_json, str) else tool_calls_json
+        calls = (
+            json.loads(tool_calls_json)
+            if isinstance(tool_calls_json, str)
+            else tool_calls_json
+        )
     except (json.JSONDecodeError, TypeError):
         return []
     if not isinstance(calls, list):
@@ -347,14 +422,16 @@ def _all_tool_calls(tool_calls_json: Any) -> list[dict[str, Any]]:
                 args = {"_raw": args_raw}
         elif isinstance(args_raw, dict):
             args = args_raw
-        results.append({
-            "tool_call_id": str(tc.get("id") or ""),
-            "call_ids": [str(v) for v in (tc.get("id"), tc.get("call_id")) if v],
-            "pairing_id": _pairing_id(tc),
-            "function_name": name,
-            "args": args,
-            "is_write": name in WRITE_FUNCTIONS,
-        })
+        results.append(
+            {
+                "tool_call_id": str(tc.get("id") or ""),
+                "call_ids": [str(v) for v in (tc.get("id"), tc.get("call_id")) if v],
+                "pairing_id": _pairing_id(tc),
+                "function_name": name,
+                "args": args,
+                "is_write": name in WRITE_FUNCTIONS,
+            }
+        )
     return results
 
 
@@ -363,12 +440,15 @@ def parse_tool_calls(tool_calls_json: Any) -> list[dict[str, Any]]:
     return [
         {k: call[k] for k in ("tool_call_id", "function_name", "args", "is_write")}
         for call in _all_tool_calls(tool_calls_json)
-        if call["function_name"] in WRITE_FUNCTIONS or call["function_name"] in READ_FUNCTIONS
+        if call["function_name"] in WRITE_FUNCTIONS
+        or call["function_name"] in READ_FUNCTIONS
     ]
 
 
 def _extract_write_fields(args: dict[str, Any]) -> tuple[str | None, list[str], str]:
-    memory_id = args.get("memory_id") or args.get("memory_id_") or args.get("memory_id__")
+    memory_id = (
+        args.get("memory_id") or args.get("memory_id_") or args.get("memory_id__")
+    )
     content = args.get("content") or args.get("content_") or args.get("content__") or ""
     tags: list[str] = []
     raw_tags = args.get("tags", args.get("tags_", args.get("tags__")))
@@ -446,7 +526,9 @@ def stub_kind(content: Any) -> str | None:
     return "pruned-failed" if not_run or _STUB_FAILED_RE.search(line) else "pruned"
 
 
-def _occurrence_uids(msg: dict[str, Any], parsed: list[dict[str, Any]]) -> list[str | None]:
+def _occurrence_uids(
+    msg: dict[str, Any], parsed: list[dict[str, Any]]
+) -> list[str | None]:
     """The uid Hermes gave each tool call of an assistant row
     (messages.tool_call_uids: {tool call id: uid}, or a list of uids when the
     row names one id several times). Tool call ids repeat within a session;
@@ -460,7 +542,9 @@ def _occurrence_uids(msg: dict[str, Any], parsed: list[dict[str, Any]]) -> list[
     seen: Counter[str] = Counter()
     uids: list[str | None] = []
     for tc in parsed:
-        key = next((k for k in (tc["pairing_id"], *tc["call_ids"]) if k in stored), None)
+        key = next(
+            (k for k in (tc["pairing_id"], *tc["call_ids"]) if k in stored), None
+        )
         value = stored.get(key) if key is not None else None
         if isinstance(value, list):
             nth = seen[key]
@@ -495,7 +579,9 @@ def logical_rows(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 keys.append((session, role, "uid", uid))
             ids: Any = None
             if role == "assistant":
-                ids = tuple(tc["pairing_id"] for tc in _all_tool_calls(msg.get("tool_calls")))
+                ids = tuple(
+                    tc["pairing_id"] for tc in _all_tool_calls(msg.get("tool_calls"))
+                )
                 ids = ids if ids and all(ids) else None
             elif role == "tool":
                 ids = str(msg.get("tool_call_id") or "") or None
@@ -538,12 +624,18 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
     removed_only: list[dict[str, Any]] = []
     removed_copies = 0
 
-    def removed_write_calls(positions: list[int]) -> list[tuple[str | None, dict[str, Any]]]:
+    def removed_write_calls(
+        positions: list[int],
+    ) -> list[tuple[str | None, dict[str, Any]]]:
         """(uid, call) of the Oracle write calls of one removed message."""
         for position in positions:
             parsed = _all_tool_calls(messages[position].get("tool_calls"))
             uids = _occurrence_uids(messages[position], parsed)
-            found = [(uid, tc) for uid, tc in zip(uids, parsed) if tc["function_name"] in WRITE_FUNCTIONS]
+            found = [
+                (uid, tc)
+                for uid, tc in zip(uids, parsed)
+                if tc["function_name"] in WRITE_FUNCTIONS
+            ]
             if found:
                 return found
         return []
@@ -559,7 +651,9 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         copies_counted_once += len(visible) - 1
         if role == "assistant":
-            removed_copies += len(removed_write_calls([i for i in members if states[i] == "removed"]))
+            removed_copies += len(
+                removed_write_calls([i for i in members if states[i] == "removed"])
+            )
             row_calls: dict[tuple[str, int], dict[str, Any]] = {}
             for position in visible:
                 msg = messages[position]
@@ -572,7 +666,9 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
                     if call is None:
                         call = row_calls.get(slot)
                     if call is not None:  # a copy of a call that is already known
-                        call["archived_only"] = call["archived_only"] and states[position] == "archived"
+                        call["archived_only"] = (
+                            call["archived_only"] and states[position] == "archived"
+                        )
                         row_calls.setdefault(slot, call)
                         continue
                     call = {
@@ -599,27 +695,56 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
                 waiting[session] = list(row_calls.values())
         elif role == "tool":
             # the copies of one result: one that is not a pruned stub decides
-            best = next((i for i in visible if stub_kind(messages[i].get("content")) is None), visible[0])
-            uid = next((u for u in (messages[i].get("tool_call_uid") for i in visible)
-                        if isinstance(u, str) and u), None)
-            result_id = next((str(messages[i]["tool_call_id"]) for i in visible
-                              if messages[i].get("tool_call_id")), "")
+            best = next(
+                (i for i in visible if stub_kind(messages[i].get("content")) is None),
+                visible[0],
+            )
+            uid = next(
+                (
+                    u
+                    for u in (messages[i].get("tool_call_uid") for i in visible)
+                    if isinstance(u, str) and u
+                ),
+                None,
+            )
+            result_id = next(
+                (
+                    str(messages[i]["tool_call_id"])
+                    for i in visible
+                    if messages[i].get("tool_call_id")
+                ),
+                "",
+            )
             call = by_uid.get((session, uid)) if uid else None
             if call is None and result_id:
                 call = by_call_id.get((session, result_id))
             if call is None:
                 name = str(messages[best].get("tool_name") or "")
-                call = next((c for c in waiting.get(session, [])
-                             if c["result"] is None and (not name or c["function_name"] == name)), None)
+                call = next(
+                    (
+                        c
+                        for c in waiting.get(session, [])
+                        if c["result"] is None
+                        and (not name or c["function_name"] == name)
+                    ),
+                    None,
+                )
             if call is None:
                 continue
             best_is_stub = stub_kind(messages[best].get("content")) is not None
             if call["result"] is None:
                 call["result"], call["result_index"] = messages[best], best
                 call["stub_replaced"] = not best_is_stub and best != visible[0]
-            elif stub_kind(call["result"].get("content")) is not None and not best_is_stub:
+            elif (
+                stub_kind(call["result"].get("content")) is not None
+                and not best_is_stub
+            ):
                 # another row for an answered call: it replaces a stub, and nothing else
-                call["result"], call["result_index"], call["stub_replaced"] = messages[best], best, True
+                call["result"], call["result_index"], call["stub_replaced"] = (
+                    messages[best],
+                    best,
+                    True,
+                )
             elif not best_is_stub:
                 continue  # a second answer to an answered call is left alone
             call["result_indices"] += members
@@ -630,7 +755,9 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
     for group in removed_only:
         for uid, _tc in removed_write_calls(group["members"]):
             if uid and (group["session"], uid) in by_uid:
-                removed_copies += 1  # the call is known through another message that holds it
+                removed_copies += (
+                    1  # the call is known through another message that holds it
+                )
             else:
                 not_judged += 1
     counts = Counter(states)
@@ -643,7 +770,10 @@ def read_history(messages: list[dict[str, Any]]) -> dict[str, Any]:
             "archived": counts.get("archived", 0),
             "removed": counts.get("removed", 0),
             "copies_counted_once": copies_counted_once,
-            "removed_write_calls": {"not_judged": not_judged, "copies_of_judged_calls": removed_copies},
+            "removed_write_calls": {
+                "not_judged": not_judged,
+                "copies_of_judged_calls": removed_copies,
+            },
         },
     }
 
@@ -661,7 +791,11 @@ def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
     error text itself is not kept: the labels of its failure signatures and
     the name of the refusal are."""
     verdict: dict[str, Any] = {
-        "outcome": "unknown", "evidence": [], "refusal": None, "not_found": False, "write_loss": None,
+        "outcome": "unknown",
+        "evidence": [],
+        "refusal": None,
+        "not_found": False,
+        "write_loss": None,
         "stub": False,
     }
     content = result.get("content") if result else None
@@ -689,8 +823,12 @@ def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
         error_text = (failed.group("error") or "") if failed else "not run"
     else:
         head = content.strip()[:2000]
-        if (_TEXT_ERROR_RE.match(head) or re.match(r'\s*\{\s*"error"\s*:', head) or _TIMEOUT_RE.search(head)
-                or any(pat.search(head) for label, pat in FAILURE_SIGNATURES[:3])):
+        if (
+            _TEXT_ERROR_RE.match(head)
+            or re.match(r'\s*\{\s*"error"\s*:', head)
+            or _TIMEOUT_RE.search(head)
+            or any(pat.search(head) for label, pat in FAILURE_SIGNATURES[:3])
+        ):
             error_text = head
     if error_text is None:
         verdict["outcome"] = "success"
@@ -706,7 +844,9 @@ def classify_result(result: dict[str, Any] | None) -> dict[str, Any]:
         evidence.append("timeout")
     if verdict["not_found"]:
         evidence.append("not-found")
-    verdict["evidence"] = (evidence or ["tool-error"]) + (["result-pruned"] if verdict["stub"] else [])
+    verdict["evidence"] = (evidence or ["tool-error"]) + (
+        ["result-pruned"] if verdict["stub"] else []
+    )
     return verdict
 
 
@@ -724,8 +864,11 @@ def write_calls_from(paired: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if args_cut and not content:
             content = _content_from_raw(str(args["_raw"]))
         verdict = classify_result(call["result"])
-        if (verdict["outcome"] == "unknown" and isinstance(memory_id, str)
-                and memory_id.lower().startswith(RESERVED_ID_PREFIX)):
+        if (
+            verdict["outcome"] == "unknown"
+            and isinstance(memory_id, str)
+            and memory_id.lower().startswith(RESERVED_ID_PREFIX)
+        ):
             # the generic tools refuse this prefix whatever the row: no result is needed to know
             verdict["outcome"], verdict["refusal"] = "refused", "reserved-id-prefix"
         facts = args.get("facts")
@@ -756,12 +899,15 @@ def write_calls_from(paired: list[dict[str, Any]]) -> list[dict[str, Any]]:
             entry["chunk"] = {
                 "max_words": args.get("max_words"),
                 "overlap": args.get("overlap"),
-                "file_path": str(args.get("file_path") or args.get("path") or "") or None,
+                "file_path": str(args.get("file_path") or args.get("path") or "")
+                or None,
             }
         if fn == "oracle_delete" and not memory_id:
             purge = str(args.get("session_id") or "").strip()
             dry = args.get("dry_run")
-            if purge and not (dry is True or str(dry).strip().lower() in ("1", "true", "yes")):
+            if purge and not (
+                dry is True or str(dry).strip().lower() in ("1", "true", "yes")
+            ):
                 entry["purge_session"] = purge
         calls.append(entry)
     return calls
@@ -803,16 +949,18 @@ def collect_prose_mentions(
             session_id = str(msg.get("session_id") or "")
             if memory_id and (session_id, memory_id) in executed:
                 continue  # the mention corresponds to a real tool call
-            mentions.append({
-                "message_id": msg.get("id"),
-                "session_id": session_id,
-                "function_name": fn,
-                "memory_id": memory_id,
-                "tags": [],
-                "content": content[max(0, m.start() - 100):m.end() + 100],
-                "timestamp": _as_epoch(msg.get("timestamp")),
-                "source": "prose_mention",
-            })
+            mentions.append(
+                {
+                    "message_id": msg.get("id"),
+                    "session_id": session_id,
+                    "function_name": fn,
+                    "memory_id": memory_id,
+                    "tags": [],
+                    "content": content[max(0, m.start() - 100) : m.end() + 100],
+                    "timestamp": _as_epoch(msg.get("timestamp")),
+                    "source": "prose_mention",
+                }
+            )
     return mentions
 
 
@@ -834,15 +982,17 @@ def scan_failure_hits(
         if not labels:
             continue
         snippet = content.strip().replace("\n", " ")
-        hits.append({
-            "message_id": msg.get("id"),
-            "session_id": str(msg.get("session_id") or ""),
-            "role": str(msg.get("role") or ""),
-            "tool_name": str(msg.get("tool_name") or "") or None,
-            "labels": labels,
-            "excerpt": snippet[:200],
-            "timestamp": _as_epoch(msg.get("timestamp")),
-        })
+        hits.append(
+            {
+                "message_id": msg.get("id"),
+                "session_id": str(msg.get("session_id") or ""),
+                "role": str(msg.get("role") or ""),
+                "tool_name": str(msg.get("tool_name") or "") or None,
+                "labels": labels,
+                "excerpt": snippet[:200],
+                "timestamp": _as_epoch(msg.get("timestamp")),
+            }
+        )
     return hits
 
 
@@ -859,7 +1009,9 @@ def judged_result_positions(paired: list[dict[str, Any]]) -> frozenset[int]:
         fn = call["function_name"]
         # a read that was pruned to a stub quotes its own arguments: no mention either
         if fn in WRITE_FUNCTIONS or (
-                fn in READ_FUNCTIONS and classify_result(call["result"])["outcome"] in ("success", "unknown")):
+            fn in READ_FUNCTIONS
+            and classify_result(call["result"])["outcome"] in ("success", "unknown")
+        ):
             positions.update(call.get("result_indices") or [call["result_index"]])
     return frozenset(positions)
 
@@ -879,10 +1031,17 @@ def collect_write_loss_notes(
         if not note:
             continue
         row = sessions_by_id.get(call["session_id"]) or {}
-        entry = by_session.setdefault(call["session_id"], {
-            "session_id": call["session_id"], "profile": str(row.get("profile_name") or "") or None,
-            "replies": 0, "write_drops": {}, "write_failures": 0, "last_seen": None,
-        })
+        entry = by_session.setdefault(
+            call["session_id"],
+            {
+                "session_id": call["session_id"],
+                "profile": str(row.get("profile_name") or "") or None,
+                "replies": 0,
+                "write_drops": {},
+                "write_failures": 0,
+                "last_seen": None,
+            },
+        )
         entry["replies"] += 1
         entry["last_seen"] = call.get("timestamp")
         m = _WRITE_LOSS_NOTE_RE.search(note)
@@ -895,21 +1054,31 @@ def collect_write_loss_notes(
 
 # -- memory scope --------------------------------------------------------------
 
+
 def scope_name(raw: str) -> str:
     """The plugin's scope of a session key or 'platform:user id': "u:<raw>",
     or a digest when that does not fit the scope column."""
     name = "u:" + raw
     if len(name.encode("utf-8", "surrogatepass")) > _SCOPE_MAX_BYTES:
-        name = "u:sha256:" + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+        name = (
+            "u:sha256:"
+            + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+        )
     return name
 
 
 def scope_id_prefix(scope_id: str) -> str:
     """The prefix a user-scoped session puts before a caller-chosen memory_id."""
-    return "s." + hashlib.sha256(scope_id.encode("utf-8", "surrogatepass")).hexdigest()[:16] + ":"
+    return (
+        "s."
+        + hashlib.sha256(scope_id.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        + ":"
+    )
 
 
-def session_scopes(session_id: str, sessions_by_id: dict[str, dict[str, Any]]) -> tuple[list[str], bool]:
+def session_scopes(
+    session_id: str, sessions_by_id: dict[str, dict[str, Any]]
+) -> tuple[list[str], bool]:
     """(scopes, derivable) for one session, from its row and its parents'.
 
     scopes: every scope the session may have been bound to if the deployment
@@ -955,7 +1124,9 @@ def attach_session_info(
         row = sessions_by_id.get(call["session_id"]) or {}
         call["profile"] = str(row.get("profile_name") or "") or None
         call["session_source"] = str(row.get("source") or "") or None
-        call["scopes"], call["scope_derivable"] = session_scopes(call["session_id"], sessions_by_id)
+        call["scopes"], call["scope_derivable"] = session_scopes(
+            call["session_id"], sessions_by_id
+        )
 
 
 def live_id_forms(
@@ -997,7 +1168,9 @@ def _safe_error(err: BaseException) -> str:
     return type(err).__name__ + (": " + ", ".join(codes) if codes else "")
 
 
-def live_check(memory_ids: list[str], args: argparse.Namespace) -> tuple[dict[str, bool | None], str | None]:
+def live_check(
+    memory_ids: list[str], args: argparse.Namespace
+) -> tuple[dict[str, bool | None], str | None]:
     """Read-only existence check of memory_ids in Oracle. Returns
     (status_by_id, error_message); status True/False per id, None when the
     check could not run. Only SELECT COUNT(*) is ever issued, and no message
@@ -1005,15 +1178,23 @@ def live_check(memory_ids: list[str], args: argparse.Namespace) -> tuple[dict[st
     try:
         import oracledb  # noqa: PLC0415 -- optional dependency, imported lazily
     except ImportError:
-        return {}, "oracledb driver not importable in this Python; install it or run without --check-live"
+        return (
+            {},
+            "oracledb driver not importable in this Python; install it or run without --check-live",
+        )
 
-    table = (args.table or os.environ.get("HERMES_ORACLE_TABLE") or DEFAULT_TABLE).strip()
+    table = (
+        args.table or os.environ.get("HERMES_ORACLE_TABLE") or DEFAULT_TABLE
+    ).strip()
     if not re.fullmatch(r"[A-Za-z0-9_]+", table):
         return {}, f"refusing unsafe table name {table!r}"
     user = args.user or os.environ.get("OCI_DB_USER")
     dsn = args.dsn or os.environ.get("OCI_DB_DSN")
     if not user or not dsn:
-        return {}, "--check-live needs a DSN and user (flags or OCI_DB_DSN / OCI_DB_USER)"
+        return (
+            {},
+            "--check-live needs a DSN and user (flags or OCI_DB_DSN / OCI_DB_USER)",
+        )
     password_env = args.password_env or "OCI_DB_PASSWORD"
     password = os.environ.get(password_env)
     if not password:
@@ -1024,7 +1205,9 @@ def live_check(memory_ids: list[str], args: argparse.Namespace) -> tuple[dict[st
     if wallet:
         connect_kwargs["config_dir"] = os.path.dirname(wallet) or None
         connect_kwargs["wallet_location"] = wallet
-        wallet_password = os.environ.get(args.wallet_password_env or "OCI_WALLET_PASSWORD")
+        wallet_password = os.environ.get(
+            args.wallet_password_env or "OCI_WALLET_PASSWORD"
+        )
         if wallet_password:
             connect_kwargs["wallet_password"] = wallet_password
 
@@ -1040,12 +1223,16 @@ def live_check(memory_ids: list[str], args: argparse.Namespace) -> tuple[dict[st
         with conn.cursor() as cur:
             for mid in memory_ids[: args.max_live_checks]:
                 try:
-                    cur.execute(f"SELECT COUNT(*) FROM {table} WHERE memory_id = :1", [mid])
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE memory_id = :1", [mid]
+                    )
                     row = cur.fetchone()
                     status[mid] = bool(row and int(row[0]) > 0)
                 except Exception as e:
                     status[mid] = None
-                    print(f"WARN: cannot check {mid}: {_safe_error(e)}", file=sys.stderr)
+                    print(
+                        f"WARN: cannot check {mid}: {_safe_error(e)}", file=sys.stderr
+                    )
     finally:
         try:
             conn.close()
@@ -1055,6 +1242,7 @@ def live_check(memory_ids: list[str], args: argparse.Namespace) -> tuple[dict[st
 
 
 # -- classification ------------------------------------------------------------
+
 
 def _norm(text: Any) -> str:
     return " ".join(str(text or "").split())
@@ -1076,8 +1264,15 @@ def _order(call: dict[str, Any]) -> tuple[float, int]:
     return (call.get("timestamp") or 0, call.get("seq") or 0)
 
 
-def _gap(level: str, call: dict[str, Any], status: str, *, count: int = 1,
-         evidence: list[str] | None = None, plannable: bool = True) -> dict[str, Any]:
+def _gap(
+    level: str,
+    call: dict[str, Any],
+    status: str,
+    *,
+    count: int = 1,
+    evidence: list[str] | None = None,
+    plannable: bool = True,
+) -> dict[str, Any]:
     content = str(call.get("content") or "")
     return {
         "level": level,
@@ -1130,7 +1325,9 @@ def classify(
     deleted: list[str] = []
     purged: list[str] = []
     promoted: list[dict[str, str]] = []
-    failed_calls: list[dict[str, Any]] = []  # calls behind a gap: nearby mentions are about them
+    failed_calls: list[dict[str, Any]] = (
+        []
+    )  # calls behind a gap: nearby mentions are about them
 
     def presence(mid: str) -> bool | None:
         states = [live_status.get(form) for form in id_forms.get(mid, [mid])]
@@ -1139,22 +1336,31 @@ def classify(
         return False if all(s is False for s in states) else None
 
     def note_refused(call: dict[str, Any]) -> None:
-        key = (call.get("memory_id"), call["function_name"], call.get("refusal"), call.get("session_id"))
-        entry = refused.setdefault(key, {
-            "memory_id": call.get("memory_id"),
-            "op_type": call["function_name"],
-            "refusal": call.get("refusal"),
-            "session_id": call.get("session_id", ""),
-            "profile": call.get("profile"),
-            "timestamp": call.get("timestamp"),
-            "call_count": 0,
-        })
+        key = (
+            call.get("memory_id"),
+            call["function_name"],
+            call.get("refusal"),
+            call.get("session_id"),
+        )
+        entry = refused.setdefault(
+            key,
+            {
+                "memory_id": call.get("memory_id"),
+                "op_type": call["function_name"],
+                "refusal": call.get("refusal"),
+                "session_id": call.get("session_id", ""),
+                "profile": call.get("profile"),
+                "timestamp": call.get("timestamp"),
+                "call_count": 0,
+            },
+        )
         entry["call_count"] += 1
 
     ordered = sorted(write_calls, key=_order)
     # oracle_delete(session_id=...) removes every row of that session.
     purges = [
-        (c["purge_session"], c.get("timestamp") or 0) for c in ordered
+        (c["purge_session"], c.get("timestamp") or 0)
+        for c in ordered
         if c.get("purge_session") and c.get("outcome", "unknown") == "success"
     ]
 
@@ -1179,10 +1385,14 @@ def classify(
                 continue
             for other in ordered:
                 other_id = other.get("memory_id")
-                if (not other_id or other_id == mid or other.get("outcome") == "refused"
-                        or other["function_name"] not in ("oracle_add", "oracle_update")
-                        or _order(other) < _order(staged)
-                        or _is_staging(other_id, [other])):
+                if (
+                    not other_id
+                    or other_id == mid
+                    or other.get("outcome") == "refused"
+                    or other["function_name"] not in ("oracle_add", "oracle_update")
+                    or _order(other) < _order(staged)
+                    or _is_staging(other_id, [other])
+                ):
                     continue
                 if _norm(other.get("content")) == text:
                     return str(other_id)
@@ -1190,10 +1400,14 @@ def classify(
 
     for mid, calls in by_id.items():
         expect = "present"
-        last_write: dict[str, Any] | None = None    # latest write attempt
-        good_write: dict[str, Any] | None = None    # latest write that did not fail
-        failed_write: dict[str, Any] | None = None  # latest failed write with no stored write after it
-        older_write: dict[str, Any] | None = None   # the write before it that did not fail, if any
+        last_write: dict[str, Any] | None = None  # latest write attempt
+        good_write: dict[str, Any] | None = None  # latest write that did not fail
+        failed_write: dict[str, Any] | None = (
+            None  # latest failed write with no stored write after it
+        )
+        older_write: dict[str, Any] | None = (
+            None  # the write before it that did not fail, if any
+        )
         failed_delete: dict[str, Any] | None = None
         last_delete: dict[str, Any] | None = None
         for call in calls:
@@ -1202,7 +1416,12 @@ def classify(
                 if outcome == "error" and not call.get("not_found"):
                     failed_delete = call  # the row stays where it was
                 else:
-                    expect, last_delete, failed_delete, failed_write = "absent", call, None, None
+                    expect, last_delete, failed_delete, failed_write = (
+                        "absent",
+                        call,
+                        None,
+                        None,
+                    )
                 continue
             expect, last_write, last_delete, failed_delete = "present", call, None, None
             if outcome == "error":
@@ -1214,30 +1433,55 @@ def classify(
         exists = presence(mid)
         attempts = len(calls)
 
-        if expect == "present" and not failed_write and not failed_delete and last_write is not None:
+        if (
+            expect == "present"
+            and not failed_write
+            and not failed_delete
+            and last_write is not None
+        ):
             # a purge of the session that wrote the row removes it like a delete
             writes = [c for c in calls if c["function_name"] != "oracle_delete"]
             for sid, when in purges:
-                if all(c.get("session_id") == sid and (c.get("timestamp") or 0) <= when for c in writes):
+                if all(
+                    c.get("session_id") == sid and (c.get("timestamp") or 0) <= when
+                    for c in writes
+                ):
                     expect = "purged"
                     break
 
         if expect in ("absent", "purged"):
-            how = ("oracle_delete" if expect == "absent" else "the purge of its session")
+            how = "oracle_delete" if expect == "absent" else "the purge of its session"
             reference = last_delete or last_write or calls[-1]
             if exists is True:
                 failed_calls.append(reference)
-                gaps.append(_gap(
-                    "LOW", {**reference, "function_name": "oracle_delete"},
-                    f"PRESENT in Oracle after {how}: the delete did not land", count=attempts, plannable=False))
-            elif exists is False or (expect == "purged") or reference.get("outcome") == "success" \
-                    or reference.get("not_found"):
+                gaps.append(
+                    _gap(
+                        "LOW",
+                        {**reference, "function_name": "oracle_delete"},
+                        f"PRESENT in Oracle after {how}: the delete did not land",
+                        count=attempts,
+                        plannable=False,
+                    )
+                )
+            elif (
+                exists is False
+                or (expect == "purged")
+                or reference.get("outcome") == "success"
+                or reference.get("not_found")
+            ):
                 (deleted if expect == "absent" else purged).append(mid)
             elif offline:
                 verify_absent.append(mid)  # a delete with no recorded result
             else:
-                gaps.append(_gap("MEDIUM", reference, "Oracle check unavailable for this id",
-                                 count=attempts, plannable=False))
+                gaps.append(
+                    _gap(
+                        "MEDIUM",
+                        reference,
+                        "Oracle check unavailable for this id",
+                        count=attempts,
+                        plannable=False,
+                    )
+                )
             continue
 
         if failed_delete is not None:
@@ -1245,11 +1489,21 @@ def classify(
                 deleted.append(mid)  # the row is gone whatever the reply said
                 continue
             failed_calls.append(failed_delete)
-            status = ("PRESENT in Oracle after oracle_delete: the delete reported an error and did not land"
-                      if exists is True else
-                      "oracle_delete reported an error; the row may still be present")
-            gaps.append(_gap("LOW", failed_delete, status, count=attempts,
-                             evidence=failed_delete.get("result_evidence"), plannable=False))
+            status = (
+                "PRESENT in Oracle after oracle_delete: the delete reported an error and did not land"
+                if exists is True
+                else "oracle_delete reported an error; the row may still be present"
+            )
+            gaps.append(
+                _gap(
+                    "LOW",
+                    failed_delete,
+                    status,
+                    count=attempts,
+                    evidence=failed_delete.get("result_evidence"),
+                    plannable=False,
+                )
+            )
             continue
 
         if last_write is None:
@@ -1271,23 +1525,45 @@ def classify(
                 if fn != "oracle_update" and older_write is None:
                     continue  # the row is there and no older version of it is known
                 failed_calls.append(failed_write)
-                what = ("a write reported an error and the later write has no shown outcome" if retried
-                        else "the latest write reported an error")
-                gaps.append(_gap(
-                    "MEDIUM", last_write,
-                    f"PRESENT in Oracle, but {what}: the row may hold older content",
-                    count=attempts, evidence=evidence))
+                what = (
+                    "a write reported an error and the later write has no shown outcome"
+                    if retried
+                    else "the latest write reported an error"
+                )
+                gaps.append(
+                    _gap(
+                        "MEDIUM",
+                        last_write,
+                        f"PRESENT in Oracle, but {what}: the row may hold older content",
+                        count=attempts,
+                        evidence=evidence,
+                    )
+                )
                 continue
             failed_calls.append(failed_write)
             if retried:
-                status = ("MISSING from Oracle (verified); a tool result reported an error and the later write "
-                          "has no shown outcome" if exists is False else
-                          "A tool result reports an error and the later write of this id has no shown outcome; "
-                          "presence unverified")
+                status = (
+                    "MISSING from Oracle (verified); a tool result reported an error and the later write "
+                    "has no shown outcome"
+                    if exists is False
+                    else "A tool result reports an error and the later write of this id has no shown outcome; "
+                    "presence unverified"
+                )
             else:
-                status = ("MISSING from Oracle (verified); the tool result reported an error" if exists is False
-                          else "Tool result reports an error; presence unverified")
-            gaps.append(_gap(_write_level(fn), last_write, status, count=attempts, evidence=evidence))
+                status = (
+                    "MISSING from Oracle (verified); the tool result reported an error"
+                    if exists is False
+                    else "Tool result reports an error; presence unverified"
+                )
+            gaps.append(
+                _gap(
+                    _write_level(fn),
+                    last_write,
+                    status,
+                    count=attempts,
+                    evidence=evidence,
+                )
+            )
             continue
         if exists is True:
             continue  # verified present: not a gap
@@ -1295,23 +1571,49 @@ def classify(
             if offline:
                 verify_ids.append(mid)  # nothing suspicious about it; just unconfirmed
             else:
-                gaps.append(_gap("MEDIUM", last_write, "Oracle check unavailable for this id", count=attempts))
+                gaps.append(
+                    _gap(
+                        "MEDIUM",
+                        last_write,
+                        "Oracle check unavailable for this id",
+                        count=attempts,
+                    )
+                )
             continue
         if mid in scope_unknown_ids:
-            gaps.append(_gap(
-                "MEDIUM", last_write,
-                "Not found under the id as given; the session may be user-scoped in a way its data does not "
-                "record, so its rows cannot be verified this way (name the scope with --scope-id)",
-                count=attempts, plannable=False))
+            gaps.append(
+                _gap(
+                    "MEDIUM",
+                    last_write,
+                    "Not found under the id as given; the session may be user-scoped in a way its data does not "
+                    "record, so its rows cannot be verified this way (name the scope with --scope-id)",
+                    count=attempts,
+                    plannable=False,
+                )
+            )
         elif staging:
-            gaps.append(_gap(
-                "MEDIUM", last_write,
-                "Staging row absent, and this history records neither its delete nor a final row with its content",
-                count=attempts))
+            gaps.append(
+                _gap(
+                    "MEDIUM",
+                    last_write,
+                    "Staging row absent, and this history records neither its delete nor a final row with its content",
+                    count=attempts,
+                )
+            )
         else:
-            said = "; the tool result reported success" if last_write.get("outcome") == "success" else ""
-            gaps.append(_gap(_write_level(fn), last_write, "MISSING from Oracle (verified)" + said,
-                             count=attempts))
+            said = (
+                "; the tool result reported success"
+                if last_write.get("outcome") == "success"
+                else ""
+            )
+            gaps.append(
+                _gap(
+                    _write_level(fn),
+                    last_write,
+                    "MISSING from Oracle (verified)" + said,
+                    count=attempts,
+                )
+            )
 
     # Writes without a caller-chosen id: nothing to look up, so the call's own
     # result is all there is. The same content stored by a later call of the
@@ -1325,16 +1627,26 @@ def classify(
         if call.get("purge_session"):
             if call.get("outcome") == "error":
                 failed_calls.append(call)
-                gaps.append(_gap(
-                    "LOW", call,
-                    "oracle_delete of a whole session reported an error; its rows may still be present",
-                    evidence=call.get("result_evidence"), plannable=False))
+                gaps.append(
+                    _gap(
+                        "LOW",
+                        call,
+                        "oracle_delete of a whole session reported an error; its rows may still be present",
+                        evidence=call.get("result_evidence"),
+                        plannable=False,
+                    )
+                )
             continue
         if fn == "oracle_delete":
             continue
         chunk = call.get("chunk") or {}
-        key = (call.get("session_id"), fn, _norm(call.get("content")), tuple(call.get("facts") or []),
-               chunk.get("file_path"))
+        key = (
+            call.get("session_id"),
+            fn,
+            _norm(call.get("content")),
+            tuple(call.get("facts") or []),
+            chunk.get("file_path"),
+        )
         groups.setdefault(key, []).append(call)
     for calls in groups.values():
         failures: list[dict[str, Any]] = []
@@ -1351,35 +1663,56 @@ def classify(
         if failures:
             latest = failures[-1]
             failed_calls.append(latest)
-            gaps.append(_gap(
-                _write_level(latest["function_name"]), latest,
-                "Tool result reports an error; the call had no memory_id, so presence cannot be checked",
-                count=len(failures), evidence=[lbl for c in failures for lbl in c.get("result_evidence") or []]))
+            gaps.append(
+                _gap(
+                    _write_level(latest["function_name"]),
+                    latest,
+                    "Tool result reports an error; the call had no memory_id, so presence cannot be checked",
+                    count=len(failures),
+                    evidence=[
+                        lbl for c in failures for lbl in c.get("result_evidence") or []
+                    ],
+                )
+            )
         if unknowns and not stored:
             latest = unknowns[-1]
-            why = ("its tool result was pruned to a stub and no original is stored" if latest.get("result_pruned")
-                   else "no tool result is recorded for it, or an empty one")
+            why = (
+                "its tool result was pruned to a stub and no original is stored"
+                if latest.get("result_pruned")
+                else "no tool result is recorded for it, or an empty one"
+            )
             # MEDIUM, like a write with an id that the live check could not decide. The
             # content is planned once: a failed call of the group already carries it.
-            gaps.append({
-                **_gap("MEDIUM", latest,
-                       f"Outcome not shown: {why}; the call had no memory_id, so presence cannot be checked",
-                       count=len(unknowns), plannable=not failures),
-                "outcome_unknown": True,
-            })
+            gaps.append(
+                {
+                    **_gap(
+                        "MEDIUM",
+                        latest,
+                        f"Outcome not shown: {why}; the call had no memory_id, so presence cannot be checked",
+                        count=len(unknowns),
+                        plannable=not failures,
+                    ),
+                    "outcome_unknown": True,
+                }
+            )
 
     refused_ids = {entry["memory_id"] for entry in refused.values()}
     for mention in prose_mentions:
         mid = mention.get("memory_id")
         if mid and (mid in by_id or mid in refused_ids):
             continue  # the id has real tool calls in this history, and they are judged above
-        gaps.append({
-            **_gap("MEDIUM" if mid else "LOW", mention,
-                   "Quoted in conversation text; no tool call recorded"
-                   + (" -- memory_id unverified" if mid else "")),
-            "tags": [],
-            "source": "prose_mention",
-        })
+        gaps.append(
+            {
+                **_gap(
+                    "MEDIUM" if mid else "LOW",
+                    mention,
+                    "Quoted in conversation text; no tool call recorded"
+                    + (" -- memory_id unverified" if mid else ""),
+                ),
+                "tags": [],
+                "source": "prose_mention",
+            }
+        )
 
     # Commentary on a failed call (within an hour of it, same session) is that
     # call's gap already. The other mentions are reported once per session:
@@ -1388,8 +1721,11 @@ def classify(
     for hit in failure_hits:
         near_failed_call = any(
             c.get("session_id") == hit["session_id"]
-            and (hit["timestamp"] is None or c.get("timestamp") is None
-                 or abs(hit["timestamp"] - c["timestamp"]) <= 3600)
+            and (
+                hit["timestamp"] is None
+                or c.get("timestamp") is None
+                or abs(hit["timestamp"] - c["timestamp"]) <= 3600
+            )
             for c in failed_calls
         )
         if not near_failed_call:
@@ -1399,26 +1735,48 @@ def classify(
         labels = sorted({label for hit in hits for label in hit["labels"]})
         status = "Failure signature without a matching write call: " + ", ".join(labels)
         if len(hits) > 1:
-            status = (f"Failure signatures in {len(hits)} messages of this session, none of them the result "
-                      "of a write call: " + ", ".join(labels))
-        gaps.append({
-            **_gap("LOW", {"session_id": session_id, "message_id": latest["message_id"],
-                           "timestamp": latest["timestamp"], "content": first["excerpt"],
-                           "profile": first.get("profile"), "session_source": first.get("session_source")},
-                   status, count=len(hits), evidence=labels, plannable=False),
-            "op_type": None,
-            "recovery_content": "",
-            "source": "failure_mention",
-        })
+            status = (
+                f"Failure signatures in {len(hits)} messages of this session, none of them the result "
+                "of a write call: " + ", ".join(labels)
+            )
+        gaps.append(
+            {
+                **_gap(
+                    "LOW",
+                    {
+                        "session_id": session_id,
+                        "message_id": latest["message_id"],
+                        "timestamp": latest["timestamp"],
+                        "content": first["excerpt"],
+                        "profile": first.get("profile"),
+                        "session_source": first.get("session_source"),
+                    },
+                    status,
+                    count=len(hits),
+                    evidence=labels,
+                    plannable=False,
+                ),
+                "op_type": None,
+                "recovery_content": "",
+                "source": "failure_mention",
+            }
+        )
 
     level_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-    gaps.sort(key=lambda g: (level_order.get(g["level"], 99),
-                             -g["call_count"], -(g["timestamp"] or 0)))
+    gaps.sort(
+        key=lambda g: (
+            level_order.get(g["level"], 99),
+            -g["call_count"],
+            -(g["timestamp"] or 0),
+        )
+    )
     return {
         "gaps": gaps,
         "verify_ids": sorted(set(verify_ids)),
         "verify_absent_ids": sorted(set(verify_absent)),
-        "refused": sorted(refused.values(), key=lambda r: (r["timestamp"] or 0, str(r["memory_id"]))),
+        "refused": sorted(
+            refused.values(), key=lambda r: (r["timestamp"] or 0, str(r["memory_id"]))
+        ),
         "accounted_for": {
             "deleted": sorted(set(deleted)),
             "purged_with_session": sorted(set(purged)),
@@ -1453,7 +1811,9 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     entry before the agent re-issues it."""
     plan = []
     for gap in gaps:
-        if gap["level"] not in ("CRITICAL", "HIGH", "MEDIUM") or not gap.get("plannable", True):
+        if gap["level"] not in ("CRITICAL", "HIGH", "MEDIUM") or not gap.get(
+            "plannable", True
+        ):
             continue
         content = gap.get("recovery_content") or ""
         facts = gap.get("facts") or []
@@ -1462,7 +1822,11 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if from_prose and not gap.get("memory_id"):
             continue  # no id and only a prose fragment: not safely recoverable
         as_chunk = gap.get("op_type") == "oracle_chunk" and not from_prose
-        if not content.strip() and not facts and not (as_chunk and chunk.get("file_path")):
+        if (
+            not content.strip()
+            and not facts
+            and not (as_chunk and chunk.get("file_path"))
+        ):
             continue
         entry: dict[str, Any] = {
             "action": "oracle_chunk" if as_chunk else "oracle_add",
@@ -1470,7 +1834,9 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "tags": [] if as_chunk else gap.get("tags", []),
             "content": content,
             "content_chars": len(content),
-            "content_source": "conversation_text" if from_prose else "tool_call_arguments",
+            "content_source": (
+                "conversation_text" if from_prose else "tool_call_arguments"
+            ),
             "truncated": False,
             "gap_level": gap["level"],
             "source_session": gap.get("session_id"),
@@ -1486,8 +1852,10 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if chunk.get("file_path"):
                 entry["file_path"] = chunk["file_path"]
                 if not content:
-                    entry["note"] = ("the document was read from this file; its text is not in the session "
-                                     "state, so the call is re-issued with the file")
+                    entry["note"] = (
+                        "the document was read from this file; its text is not in the session "
+                        "state, so the call is re-issued with the file"
+                    )
         if gap.get("args_cut") and not from_prose:
             entry["truncated"] = True
             entry["recovered_chars"] = len(content)
@@ -1499,7 +1867,8 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if gap.get("outcome_unknown"):
             entry["note"] = (entry["note"] + "; " if entry.get("note") else "") + (
                 "the outcome of the original call is not shown: it may have been stored. Without a memory_id "
-                "a call that is issued again adds new rows, so search for the content first")
+                "a call that is issued again adds new rows, so search for the content first"
+            )
         if gap.get("scoped_session"):
             entry["scope_note"] = (
                 "written in a session with a session key or user id: if that session was user-scoped, "
@@ -1510,6 +1879,7 @@ def recovery_plan(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 # -- log scan --------------------------------------------------------------------
+
 
 def _log_files(paths: list[str]) -> tuple[list[str], list[str]]:
     """The log files under *paths* (a directory: its *.log files and their
@@ -1524,8 +1894,11 @@ def _log_files(paths: list[str]) -> tuple[list[str], list[str]]:
             except OSError as e:
                 problems.append(f"cannot list {raw}: {type(e).__name__}")
                 continue
-            files += [os.path.join(path, n) for n in names
-                      if _LOG_FILE_RE.search(n) and os.path.isfile(os.path.join(path, n))]
+            files += [
+                os.path.join(path, n)
+                for n in names
+                if _LOG_FILE_RE.search(n) and os.path.isfile(os.path.join(path, n))
+            ]
         elif os.path.isfile(path):
             files.append(path)
         else:
@@ -1533,7 +1906,9 @@ def _log_files(paths: list[str]) -> tuple[list[str], list[str]]:
     return files, problems
 
 
-def _split_log_line(line: str) -> tuple[str | None, str | None, str | None, str | None] | None:
+def _split_log_line(
+    line: str,
+) -> tuple[str | None, str | None, str | None, str | None] | None:
     """(timestamp, level, session tag, message) of a dated log line; None for
     a line with no date (a continuation, or a bare message). A dated line in
     a shape that is not known has no message: it is not guessed at."""
@@ -1566,7 +1941,9 @@ def _last_field(text: str, name: str) -> str | None:
     return value
 
 
-def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: str | None) -> dict[str, Any]:
+def _loss_event(
+    kind: str, m: re.Match[str], full: str, stamp: str | None, tag: str | None
+) -> dict[str, Any]:
     groups = m.groupdict()
     if kind == "loss-summary":
         drops = {}
@@ -1576,12 +1953,16 @@ def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: 
                 drops[name] = int(count)
         session = groups["session"]
         return {
-            "kind": kind, "when": groups["when"], "total": int(groups["total"]), "write_drops": drops,
-            "write_failures": int(groups["failures"]), "session": None if session == "-" else session,
+            "kind": kind,
+            "when": groups["when"],
+            "total": int(groups["total"]),
+            "write_drops": drops,
+            "write_failures": int(groups["failures"]),
+            "session": None if session == "-" else session,
             "kept_for_retry": int(groups["kept"]) if groups.get("kept") else None,
             "timestamp": stamp,
         }
-    reason_text = (groups.get("reason") or "") + full[m.end():]
+    reason_text = (groups.get("reason") or "") + full[m.end() :]
     session = _last_field(full, "session")
     session_from = "line" if session else None
     if not session and tag:
@@ -1602,7 +1983,9 @@ def _loss_event(kind: str, m: re.Match[str], full: str, stamp: str | None, tag: 
         # kept in the plugin's local store, to be written again (#63); None on
         # a line that does not say (an older plugin, or a write never kept)
         "kept": (kept[-1][0] == "yes") if kept else None,
-        "not_kept_reason": (kept[-1][1] or None) if kept and kept[-1][0] == "no" else None,
+        "not_kept_reason": (
+            (kept[-1][1] or None) if kept and kept[-1][0] == "no" else None
+        ),
         "reason": next((r for r in LOG_REASONS if r in reason_text), None),
         "error_codes": sorted(set(_ERROR_CODE_RE.findall(reason_text))),
         "timestamp": stamp,
@@ -1634,8 +2017,13 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
         key = (open_record["stamp"], full)
         counts.setdefault(key, Counter())[stream] += 1
         if key not in records:
-            records[key] = _loss_event(open_record["kind"], open_record["match"], full,
-                                       open_record["stamp"], open_record["tag"])
+            records[key] = _loss_event(
+                open_record["kind"],
+                open_record["match"],
+                full,
+                open_record["stamp"],
+                open_record["tag"],
+            )
             records[key]["file"] = os.path.basename(stream)
 
     for path in files:
@@ -1649,13 +2037,24 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
                     lines_read += 1
                     line = raw.rstrip("\r\n")
                     parts = _split_log_line(line)
-                    if parts is None:  # no date: a bare message or the next line of an error text
+                    if (
+                        parts is None
+                    ):  # no date: a bare message or the next line of an error text
                         hit = _match_loss(line)
                         if hit:
                             close(stream, current)
-                            current = {"kind": hit[0], "match": hit[1], "message": line, "more": [],
-                                       "stamp": None, "tag": None}
-                        elif current is not None and len(current["more"]) < _LOG_MAX_CONTINUATION:
+                            current = {
+                                "kind": hit[0],
+                                "match": hit[1],
+                                "message": line,
+                                "more": [],
+                                "stamp": None,
+                                "tag": None,
+                            }
+                        elif (
+                            current is not None
+                            and len(current["more"]) < _LOG_MAX_CONTINUATION
+                        ):
                             current["more"].append(line)
                         continue
                     close(stream, current)
@@ -1665,8 +2064,14 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
                         continue
                     hit = _match_loss(message)
                     if hit:
-                        current = {"kind": hit[0], "match": hit[1], "message": message, "more": [],
-                                   "stamp": stamp, "tag": tag}
+                        current = {
+                            "kind": hit[0],
+                            "match": hit[1],
+                            "message": message,
+                            "more": [],
+                            "stamp": stamp,
+                            "tag": tag,
+                        }
                 close(stream, current)
         except (OSError, EOFError) as e:
             problems.append(f"cannot read {os.path.basename(path)}: {type(e).__name__}")
@@ -1685,8 +2090,12 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
         by_kind[event["kind"]] += event["count"]
         by_session[event["session"] or "(no session on the line)"] += event["count"]
     return {
-        "logs": {"paths": list(paths), "files_read": files_read, "lines_read": lines_read,
-                 "problems": problems},
+        "logs": {
+            "paths": list(paths),
+            "files_read": files_read,
+            "lines_read": lines_read,
+            "problems": problems,
+        },
         "events": events,
         "events_total": sum(by_kind.values()),
         "events_kept": sum(e["count"] for e in events if e.get("kept")),
@@ -1698,7 +2107,9 @@ def scan_logs(paths: list[str]) -> dict[str, Any]:
 
 def _iso(epoch: Any) -> str | None:
     try:
-        return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
@@ -1713,16 +2124,27 @@ def read_backlog_store(path: str) -> dict[str, Any] | None:
     if not os.path.isfile(path):
         return None
     result: dict[str, Any] = {
-        "path": path, "problem": None, "rows": 0, "waiting": 0, "parked": 0, "bytes": 0,
-        "by_kind": {}, "by_error": {}, "with_scope": 0, "entries": [], "note": BACKLOG_NOTE,
+        "path": path,
+        "problem": None,
+        "rows": 0,
+        "waiting": 0,
+        "parked": 0,
+        "bytes": 0,
+        "by_kind": {},
+        "by_error": {},
+        "with_scope": 0,
+        "entries": [],
+        "note": BACKLOG_NOTE,
     }
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version != BACKLOG_SCHEMA_VERSION:
-                result["problem"] = (f"schema version {version}; this script reads version "
-                                     f"{BACKLOG_SCHEMA_VERSION}")
+                result["problem"] = (
+                    f"schema version {version}; this script reads version "
+                    f"{BACKLOG_SCHEMA_VERSION}"
+                )
                 return result
             rows = conn.execute(
                 "SELECT memory_id, kind, session_id, scoped, kept_at, reason, error_code, replay_error, "
@@ -1735,15 +2157,35 @@ def read_backlog_store(path: str) -> dict[str, Any] | None:
         return result
     by_kind: Counter[str] = Counter()
     by_error: Counter[str] = Counter()
-    for memory_id, kind, session, scoped, kept_at, reason, code, replay_error, attempts, parked, size in rows:
+    for (
+        memory_id,
+        kind,
+        session,
+        scoped,
+        kept_at,
+        reason,
+        code,
+        replay_error,
+        attempts,
+        parked,
+        size,
+    ) in rows:
         error = str(replay_error or code or reason or "?")
         by_kind[str(kind)] += 1
         by_error[error] += 1
-        result["entries"].append({
-            "memory_id": memory_id, "row_kind": kind, "session": session, "scoped": bool(scoped),
-            "kept_at": _iso(kept_at), "error": error, "attempts": int(attempts or 0), "parked": bool(parked),
-            "source": "store",
-        })
+        result["entries"].append(
+            {
+                "memory_id": memory_id,
+                "row_kind": kind,
+                "session": session,
+                "scoped": bool(scoped),
+                "kept_at": _iso(kept_at),
+                "error": error,
+                "attempts": int(attempts or 0),
+                "parked": bool(parked),
+                "source": "store",
+            }
+        )
         result["bytes"] += int(size or 0)
         result["parked"] += 1 if parked else 0
         result["with_scope"] += 1 if scoped else 0
@@ -1755,7 +2197,8 @@ def read_backlog_store(path: str) -> dict[str, Any] | None:
 
 
 def collect_background_losses(
-    log_paths: list[str] | None, sessions_by_id: dict[str, dict[str, Any]],
+    log_paths: list[str] | None,
+    sessions_by_id: dict[str, dict[str, Any]],
     backlog_path: str | None = None,
 ) -> dict[str, Any] | None:
     """What is known about the rows the provider could not write on its own,
@@ -1776,7 +2219,11 @@ def collect_background_losses(
     for event in result["events"]:
         row = sessions_by_id.get(event["session"] or "")
         event["profile"] = (str(row.get("profile_name") or "") or None) if row else None
-    result["sources"] = [name for name, on in (("logs", bool(log_paths)), ("store", backlog is not None)) if on]
+    result["sources"] = [
+        name
+        for name, on in (("logs", bool(log_paths)), ("store", backlog is not None))
+        if on
+    ]
     result["backlog"] = backlog
     result["recoverable"] = False
     result["note"] = LOG_NO_CONTENT_NOTE
@@ -1784,6 +2231,7 @@ def collect_background_losses(
 
 
 # -- report ----------------------------------------------------------------------
+
 
 def build_report(
     db_path: str,
@@ -1809,9 +2257,16 @@ def build_report(
     by_profile: dict[str, dict[str, Any]] = {}
 
     def bucket(profile: Any) -> dict[str, Any]:
-        return by_profile.setdefault(str(profile or NO_PROFILE), {
-            "sessions": 0, "write_calls": 0, "gaps": {}, "refused_writes": 0, "background_losses": 0,
-        })
+        return by_profile.setdefault(
+            str(profile or NO_PROFILE),
+            {
+                "sessions": 0,
+                "write_calls": 0,
+                "gaps": {},
+                "refused_writes": 0,
+                "background_losses": 0,
+            },
+        )
 
     if has_profiles:
         for session in sessions:
@@ -1834,20 +2289,40 @@ def build_report(
         "messages_analyzed": len(messages),
         "rows_read": {
             **rows_read,
-            "write_calls_archived_only": sum(1 for c in write_calls if c.get("archived_only")),
+            "write_calls_archived_only": sum(
+                1 for c in write_calls if c.get("archived_only")
+            ),
             "pruned_results": {
-                "judged_by_original": sum(1 for c in write_calls if c.get("stub_replaced")),
+                "judged_by_original": sum(
+                    1 for c in write_calls if c.get("stub_replaced")
+                ),
                 "stub_only": sum(1 for c in write_calls if c.get("result_pruned")),
             },
         },
-        "window": {"first": _fmt_ts(min(epochs)) if epochs else None,
-                   "last": _fmt_ts(max(epochs)) if epochs else None},
-        "sessions_by_source": dict(sorted(Counter(str(s.get("source") or "?") for s in sessions).items())),
-        "sessions_by_profile": dict(sorted(
-            Counter(str(s.get("profile_name") or NO_PROFILE) for s in sessions).items())) if has_profiles else {},
+        "window": {
+            "first": _fmt_ts(min(epochs)) if epochs else None,
+            "last": _fmt_ts(max(epochs)) if epochs else None,
+        },
+        "sessions_by_source": dict(
+            sorted(Counter(str(s.get("source") or "?") for s in sessions).items())
+        ),
+        "sessions_by_profile": (
+            dict(
+                sorted(
+                    Counter(
+                        str(s.get("profile_name") or NO_PROFILE) for s in sessions
+                    ).items()
+                )
+            )
+            if has_profiles
+            else {}
+        ),
         "write_calls": {
-            "total": len(write_calls), "stored": outcomes.get("success", 0), "failed": outcomes.get("error", 0),
-            "refused": outcomes.get("refused", 0), "no_result": outcomes.get("unknown", 0),
+            "total": len(write_calls),
+            "stored": outcomes.get("success", 0),
+            "failed": outcomes.get("error", 0),
+            "refused": outcomes.get("refused", 0),
+            "no_result": outcomes.get("unknown", 0),
         },
         "offline_mode": offline,
         "live_check_error": live_error,
@@ -1866,7 +2341,9 @@ def build_report(
 
 
 def _counts(counter: dict[str, int]) -> str:
-    return ", ".join(f"{k}:{v}" for k, v in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+    return ", ".join(
+        f"{k}:{v}" for k, v in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
 
 
 def _plan_lines(entry: dict[str, Any]) -> list[str]:
@@ -1886,13 +2363,22 @@ def _plan_lines(entry: dict[str, Any]) -> list[str]:
         if not entry["truncated"] and entry.get("content_chars"):
             lines.append("  the whole document, as the session recorded it")
     else:
-        head = (f"oracle_add(memory_id={entry['memory_id']!r}, " if entry.get("memory_id") else "oracle_add(")
+        head = (
+            f"oracle_add(memory_id={entry['memory_id']!r}, "
+            if entry.get("memory_id")
+            else "oracle_add("
+        )
         key = "facts" if entry.get("facts") else "content"
-        lines = [head + f"tags={entry.get('tags') or []!r},", f"           {key}={size})"]
+        lines = [
+            head + f"tags={entry.get('tags') or []!r},",
+            f"           {key}={size})",
+        ]
     if entry["truncated"]:
         lines.append(f"  TRUNCATED: {entry['truncation']}")
     if entry.get("content_source") == "conversation_text":
-        lines.append("  content: the conversation text around the quoted call, not the fact itself")
+        lines.append(
+            "  content: the conversation text around the quoted call, not the fact itself"
+        )
     if entry.get("note"):
         lines.append(f"  note: {entry['note']}")
     if entry.get("scope_note"):
@@ -1911,29 +2397,40 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(f"Messages analyzed: {report['messages_analyzed']}")
     rows = report["rows_read"]
     if rows["archive_flag"]:
-        line = (f"Rows read: {rows['live']} live, {rows['archived']} archived by a compaction or a prune "
-                "(their calls ran, and are judged)")
+        line = (
+            f"Rows read: {rows['live']} live, {rows['archived']} archived by a compaction or a prune "
+            "(their calls ran, and are judged)"
+        )
         if rows["copies_counted_once"]:
             line += f"; {rows['copies_counted_once']} of them are copies of a row already read, counted once"
         lines.append(line)
     else:
-        lines.append(f"Rows read: {rows['live']} live (this store has no archive flag: an older Hermes)")
+        lines.append(
+            f"Rows read: {rows['live']} live (this store has no archive flag: an older Hermes)"
+        )
     removed = rows["removed_write_calls"]
-    line = (f"Not judged: {removed['not_judged']} oracle write call(s) in rows removed by rewind, undo or "
-            f"replace ({rows['removed']} such row(s) in all)")
+    line = (
+        f"Not judged: {removed['not_judged']} oracle write call(s) in rows removed by rewind, undo or "
+        f"replace ({rows['removed']} such row(s) in all)"
+    )
     if removed["not_judged"]:
         line += "; such a call may have run"
     if removed["copies_of_judged_calls"]:
-        line += (f". {removed['copies_of_judged_calls']} more call(s) there are originals of rows a compaction "
-                 "carried forward, and are judged through their copy")
+        line += (
+            f". {removed['copies_of_judged_calls']} more call(s) there are originals of rows a compaction "
+            "carried forward, and are judged through their copy"
+        )
     lines.append(line)
     pruned = rows["pruned_results"]
     if pruned["judged_by_original"] or pruned["stub_only"]:
         lines.append(
             f"Pruned results: {pruned['judged_by_original']} judged by the archived original, "
-            f"{pruned['stub_only']} left as a stub only (never read as stored)")
+            f"{pruned['stub_only']} left as a stub only (never read as stored)"
+        )
     if report["window"]["first"]:
-        lines.append(f"Window: {report['window']['first']} .. {report['window']['last']}")
+        lines.append(
+            f"Window: {report['window']['first']} .. {report['window']['last']}"
+        )
     if report["sessions_by_source"]:
         lines.append("Session sources: " + _counts(report["sessions_by_source"]))
     if report["sessions_by_profile"]:
@@ -1942,11 +2439,16 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(
         f"Oracle write calls: {calls['total']} (stored {calls['stored']}, failed {calls['failed']}, "
         f"refused {calls['refused']}, no result recorded {calls['no_result']})"
-        + (f"; {rows['write_calls_archived_only']} of them only in archived rows"
-           if rows["write_calls_archived_only"] else "")
+        + (
+            f"; {rows['write_calls_archived_only']} of them only in archived rows"
+            if rows["write_calls_archived_only"]
+            else ""
+        )
     )
     if report["offline_mode"] and report["live_check_error"]:
-        lines.append(f"Mode: live check requested but unavailable: {report['live_check_error']}")
+        lines.append(
+            f"Mode: live check requested but unavailable: {report['live_check_error']}"
+        )
     elif report["offline_mode"]:
         lines.append("Mode: offline (no Oracle cross-check; gaps need verification)")
     else:
@@ -1963,10 +2465,18 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append("No gaps detected. Every recorded Oracle write is accounted for.")
     else:
         grouped = bool(report["by_profile"])
-        profiles = sorted({str(g.get("profile") or NO_PROFILE) for g in gaps}) if grouped else [""]
+        profiles = (
+            sorted({str(g.get("profile") or NO_PROFILE) for g in gaps})
+            if grouped
+            else [""]
+        )
         number = 0
         for profile in profiles:
-            own = [g for g in gaps if not grouped or str(g.get("profile") or NO_PROFILE) == profile]
+            own = [
+                g
+                for g in gaps
+                if not grouped or str(g.get("profile") or NO_PROFILE) == profile
+            ]
             if grouped:
                 lines += ["", f"--- Profile: {profile} ({len(own)} gap(s)) ---"]
             for gap in own:
@@ -1976,19 +2486,31 @@ def format_report(report: dict[str, Any]) -> str:
                     f"[{gap['level']}] Gap #{number}",
                     f"  Memory ID: {gap.get('memory_id') or 'N/A'}",
                     f"  Session: {gap['session_id'][:48]}"
-                    + (f" ({gap['session_source']})" if gap.get("session_source") else ""),
+                    + (
+                        f" ({gap['session_source']})"
+                        if gap.get("session_source")
+                        else ""
+                    ),
                     f"  Time: {_fmt_ts(gap.get('timestamp'))}",
                     f"  Attempted: {gap.get('op_type') or '(none recorded)'}",
                 ]
                 if gap.get("tags"):
                     lines.append(f"  Tags: {', '.join(gap['tags'])}")
                 if gap.get("call_count", 1) > 1:
-                    what = "Messages" if gap["source"] == "failure_mention" else "Attempts recorded"
+                    what = (
+                        "Messages"
+                        if gap["source"] == "failure_mention"
+                        else "Attempts recorded"
+                    )
                     lines.append(f"  {what}: {gap['call_count']}")
                 if gap.get("failure_evidence"):
-                    lines.append(f"  Failure evidence: {', '.join(gap['failure_evidence'])}")
+                    lines.append(
+                        f"  Failure evidence: {', '.join(gap['failure_evidence'])}"
+                    )
                 if gap.get("content_chars"):
-                    lines.append(f"  Content: {gap['content_chars']} chars (not printed; see the JSON report)")
+                    lines.append(
+                        f"  Content: {gap['content_chars']} chars (not printed; see the JSON report)"
+                    )
                 lines.append(f"  Status: {gap['status']}")
         lines += ["", rule, "SUMMARY", rule]
         for level in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
@@ -1999,10 +2521,18 @@ def format_report(report: dict[str, Any]) -> str:
     if report["by_profile"]:
         lines += ["", rule, "BY PROFILE", rule]
         for profile, data in report["by_profile"].items():
-            levels = ", ".join(f"{lvl} {data['gaps'][lvl]}" for lvl in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-                               if data["gaps"].get(lvl)) or "none"
-            line = (f"  {profile}: {data['sessions']} session(s), {data['write_calls']} write call(s), "
-                    f"gaps: {levels}, refused: {data['refused_writes']}")
+            levels = (
+                ", ".join(
+                    f"{lvl} {data['gaps'][lvl]}"
+                    for lvl in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+                    if data["gaps"].get(lvl)
+                )
+                or "none"
+            )
+            line = (
+                f"  {profile}: {data['sessions']} session(s), {data['write_calls']} write call(s), "
+                f"gaps: {levels}, refused: {data['refused_writes']}"
+            )
             if report["background_losses"] is not None:
                 line += f", logged losses: {data['background_losses']}"
             lines.append(line)
@@ -2012,18 +2542,28 @@ def format_report(report: dict[str, Any]) -> str:
     if refused or any(accounted.values()):
         lines += ["", rule, "ACCOUNTED FOR (not gaps)", rule]
         if accounted["deleted"]:
-            lines.append(f"Deleted in this history, expected to be absent: {len(accounted['deleted'])}")
+            lines.append(
+                f"Deleted in this history, expected to be absent: {len(accounted['deleted'])}"
+            )
         if accounted["purged_with_session"]:
-            lines.append(f"Removed with the purge of their session: {len(accounted['purged_with_session'])}")
+            lines.append(
+                f"Removed with the purge of their session: {len(accounted['purged_with_session'])}"
+            )
         for pair in accounted["staging_promoted"]:
-            lines.append(f"Staging row {pair['memory_id']} was promoted to {pair['final_memory_id']} "
-                         "(the final row is the one checked)")
+            lines.append(
+                f"Staging row {pair['memory_id']} was promoted to {pair['final_memory_id']} "
+                "(the final row is the one checked)"
+            )
         if refused:
-            lines.append(f"Refused by the plugin by design (not lost, not planned): {len(refused)}")
+            lines.append(
+                f"Refused by the plugin by design (not lost, not planned): {len(refused)}"
+            )
             for entry in refused:
-                lines.append(f"  {entry['op_type']}({entry.get('memory_id') or 'no memory_id'}): "
-                             f"{entry['refusal']}"
-                             + (f" x{entry['call_count']}" if entry["call_count"] > 1 else ""))
+                lines.append(
+                    f"  {entry['op_type']}({entry.get('memory_id') or 'no memory_id'}): "
+                    f"{entry['refusal']}"
+                    + (f" x{entry['call_count']}" if entry["call_count"] > 1 else "")
+                )
 
     notes = report["write_loss_notes"]
     background = report["background_losses"]
@@ -2036,12 +2576,16 @@ def format_report(report: dict[str, Any]) -> str:
             f"write_failures={note['write_failures']}); the log says which rows"
         )
     if background is None or not background["logs"].get("read", True):
-        lines.append("The logs were not read. Rows the provider writes on its own (turns, session notes, "
-                     "skill use, the memory mirror, skill events) are not in state.db: the plugin reports "
-                     "each lost one in its log. Read them with --logs DIR.")
+        lines.append(
+            "The logs were not read. Rows the provider writes on its own (turns, session notes, "
+            "skill use, the memory mirror, skill events) are not in state.db: the plugin reports "
+            "each lost one in its log. Read them with --logs DIR."
+        )
     else:
         logs = background["logs"]
-        lines.append(f"Log files read: {logs['files_read']} ({logs['lines_read']} lines)")
+        lines.append(
+            f"Log files read: {logs['files_read']} ({logs['lines_read']} lines)"
+        )
         for problem in logs["problems"]:
             lines.append(f"  problem: {problem}")
         if not background["events"] and not background["summaries"]:
@@ -2049,8 +2593,10 @@ def format_report(report: dict[str, Any]) -> str:
         else:
             lines.append(f"Rows and events reported lost: {background['events_total']}")
             if background.get("events_kept"):
-                lines.append(f"  of these kept in the plugin's local store, to be written again: "
-                             f"{background['events_kept']}")
+                lines.append(
+                    f"  of these kept in the plugin's local store, to be written again: "
+                    f"{background['events_kept']}"
+                )
             for kind, count in background["by_kind"].items():
                 lines.append(f"  {kind}: {count}")
             lines.append("By session:")
@@ -2060,9 +2606,16 @@ def format_report(report: dict[str, Any]) -> str:
                 lines.append("Events:")
             for event in background["events"][:_TEXT_EVENT_LIMIT]:
                 fields = [event["timestamp"] or "(no time)", event["kind"]]
-                for label, key in (("kind", "row_kind"), ("memory_id", "memory_id"), ("session", "session"),
-                                   ("skill", "skill"), ("action", "action"), ("step", "step"),
-                                   ("target", "target"), ("attempt", "attempt")):
+                for label, key in (
+                    ("kind", "row_kind"),
+                    ("memory_id", "memory_id"),
+                    ("session", "session"),
+                    ("skill", "skill"),
+                    ("action", "action"),
+                    ("step", "step"),
+                    ("target", "target"),
+                    ("attempt", "attempt"),
+                ):
                     if event.get(key):
                         fields.append(f"{label}={event[key]}")
                 if event["error_codes"]:
@@ -2070,20 +2623,29 @@ def format_report(report: dict[str, Any]) -> str:
                 if event["reason"]:
                     fields.append(f"reason={event['reason']!r}")
                 if event.get("kept") is not None:
-                    fields.append("kept=yes" if event["kept"] else f"kept=no ({event['not_kept_reason'] or '?'})")
+                    fields.append(
+                        "kept=yes"
+                        if event["kept"]
+                        else f"kept=no ({event['not_kept_reason'] or '?'})"
+                    )
                 if event["count"] > 1:
                     fields.append(f"x{event['count']}")
                 lines.append("  " + " ".join(fields))
             if len(background["events"]) > _TEXT_EVENT_LIMIT:
-                lines.append(f"  ... {len(background['events']) - _TEXT_EVENT_LIMIT} more in the JSON report")
+                lines.append(
+                    f"  ... {len(background['events']) - _TEXT_EVENT_LIMIT} more in the JSON report"
+                )
             for summary in background["summaries"]:
                 drops = " ".join(f"{k}={v}" for k, v in summary["write_drops"].items())
                 lines.append(
                     f"Loss summary at {summary['when']} ({summary['timestamp'] or 'no time'}): "
                     f"{summary['total']} write(s); write_drops {drops}; "
                     f"write_failures={summary['write_failures']}; session={summary['session'] or '-'}"
-                    + (f"; kept for another try: {summary['kept_for_retry']}"
-                       if summary.get("kept_for_retry") is not None else "")
+                    + (
+                        f"; kept for another try: {summary['kept_for_retry']}"
+                        if summary.get("kept_for_retry") is not None
+                        else ""
+                    )
                 )
             lines.append(background["note"])
     backlog = (background or {}).get("backlog")
@@ -2093,11 +2655,16 @@ def format_report(report: dict[str, Any]) -> str:
         if backlog["problem"]:
             lines.append(f"  problem: {backlog['problem']} (the file was not changed)")
         else:
-            lines.append(f"  rows waiting to be written again: {backlog['waiting']}, parked: {backlog['parked']}, "
-                         f"with a memory scope: {backlog['with_scope']}, bytes: {backlog['bytes']}")
+            lines.append(
+                f"  rows waiting to be written again: {backlog['waiting']}, parked: {backlog['parked']}, "
+                f"with a memory scope: {backlog['with_scope']}, bytes: {backlog['bytes']}"
+            )
             for title, key in (("by kind", "by_kind"), ("by error", "by_error")):
                 if backlog[key]:
-                    lines.append(f"  {title}: " + ", ".join(f"{k}={v}" for k, v in backlog[key].items()))
+                    lines.append(
+                        f"  {title}: "
+                        + ", ".join(f"{k}={v}" for k, v in backlog[key].items())
+                    )
             for entry in backlog["entries"][:_TEXT_EVENT_LIMIT]:
                 lines.append(
                     f"  {entry['kept_at'] or '(no time)'} kind={entry['row_kind']} memory_id={entry['memory_id']} "
@@ -2106,7 +2673,9 @@ def format_report(report: dict[str, Any]) -> str:
                     + (" parked" if entry["parked"] else "")
                 )
             if len(backlog["entries"]) > _TEXT_EVENT_LIMIT:
-                lines.append(f"  ... {len(backlog['entries']) - _TEXT_EVENT_LIMIT} more in the JSON report")
+                lines.append(
+                    f"  ... {len(backlog['entries']) - _TEXT_EVENT_LIMIT} more in the JSON report"
+                )
         lines.append(backlog["note"])
 
     plan = report["recovery_plan"]
@@ -2117,21 +2686,31 @@ def format_report(report: dict[str, Any]) -> str:
             lines.append("")
             lines += _plan_lines(entry)
         lines.append("")
-        lines.append("This report prints no memory content. The content of every entry is in the JSON")
-        lines.append("report: run again with --format json --output FILE and treat that file as sensitive.")
-        lines.append("Review each entry with the user, then re-issue the confirmed calls through the")
+        lines.append(
+            "This report prints no memory content. The content of every entry is in the JSON"
+        )
+        lines.append(
+            "report: run again with --format json --output FILE and treat that file as sensitive."
+        )
+        lines.append(
+            "Review each entry with the user, then re-issue the confirmed calls through the"
+        )
         lines.append("oracle toolset. This script never writes.")
 
     verify_ids = report["verify_memory_ids"]
     if verify_ids:
         lines += ["", rule, f"VERIFY THESE {len(verify_ids)} MEMORY_IDS", rule]
-        lines.append("(their own result is no error, but presence is not confirmed against Oracle)")
+        lines.append(
+            "(their own result is no error, but presence is not confirmed against Oracle)"
+        )
         for mid in verify_ids:
             lines.append(f"oracle_get(memory_id='{mid}')")
     absent = report["verify_absent_ids"]
     if absent:
         lines += ["", rule, f"DELETED WITHOUT A RECORDED RESULT: {len(absent)}", rule]
-        lines.append("(expected to be absent; a row that oracle_get still returns was not deleted)")
+        lines.append(
+            "(expected to be absent; a row that oracle_get still returns was not deleted)"
+        )
         for mid in absent:
             lines.append(f"oracle_get(memory_id='{mid}')")
     lines.append("")
@@ -2160,31 +2739,86 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit local session state for Oracle memory writes that never landed."
     )
-    parser.add_argument("--db", default=None, help="Path to state.db (default: $HERMES_HOME/state.db or ~/.hermes/state.db)")
-    parser.add_argument("--format", choices=["text", "json"], default="text",
-                        help="text prints no memory content; json carries the content of every entry")
-    parser.add_argument("--output", default=None,
-                        help="Write the report to this file instead of stdout (created readable by its owner only)")
-    parser.add_argument("--offline", action="store_true", help="Skip the Oracle cross-check (default behaviour)")
-    parser.add_argument("--check-live", action="store_true",
-                        help="Verify memory_ids against Oracle with read-only SELECTs")
-    parser.add_argument("--logs", action="append", default=None, metavar="DIR",
-                        help="Read the plugin's drop and failure WARNINGs from the *.log files of this "
-                             "directory and their rotations (repeatable; a file is read as it is)")
-    parser.add_argument("--backlog", default=None, metavar="FILE",
-                        help="The plugin's local store of rows kept to be written again (default: "
-                             "oracle_backlog/backlog.db next to state.db, when it exists); read-only, "
-                             "identifiers and counts only")
-    parser.add_argument("--scope-id", action="append", default=None, metavar="SCOPE",
-                        help="A memory scope to look under in the live check, e.g. u:<session key> "
-                             "(repeatable): for user-scoped sessions the session data cannot identify")
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Path to state.db (default: $HERMES_HOME/state.db or ~/.hermes/state.db)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="text prints no memory content; json carries the content of every entry",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Write the report to this file instead of stdout (created readable by its owner only)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip the Oracle cross-check (default behaviour)",
+    )
+    parser.add_argument(
+        "--check-live",
+        action="store_true",
+        help="Verify memory_ids against Oracle with read-only SELECTs",
+    )
+    parser.add_argument(
+        "--logs",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="Read the plugin's drop and failure WARNINGs from the *.log files of this "
+        "directory and their rotations (repeatable; a file is read as it is)",
+    )
+    parser.add_argument(
+        "--backlog",
+        default=None,
+        metavar="FILE",
+        help="The plugin's local store of rows kept to be written again (default: "
+        "oracle_backlog/backlog.db next to state.db, when it exists); read-only, "
+        "identifiers and counts only",
+    )
+    parser.add_argument(
+        "--scope-id",
+        action="append",
+        default=None,
+        metavar="SCOPE",
+        help="A memory scope to look under in the live check, e.g. u:<session key> "
+        "(repeatable): for user-scoped sessions the session data cannot identify",
+    )
     parser.add_argument("--dsn", default=None, help="Oracle DSN (default: $OCI_DB_DSN)")
-    parser.add_argument("--user", default=None, help="Oracle user (default: $OCI_DB_USER)")
-    parser.add_argument("--password-env", default=None, help="Env var holding the password (default: OCI_DB_PASSWORD)")
-    parser.add_argument("--table", default=None, help=f"Memory table (default: $HERMES_ORACLE_TABLE or {DEFAULT_TABLE})")
-    parser.add_argument("--wallet-location", default=None, help="Oracle wallet directory (default: $OCI_WALLET_LOCATION)")
-    parser.add_argument("--wallet-password-env", default=None, help="Env var holding the wallet password (default: OCI_WALLET_PASSWORD)")
-    parser.add_argument("--max-live-checks", type=int, default=200, help="Cap on memory_ids checked live (default: 200)")
+    parser.add_argument(
+        "--user", default=None, help="Oracle user (default: $OCI_DB_USER)"
+    )
+    parser.add_argument(
+        "--password-env",
+        default=None,
+        help="Env var holding the password (default: OCI_DB_PASSWORD)",
+    )
+    parser.add_argument(
+        "--table",
+        default=None,
+        help=f"Memory table (default: $HERMES_ORACLE_TABLE or {DEFAULT_TABLE})",
+    )
+    parser.add_argument(
+        "--wallet-location",
+        default=None,
+        help="Oracle wallet directory (default: $OCI_WALLET_LOCATION)",
+    )
+    parser.add_argument(
+        "--wallet-password-env",
+        default=None,
+        help="Env var holding the wallet password (default: OCI_WALLET_PASSWORD)",
+    )
+    parser.add_argument(
+        "--max-live-checks",
+        type=int,
+        default=200,
+        help="Cap on memory_ids checked live (default: 200)",
+    )
     args = parser.parse_args(argv)
 
     db_path = os.path.expanduser(args.db) if args.db else default_db_path()
@@ -2202,13 +2836,18 @@ def main(argv: list[str] | None = None) -> int:
     write_calls = write_calls_from(paired)
     attach_session_info(write_calls, sessions_by_id)
     prose_mentions = collect_prose_mentions(messages, history["copy_positions"])
-    failure_hits = scan_failure_hits(messages, judged_result_positions(paired) | history["copy_positions"])
+    failure_hits = scan_failure_hits(
+        messages, judged_result_positions(paired) | history["copy_positions"]
+    )
     attach_session_info(prose_mentions, sessions_by_id)
     attach_session_info(failure_hits, sessions_by_id)
-    print(f"  {len(sessions)} sessions, {len(messages)} messages "
-          f"({history['rows']['archived']} archived, {history['rows']['removed']} removed), "
-          f"{len(write_calls)} oracle write calls, {len(prose_mentions)} prose mentions, "
-          f"{len(failure_hits)} failure-signature hits", file=sys.stderr)
+    print(
+        f"  {len(sessions)} sessions, {len(messages)} messages "
+        f"({history['rows']['archived']} archived, {history['rows']['removed']} removed), "
+        f"{len(write_calls)} oracle write calls, {len(prose_mentions)} prose mentions, "
+        f"{len(failure_hits)} failure-signature hits",
+        file=sys.stderr,
+    )
 
     offline = args.offline or not args.check_live
     live_status: dict[str, bool | None] = {}
@@ -2217,34 +2856,73 @@ def main(argv: list[str] | None = None) -> int:
     id_forms, unknown_ids, unknown_sessions = live_id_forms(write_calls, extra_scopes)
     if not offline:
         # the ids as given first: the cap on live checks cuts scoped forms before it cuts ids
-        ids = sorted(id_forms) + sorted({f for forms in id_forms.values() for f in forms[1:]})
+        ids = sorted(id_forms) + sorted(
+            {f for forms in id_forms.values() for f in forms[1:]}
+        )
         if len(ids) > args.max_live_checks:
-            print(f"WARN: {len(ids)} ids to check and --max-live-checks is {args.max_live_checks}: "
-                  "the rest is reported as not checked", file=sys.stderr)
+            print(
+                f"WARN: {len(ids)} ids to check and --max-live-checks is {args.max_live_checks}: "
+                "the rest is reported as not checked",
+                file=sys.stderr,
+            )
         live_status, live_error = live_check(ids, args)
         if live_error:
-            print(f"WARN: {live_error}; falling back to offline analysis", file=sys.stderr)
+            print(
+                f"WARN: {live_error}; falling back to offline analysis", file=sys.stderr
+            )
             offline = True
     scope_check = {
         "scope_ids_given": len(extra_scopes),
-        "ids_with_scoped_forms": sum(1 for forms in id_forms.values() if len(forms) > 1),
+        "ids_with_scoped_forms": sum(
+            1 for forms in id_forms.values() if len(forms) > 1
+        ),
         "sessions_scope_unknown": unknown_sessions,
     }
 
-    result = classify(write_calls, prose_mentions, failure_hits, live_status, offline, id_forms, unknown_ids)
+    result = classify(
+        write_calls,
+        prose_mentions,
+        failure_hits,
+        live_status,
+        offline,
+        id_forms,
+        unknown_ids,
+    )
     plan = recovery_plan(result["gaps"])
-    backlog_path = args.backlog or os.path.join(os.path.dirname(os.path.abspath(db_path)), BACKLOG_RELATIVE_PATH)
+    backlog_path = args.backlog or os.path.join(
+        os.path.dirname(os.path.abspath(db_path)), BACKLOG_RELATIVE_PATH
+    )
     if args.backlog and not os.path.isfile(os.path.expanduser(args.backlog)):
-        print(f"WARN: no file at --backlog {args.backlog}; the local store is not in the report", file=sys.stderr)
+        print(
+            f"WARN: no file at --backlog {args.backlog}; the local store is not in the report",
+            file=sys.stderr,
+        )
     background = collect_background_losses(args.logs, sessions_by_id, backlog_path)
     if background is not None and background["logs"]["read"]:
-        print(f"  {background['logs']['files_read']} log files, {background['events_total']} rows or events "
-              "reported lost by the plugin", file=sys.stderr)
+        print(
+            f"  {background['logs']['files_read']} log files, {background['events_total']} rows or events "
+            "reported lost by the plugin",
+            file=sys.stderr,
+        )
     if background is not None and background["backlog"] is not None:
-        print(f"  local store of kept rows: {background['backlog']['rows']} rows", file=sys.stderr)
-    report = build_report(db_path, sessions, messages, write_calls, result, plan, offline, live_error,
-                          scope_check, background, collect_write_loss_notes(paired, sessions_by_id),
-                          history["rows"])
+        print(
+            f"  local store of kept rows: {background['backlog']['rows']} rows",
+            file=sys.stderr,
+        )
+    report = build_report(
+        db_path,
+        sessions,
+        messages,
+        write_calls,
+        result,
+        plan,
+        offline,
+        live_error,
+        scope_check,
+        background,
+        collect_write_loss_notes(paired, sessions_by_id),
+        history["rows"],
+    )
 
     output = format_json(report) if args.format == "json" else format_report(report)
 

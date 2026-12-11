@@ -19,7 +19,9 @@ import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
 
 USER = "what is the schedule of the billing export"
-MESSAGES = [{"role": "user", "content": "a message long enough to be kept as session notes"}]
+MESSAGES = [
+    {"role": "user", "content": "a message long enough to be kept as session notes"}
+]
 ALL_KINDS = frozenset({"turn", "session", "skill_usage"})
 
 
@@ -29,7 +31,9 @@ def _provider():
     p._onnx_model = "BGE_BASE_EN_V1_5"
     p._session_id = "sess-1"
     p._agent_context = "primary"
-    p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), capture=ALL_KINDS)
+    p._tuning = dict(
+        oracle_plugin._read_tuning(use_module_values=True), capture=ALL_KINDS
+    )
     conn, cur = MagicMock(), MagicMock()
     conn.__enter__.return_value = conn
     conn.cursor.return_value.__enter__.return_value = cur
@@ -79,7 +83,12 @@ class TestCaptureRowsAskForNoEmbedding(unittest.TestCase):
         p, _, _ = _provider()
         with patch.object(p, "_ensure_write_worker"):
             p._queue_background_insert(
-                memory_id="m1", session_id="s", role="fact", content="c", target="memory", metadata={},
+                memory_id="m1",
+                session_id="s",
+                role="fact",
+                content="c",
+                target="memory",
+                metadata={},
             )
         self.assertEqual([i["embed"] for i in _queued(p)], [True])
 
@@ -91,13 +100,22 @@ class TestCaptureRowsAskForNoEmbedding(unittest.TestCase):
         dead._initialized = True
         dead._pool = None
         dead._write_stop.set()
-        with patch.object(dead, "_live_provider_for", return_value=live), \
-                patch.object(live, "_ensure_write_worker"):
+        with (
+            patch.object(dead, "_live_provider_for", return_value=live),
+            patch.object(live, "_ensure_write_worker"),
+        ):
             dead._queue_background_insert(
-                memory_id="turn_1", session_id="sess-1", role="turn", content="c", target="memory",
-                metadata={"kind": "turn"}, embed=False,
+                memory_id="turn_1",
+                session_id="sess-1",
+                role="turn",
+                content="c",
+                target="memory",
+                metadata={"kind": "turn"},
+                embed=False,
             )
-        self.assertEqual([(i["memory_id"], i["embed"]) for i in _queued(live)], [("turn_1", False)])
+        self.assertEqual(
+            [(i["memory_id"], i["embed"]) for i in _queued(live)], [("turn_1", False)]
+        )
 
     def test_explicit_writes_still_embed(self):
         p, _, _ = _provider()
@@ -106,15 +124,23 @@ class TestCaptureRowsAskForNoEmbedding(unittest.TestCase):
         p.on_memory_write("add", "memory", "The export runs nightly")
         p._write_queue.join()  # the mirror is written by the background writer (#64)
         p._write_stop.set()
-        p.handle_tool_call("oracle_add", {"content": "The invoice backfill job is owned by billing"})
+        p.handle_tool_call(
+            "oracle_add", {"content": "The invoice backfill job is owned by billing"}
+        )
         self.assertEqual(p._insert.call_count, 2)
         for c in p._insert.call_args_list:
             self.assertTrue(c.kwargs.get("embed", True), c.kwargs)
 
 
 class TestInsertWithoutEmbedding(unittest.TestCase):
-    ROW = dict(memory_id="turn_1", session_id="s", role="turn", content="USER: hi\nASSISTANT: hello",
-               target="memory", metadata={"kind": "turn"})
+    ROW = dict(
+        memory_id="turn_1",
+        session_id="s",
+        role="turn",
+        content="USER: hi\nASSISTANT: hello",
+        target="memory",
+        metadata={"kind": "turn"},
+    )
 
     def _spies(self, p):
         """Everything that computes or schedules an embedding."""
@@ -139,8 +165,16 @@ class TestInsertWithoutEmbedding(unittest.TestCase):
         self.assertIn(":5, NULL, SYSTIMESTAMP", sql)
         self.assertEqual(
             binds,
-            ("turn_1", "s", p._agent_id, "turn", self.ROW["content"], "memory",
-             '{"kind": "turn"}', self.ROW["content"]),
+            (
+                "turn_1",
+                "s",
+                p._agent_id,
+                "turn",
+                self.ROW["content"],
+                "memory",
+                '{"kind": "turn"}',
+                self.ROW["content"],
+            ),
         )
         self.assertNotIn(p._onnx_model, binds)
         conn.commit.assert_called_once()
@@ -185,7 +219,9 @@ class TestInsertWithoutEmbedding(unittest.TestCase):
         # is no embedding to fall back from, so no second statement here, and
         # an error of this write says nothing about the ONNX model.
         p, conn, cur = _provider()
-        cur.execute.side_effect = RuntimeError("ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT")
+        cur.execute.side_effect = RuntimeError(
+            "ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT"
+        )
         with self.assertRaises(RuntimeError) as cm:
             p._insert(**self.ROW, embed=False)
         self.assertIn("ORA-04036", str(cm.exception))
@@ -214,9 +250,11 @@ class TestEndToEndThroughTheWriter(unittest.TestCase):
             _capture_all(p)
         items = _queued(p)
         self.assertEqual(len(items), 3)
-        with patch.object(p, "_queue_embed_backfill") as q, \
-                patch.object(p, "_embed_many_tagged") as em, \
-                patch.object(p, "_safe_embed_text") as et:
+        with (
+            patch.object(p, "_queue_embed_backfill") as q,
+            patch.object(p, "_embed_many_tagged") as em,
+            patch.object(p, "_safe_embed_text") as et,
+        ):
             for item in items:
                 p._write_item_with_retry(item)
         self.assertEqual(cur.execute.call_count, 3)
@@ -226,8 +264,15 @@ class TestEndToEndThroughTheWriter(unittest.TestCase):
             self.assertEqual(sql, null_sql)
             self.assertNotIn("VECTOR_EMBEDDING", sql)
             self.assertNotIn(p._onnx_model, binds)
-        self.assertEqual([c[0][1][3] for c in cur.execute.call_args_list], ["turn", "session", "fact"])
-        self.assertTrue(cur.execute.call_args_list[2][0][1][4].startswith("[skill_usage] [skill:pdf]"))
+        self.assertEqual(
+            [c[0][1][3] for c in cur.execute.call_args_list],
+            ["turn", "session", "fact"],
+        )
+        self.assertTrue(
+            cur.execute.call_args_list[2][0][1][4].startswith(
+                "[skill_usage] [skill:pdf]"
+            )
+        )
         self.assertEqual(conn.commit.call_count, 3)
         for spy in (q, em, et):
             spy.assert_not_called()
@@ -235,10 +280,15 @@ class TestEndToEndThroughTheWriter(unittest.TestCase):
 
     def test_a_transient_failure_is_retried_with_the_flag_kept(self):
         p, _, cur = _provider()
-        cur.execute.side_effect = [RuntimeError("DPY-4005: timed out waiting for the connection pool"), None]
+        cur.execute.side_effect = [
+            RuntimeError("DPY-4005: timed out waiting for the connection pool"),
+            None,
+        ]
         item = dict(TestInsertWithoutEmbedding.ROW, embed=False)
-        with patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.0), \
-                patch.object(p, "_queue_embed_backfill") as q:
+        with (
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.0),
+            patch.object(p, "_queue_embed_backfill") as q,
+        ):
             p._write_item_with_retry(item)
         self.assertEqual(cur.execute.call_count, 2)
         for call in cur.execute.call_args_list:
@@ -265,7 +315,9 @@ class TestNothingEmbedsThemLater(unittest.TestCase):
         _capture_all(p)
         for c in p._queue_background_insert.call_args_list:
             self.assertNotIn("host", c.kwargs["metadata"])
-            self.assertFalse(c.kwargs["memory_id"].startswith("skill:"), c.kwargs["memory_id"])
+            self.assertFalse(
+                c.kwargs["memory_id"].startswith("skill:"), c.kwargs["memory_id"]
+            )
 
 
 class TestStillReadAndStillNotSearched(unittest.TestCase):
@@ -275,11 +327,23 @@ class TestStillReadAndStillNotSearched(unittest.TestCase):
         # memory_id, session_id, agent_id, role, target, content, metadata,
         # created_at, embedding_updated_at
         cur.fetchall.return_value = [
-            ("turn_1", "sess-1", "default", "turn", "memory", "USER: hi\nASSISTANT: hello", '{"kind": "turn"}', when, when),
+            (
+                "turn_1",
+                "sess-1",
+                "default",
+                "turn",
+                "memory",
+                "USER: hi\nASSISTANT: hello",
+                '{"kind": "turn"}',
+                when,
+                when,
+            ),
         ]
         rows = p._get_rows(memory_ids=["turn_1"])
-        self.assertEqual([(r["memory_id"], r["role"], r["kind"], r["content"]) for r in rows],
-                         [("turn_1", "turn", "turn", "USER: hi\nASSISTANT: hello")])
+        self.assertEqual(
+            [(r["memory_id"], r["role"], r["kind"], r["content"]) for r in rows],
+            [("turn_1", "turn", "turn", "USER: hi\nASSISTANT: hello")],
+        )
         sql = cur.execute.call_args[0][0]
         # An exact read: no vector function, and no condition on the embedding.
         self.assertNotIn("VECTOR_", sql)

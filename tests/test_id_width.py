@@ -38,7 +38,9 @@ def _widths(**changed):
 # The columns of the DDL that are not VARCHAR2: the dictionary lists them with
 # the others (#76), at width 0.
 OTHER_COLUMNS = {
-    name.upper(): 0 for name in re.findall(r"(?m)^\s+(\w+)\s", oracle_plugin.TABLE_DDL) if name.upper() not in DDL
+    name.upper(): 0
+    for name in re.findall(r"(?m)^\s+(\w+)\s", oracle_plugin.TABLE_DDL)
+    if name.upper() not in DDL
 }
 
 
@@ -89,14 +91,20 @@ class FakeCursor:
         if "USER_INDEXES" in last:
             return list(INDEXES)
         if "USER_TAB_COLUMNS" in last:
-            return sorted({**OTHER_COLUMNS, **self.widths}.items()) if self.widths else []
+            return (
+                sorted({**OTHER_COLUMNS, **self.widths}.items()) if self.widths else []
+            )
         return []
 
     def matching(self, pattern):
         return [s for s in self.statements if re.match(pattern, s, re.I)]
 
     def inserts(self):
-        return [(s, b) for s, b in zip(self.statements, self.binds) if re.match(r"\s*INSERT\b", s, re.I)]
+        return [
+            (s, b)
+            for s, b in zip(self.statements, self.binds)
+            if re.match(r"\s*INSERT\b", s, re.I)
+        ]
 
     def width_reads(self):
         return [s for s in self.statements if "USER_TAB_COLUMNS" in s.upper()]
@@ -132,11 +140,15 @@ def _bootstrap(cur, scope=None, policy=None):
 def _started(width, scope=None, live=None):
     """A provider whose bootstrap read MEMORY_ID at *width* (None: the widths
     could not be read). *live* is what the table answers from then on."""
-    cur = FakeCursor(widths=_widths(memory_id=live or width) if (live or width) else None)
+    cur = FakeCursor(
+        widths=_widths(memory_id=live or width) if (live or width) else None
+    )
     p = _provider(cur, scope)
     if width:
         p._column_widths = _widths(memory_id=width)
-        p._schema_warnings = oracle_plugin._width_drift_warnings(T, p._column_widths, p._ddl_widths())
+        p._schema_warnings = oracle_plugin._width_drift_warnings(
+            T, p._column_widths, p._ddl_widths()
+        )
     return p, cur
 
 
@@ -152,10 +164,14 @@ class _Case(unittest.TestCase):
 
 class TestDdlWidths(unittest.TestCase):
     def test_every_varchar2_column_of_the_ddl_is_known(self):
-        declared = re.findall(r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", oracle_plugin.TABLE_DDL)
+        declared = re.findall(
+            r"(?im)^\s*(\w+)\s+VARCHAR2\((\d+)\)", oracle_plugin.TABLE_DDL
+        )
         self.assertEqual(DDL, {name.upper(): int(width) for name, width in declared})
         self.assertEqual(len(declared), 9)
-        self.assertEqual((DDL["MEMORY_ID"], DDL["ROLE"], DDL["SESSION_ID"]), (128, 64, 128))
+        self.assertEqual(
+            (DDL["MEMORY_ID"], DDL["ROLE"], DDL["SESSION_ID"]), (128, 64, 128)
+        )
 
 
 class TestDriftDetection(_Case):
@@ -167,7 +183,10 @@ class TestDriftDetection(_Case):
             p = _bootstrap(cur)
         lines = [r.getMessage() for r in logs.records if r.levelname == "WARNING"]
         self.assertEqual(len(lines), 2, lines)
-        by_column = {name: next(line for line in lines if f"{T}.{name} " in line) for name in ("MEMORY_ID", "ROLE")}
+        by_column = {
+            name: next(line for line in lines if f"{T}.{name} " in line)
+            for name in ("MEMORY_ID", "ROLE")
+        }
         self.assertRegex(by_column["MEMORY_ID"], r"holds 64 characters.*\b128\b")
         self.assertRegex(by_column["ROLE"], r"holds 32 characters.*\b64\b")
         self.assertNotIn("SESSION_ID", "\n".join(lines))
@@ -209,7 +228,9 @@ class TestDriftDetection(_Case):
         narrow = dict(_widths(), SCOPE_ID=100)
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
             _bootstrap(FakeCursor(widths=narrow), scope=ALICE)
-        self.assertRegex("\n".join(logs.output), rf"{T}\.SCOPE_ID holds 100 characters.*\b300\b")
+        self.assertRegex(
+            "\n".join(logs.output), rf"{T}\.SCOPE_ID holds 100 characters.*\b300\b"
+        )
         # Without a scope no statement names that column, so its width is no concern.
         with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             _bootstrap(FakeCursor(widths=narrow))
@@ -249,11 +270,16 @@ class TestWidthSources(_Case):
         joined = "\n".join(logs.output)
         self.assertIn(f"{T}.MEMORY_ID holds 64 characters", joined)
         self.assertIn(f"{T}.ROLE holds 32 characters", joined)
-        self.assertEqual(p._column_widths, {"MEMORY_ID": 64, "SESSION_ID": 128, "ROLE": 32})
+        self.assertEqual(
+            p._column_widths, {"MEMORY_ID": 64, "SESSION_ID": 128, "ROLE": 32}
+        )
         self.assertEqual(p._id_width(), 64)
 
     def test_unreadable_dictionary_falls_back_too(self):
-        cur = FakeCursor(description=self.DESCRIPTION, errors={"USER_TAB_COLUMNS": "ORA-00942: table or view does not exist"})
+        cur = FakeCursor(
+            description=self.DESCRIPTION,
+            errors={"USER_TAB_COLUMNS": "ORA-00942: table or view does not exist"},
+        )
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             p = _bootstrap(cur)
         self.assertEqual(p._column_widths["MEMORY_ID"], 64)
@@ -268,7 +294,15 @@ class TestWidthSources(_Case):
         self.assertEqual(p.health()["schema_warnings"], [])
 
     def test_rows_of_another_shape_are_ignored(self):
-        cur = FakeCursor(widths={"MEMORY_ID": None, "ROLE": "wide", "TARGET": True, "TURN_ID": 0, "AGENT_ID": 64.0})
+        cur = FakeCursor(
+            widths={
+                "MEMORY_ID": None,
+                "ROLE": "wide",
+                "TARGET": True,
+                "TURN_ID": 0,
+                "AGENT_ID": 64.0,
+            }
+        )
         p = _provider(cur)
         self.assertEqual(p._read_column_widths(cur), {"AGENT_ID": 64})
 
@@ -283,7 +317,9 @@ class TestWidthSources(_Case):
         second._bootstrap_schema("key", 1.0)
         self.assertEqual(second._column_widths, first._column_widths)
         self.assertEqual(second._id_width(), 64)
-        self.assertEqual(second.health()["schema_warnings"], first.health()["schema_warnings"])
+        self.assertEqual(
+            second.health()["schema_warnings"], first.health()["schema_warnings"]
+        )
         second._column_widths["MEMORY_ID"] = 128
         self.assertEqual(first._id_width(), 64)  # copies, not one shared dict
 
@@ -313,7 +349,9 @@ class TestCallerIdsFailEarly(_Case):
                     inserts = cur.inserts()
                     self.assertEqual(len(inserts), 1)
                     self.assertEqual(inserts[0][1][0], mid)
-                    self.assertEqual(cur.width_reads(), [])  # nothing re-read for an id that fits
+                    self.assertEqual(
+                        cur.width_reads(), []
+                    )  # nothing re-read for an id that fits
 
     def test_the_limit_follows_the_width_of_the_table(self):
         """Not a constant: the same id is refused at 64 and stored at 128, and
@@ -329,7 +367,9 @@ class TestCallerIdsFailEarly(_Case):
             with self.subTest(width=width):
                 p, cur = _started(width)
                 self.assertEqual(p._id_width(), width)
-                self.assertEqual(json.loads(_add(p, "y" * width))["memory_id"], "y" * width)
+                self.assertEqual(
+                    json.loads(_add(p, "y" * width))["memory_id"], "y" * width
+                )
                 if width < DDL["MEMORY_ID"]:
                     out = _add(p, "y" * (width + 1))
                     self.assertIn(f"at most {width} characters", out)
@@ -340,7 +380,9 @@ class TestCallerIdsFailEarly(_Case):
         self.assertEqual(p._id_width(), 128)
         self.assertEqual(json.loads(_add(p, "x" * 128))["memory_id"], "x" * 128)
         self.assertEqual(len(cur.inserts()), 1)
-        self.assertEqual(_add(p, "x" * 129), "error")  # the documented 1-128 rule, as before
+        self.assertEqual(
+            _add(p, "x" * 129), "error"
+        )  # the documented 1-128 rule, as before
 
     def test_a_wider_table_does_not_raise_the_documented_limit(self):
         p, cur = _started(256)
@@ -374,7 +416,9 @@ class TestScopedIds(_Case):
                 p, cur = _started(width, scope=ALICE)
                 out = _add(p, "h" * (width - PREFIX + 1))
                 self.assertEqual(out, "error")
-                self.assertIn(f"at most {width - PREFIX} characters in this session", out)
+                self.assertIn(
+                    f"at most {width - PREFIX} characters in this session", out
+                )
                 self.assertEqual(cur.inserts(), [])
 
     def test_narrow_table_error_names_the_column_and_the_prefix(self):
@@ -410,7 +454,9 @@ class TestWidenedSinceTheBootstrap(_Case):
 
     def test_failed_recheck_keeps_the_known_width(self):
         p, cur = _started(64, live=128)
-        cur.errors["USER_TAB_COLUMNS"] = "ORA-03113: end-of-file on communication channel"
+        cur.errors["USER_TAB_COLUMNS"] = (
+            "ORA-03113: end-of-file on communication channel"
+        )
         cur.table_description = None
         out = _add(p, "x" * 68)
         self.assertIn("at most 64 characters", out)
@@ -419,7 +465,9 @@ class TestWidenedSinceTheBootstrap(_Case):
 
     def test_recheck_without_a_pool_keeps_the_known_width(self):
         p, _ = _started(64, live=128)
-        p._pool.acquire.side_effect = RuntimeError("DPY-4005: timed out waiting for the connection pool")
+        p._pool.acquire.side_effect = RuntimeError(
+            "DPY-4005: timed out waiting for the connection pool"
+        )
         self.assertEqual(p._id_width(68), 64)
 
 
@@ -455,7 +503,12 @@ class TestEveryInsertIsChecked(_Case):
     def test_ids_that_fit_are_written(self):
         p, cur = _started(64)
         p._insert(memory_id="f" * 64, **self.ROW)
-        p._insert_many([dict(self.ROW, memory_id="g" * 64), dict(self.ROW, memory_id="chk_0123456789abcdef")])
+        p._insert_many(
+            [
+                dict(self.ROW, memory_id="g" * 64),
+                dict(self.ROW, memory_id="chk_0123456789abcdef"),
+            ]
+        )
         self.assertEqual(len(cur.inserts()), 2)
         self.assertEqual(cur.width_reads(), [])
 
@@ -466,7 +519,9 @@ class TestEveryInsertIsChecked(_Case):
         self.assertEqual(len(cur.inserts()), 1)
 
     def test_error_does_not_cost_a_healthy_pooled_session(self):
-        self.assertTrue(issubclass(oracle_plugin._IdTooLong, oracle_plugin._PolicyError))
+        self.assertTrue(
+            issubclass(oracle_plugin._IdTooLong, oracle_plugin._PolicyError)
+        )
         p, _ = _started(64)
         with self.assertRaises(oracle_plugin._IdTooLong):
             with p._acquire_checked() as conn:
@@ -476,8 +531,10 @@ class TestEveryInsertIsChecked(_Case):
     def test_background_row_is_reported_and_counted(self):
         p, cur = _started(64)
         item = dict(self.ROW, memory_id="b" * 70, metadata={"kind": "turn"})
-        with patch.object(oracle_plugin.time, "sleep"), \
-             self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
+        with (
+            patch.object(oracle_plugin.time, "sleep"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as logs,
+        ):
             p._write_item_with_retry(item)
         joined = "\n".join(logs.output)
         self.assertIn("holds 64", joined)

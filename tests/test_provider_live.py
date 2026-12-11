@@ -46,7 +46,9 @@ class TestProviderLive(unittest.TestCase):
             self.skipTest(_SKIP)
 
     def test_verify_provider_live(self):
-        self.assertEqual(verify_provider.main([]), 0, "tests/verify_provider.py reported a failure")
+        self.assertEqual(
+            verify_provider.main([]), 0, "tests/verify_provider.py reported a failure"
+        )
 
     def test_imported_assistant_message_is_found_by_search(self):
         """#20: an imported archive is stored under a role that search returns."""
@@ -55,27 +57,56 @@ class TestProviderLive(unittest.TestCase):
         marker = uuid.uuid4().hex[:12]
         session_id = f"verify-import-{marker}"
         answer = f"The harbor relay certificate {marker} expired on the first of March."
-        archive = [{
-            "name": f"Relay outage {marker}",
-            "summary": "Why the relay dropped connections",
-            "chat_messages": [
-                {"sender": "human", "text": "Why did the relay drop?", "created_at": "2026-01-02T10:00:00Z"},
-                {"sender": "assistant", "text": answer, "created_at": "2026-01-02T10:00:05Z"},
-            ],
-        }]
+        archive = [
+            {
+                "name": f"Relay outage {marker}",
+                "summary": "Why the relay dropped connections",
+                "chat_messages": [
+                    {
+                        "sender": "human",
+                        "text": "Why did the relay drop?",
+                        "created_at": "2026-01-02T10:00:00Z",
+                    },
+                    {
+                        "sender": "assistant",
+                        "text": answer,
+                        "created_at": "2026-01-02T10:00:05Z",
+                    },
+                ],
+            }
+        ]
         plugin = importer.common.load_plugin()
-        with patch.object(plugin, "get_secret", _env_secret), tempfile.TemporaryDirectory() as td:
+        with (
+            patch.object(plugin, "get_secret", _env_secret),
+            tempfile.TemporaryDirectory() as td,
+        ):
             path = Path(td) / "conversations.json"
             path.write_text(json.dumps(archive), encoding="utf-8")
             provider = plugin.OracleMemoryProvider()
             try:
-                self.assertEqual(importer.main([str(path), "--session-id", session_id]), 0)
+                self.assertEqual(
+                    importer.main([str(path), "--session-id", session_id]), 0
+                )
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
-                found = json.loads(provider.handle_tool_call(
-                    "oracle_search", {"query": answer, "mode": "vector", "top_k": 8, "session_id": session_id}))
+                found = json.loads(
+                    provider.handle_tool_call(
+                        "oracle_search",
+                        {
+                            "query": answer,
+                            "mode": "vector",
+                            "top_k": 8,
+                            "session_id": session_id,
+                        },
+                    )
+                )
                 rows = found.get("results") or []
-                hit = [r for r in rows if marker in (r.get("content") or "") and "expired" in (r.get("content") or "")]
+                hit = [
+                    r
+                    for r in rows
+                    if marker in (r.get("content") or "")
+                    and "expired" in (r.get("content") or "")
+                ]
                 self.assertTrue(hit, found)
                 self.assertEqual(hit[0]["role"], "chunk")
                 self.assertEqual(hit[0]["target"], "memory")
@@ -85,9 +116,15 @@ class TestProviderLive(unittest.TestCase):
                     provider.initialize(session_id)
                 if provider._pool is not None:
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
-                        cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"DELETE FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         conn.commit()
-                        cur.execute(f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         left = cur.fetchone()[0]
                     provider.shutdown()
                     self.assertEqual(left, 0)
@@ -106,7 +143,9 @@ class TestProviderLive(unittest.TestCase):
         # A unique term placed well past the cut, after enough filler to push
         # it there. The note must name the uncovered count exactly.
         filler = "the quick brown fox jumps over the lazy dog. "
-        text = (filler * (window // len(filler) + 3)) + f" The term longfact{marker} sits past the cut."
+        text = (
+            filler * (window // len(filler) + 3)
+        ) + f" The term longfact{marker} sits past the cut."
         text = text.strip()
         tail = f"longfact{marker}"
         self.assertGreater(len(text), window)
@@ -116,7 +155,9 @@ class TestProviderLive(unittest.TestCase):
             try:
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
-                added = json.loads(provider.handle_tool_call("oracle_add", {"content": text}))
+                added = json.loads(
+                    provider.handle_tool_call("oracle_add", {"content": text})
+                )
                 mid = added.get("memory_id")
                 self.assertTrue(mid, added)
                 note = added.get(plugin._EMBED_WINDOW_FIELD)
@@ -140,9 +181,16 @@ class TestProviderLive(unittest.TestCase):
                 deadline = time.monotonic() + _TEXT_INDEX_WAIT
                 hit = False
                 while time.monotonic() < deadline:
-                    sr = json.loads(provider.handle_tool_call(
-                        "oracle_search", {"query": tail, "mode": "text", "session_id": session_id}))
-                    if any(str(r.get("memory_id")) == str(mid) for r in sr.get("results") or []):
+                    sr = json.loads(
+                        provider.handle_tool_call(
+                            "oracle_search",
+                            {"query": tail, "mode": "text", "session_id": session_id},
+                        )
+                    )
+                    if any(
+                        str(r.get("memory_id")) == str(mid)
+                        for r in sr.get("results") or []
+                    ):
                         hit = True
                         break
                     time.sleep(0.5)
@@ -152,9 +200,15 @@ class TestProviderLive(unittest.TestCase):
                     provider.initialize(session_id)
                 if provider._pool is not None:
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
-                        cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"DELETE FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         conn.commit()
-                        cur.execute(f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         left = cur.fetchone()[0]
                     provider.shutdown()
                     self.assertEqual(left, 0)
@@ -204,7 +258,9 @@ class TestProviderLive(unittest.TestCase):
                 provider._tuning["approx_vector_search"] = approx
                 try:
                     raw = provider.handle_tool_call(
-                        "oracle_search", {"query": query, "mode": "vector", "top_k": 8, **filters})
+                        "oracle_search",
+                        {"query": query, "mode": "vector", "top_k": 8, **filters},
+                    )
                 finally:
                     provider._tuning["approx_vector_search"] = False
                 reply = json.loads(raw)
@@ -223,22 +279,36 @@ class TestProviderLive(unittest.TestCase):
                 off = run(False, **filters)
                 on = run(True, **filters)
                 self.assertEqual(sorted(on), sorted(off), f"filters={filters}")
-                self.assertTrue(expected <= set(on), f"a selected row is missing: {filters}")
+                self.assertTrue(
+                    expected <= set(on), f"a selected row is missing: {filters}"
+                )
 
             # With no filter the table may also hold rows of other sessions, so
             # compare the seeded rows both runs returned and the row count.
             off = run(False)
             on = run(True)
-            self.assertEqual(len(on), len(off), "the approximate fetch changed the row count")
-            self.assertEqual(sorted(set(on) & seeded_set), sorted(set(off) & seeded_set),
-                             "the approximate fetch returned different seeded rows")
+            self.assertEqual(
+                len(on), len(off), "the approximate fetch changed the row count"
+            )
+            self.assertEqual(
+                sorted(set(on) & seeded_set),
+                sorted(set(off) & seeded_set),
+                "the approximate fetch returned different seeded rows",
+            )
 
             # The hybrid statement carries the same approximate vector leg inside
             # its UNION ALL: it runs and is not refused by the database.
             provider._tuning["approx_vector_search"] = True
             try:
                 hybrid = provider.handle_tool_call(
-                    "oracle_search", {"query": query, "mode": "hybrid", "top_k": 8, "session_id": session_id})
+                    "oracle_search",
+                    {
+                        "query": query,
+                        "mode": "hybrid",
+                        "top_k": 8,
+                        "session_id": session_id,
+                    },
+                )
             finally:
                 provider._tuning["approx_vector_search"] = False
             self.assertTrue(hybrid.startswith("{"), hybrid)
@@ -249,7 +319,10 @@ class TestProviderLive(unittest.TestCase):
                     provider.initialize(session_id)
             if provider._pool is not None:
                 with provider._pool.acquire() as conn, conn.cursor() as cur:
-                    cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                    cur.execute(
+                        f"DELETE FROM {provider._table} WHERE session_id = :sid",
+                        {"sid": session_id},
+                    )  # nosec B608
                     conn.commit()
             provider.shutdown()
 
@@ -266,7 +339,9 @@ class TestProviderLive(unittest.TestCase):
         fact = f"The harbor relay {marker} was restarted on the first of March."
         settings = dict(os.environ, HERMES_ORACLE_CAPTURE="all")
         plugin = common.load_plugin()
-        with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+        with patch.object(
+            plugin, "get_secret", lambda key, default=None: settings.get(key, default)
+        ):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id)
@@ -274,8 +349,17 @@ class TestProviderLive(unittest.TestCase):
                 table = provider._table
 
                 provider.sync_turn(turn, f"The relay {marker} answers on both ports.")
-                provider.on_session_end([{"role": "user", "content": f"Notes about the harbor relay {marker} and its ports."}])
-                provider.on_skill_lifecycle(action="used", skill_name=f"relay-{marker}", session_id=session_id)
+                provider.on_session_end(
+                    [
+                        {
+                            "role": "user",
+                            "content": f"Notes about the harbor relay {marker} and its ports.",
+                        }
+                    ]
+                )
+                provider.on_skill_lifecycle(
+                    action="used", skill_name=f"relay-{marker}", session_id=session_id
+                )
 
                 def tool(name, **args):
                     raw = provider.handle_tool_call(name, args)
@@ -288,9 +372,16 @@ class TestProviderLive(unittest.TestCase):
                 self.assertTrue(added.get("memory_id"), added)
 
                 deadline = time.monotonic() + 60
-                while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
+                while (
+                    provider._write_queue.unfinished_tasks
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(0.2)
-                self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
+                self.assertEqual(
+                    provider._write_queue.unfinished_tasks,
+                    0,
+                    "background writes did not finish",
+                )
                 self.assertEqual(provider.health().get("write_failures"), 0)
 
                 by_design = common.unembedded_by_design_sql()
@@ -304,22 +395,36 @@ class TestProviderLive(unittest.TestCase):
                         f"FROM {table} WHERE session_id = :sid",
                         {"sid": session_id},
                     )
-                    stored = {str(mid).split("_")[0]: (has_vec, model) for mid, has_vec, model in cur.fetchall()}
+                    stored = {
+                        str(mid).split("_")[0]: (has_vec, model)
+                        for mid, has_vec, model in cur.fetchall()
+                    }
                     counts = {}
                     for name, cond in (
                         ("by design", by_design),
                         ("the rest", f"NOT {by_design}"),
                         ("for --mode nulls", left_for_nulls_mode),
                     ):
-                        cur.execute(f"SELECT COUNT(*) FROM {table} m WHERE m.session_id = :sid AND {cond}", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {table} m WHERE m.session_id = :sid AND {cond}",
+                            {"sid": session_id},
+                        )  # nosec B608
                         counts[name] = cur.fetchone()[0]
                     models, unembedded = audit_embeddings.model_distribution(cur, table)
                     unstamped = audit_embeddings.recent_unstamped(cur, table)
                 # One row per kind; only the fact stored with a tool call is embedded.
-                self.assertEqual(stored, {
-                    "turn": (0, None), "sess": (0, None), "skill": (0, None), "fact": (1, provider._onnx_model),
-                })
-                self.assertEqual(counts, {"by design": 3, "the rest": 1, "for --mode nulls": 0})
+                self.assertEqual(
+                    stored,
+                    {
+                        "turn": (0, None),
+                        "sess": (0, None),
+                        "skill": (0, None),
+                        "fact": (1, provider._onnx_model),
+                    },
+                )
+                self.assertEqual(
+                    counts, {"by design": 3, "the rest": 1, "for --mode nulls": 0}
+                )
                 # The audit's two statements run, and count these rows apart.
                 self.assertGreaterEqual(unembedded, 3)
                 self.assertGreaterEqual(dict(models).get(provider._onnx_model, 0), 1)
@@ -327,22 +432,46 @@ class TestProviderLive(unittest.TestCase):
                 self.assertIsInstance(unstamped, int)
 
                 got = tool("oracle_get", session_id=session_id)
-                self.assertEqual(sorted(str(r.get("memory_id")).split("_")[0] for r in got.get("results") or []),
-                                 ["fact", "sess", "skill", "turn"], got)
+                self.assertEqual(
+                    sorted(
+                        str(r.get("memory_id")).split("_")[0]
+                        for r in got.get("results") or []
+                    ),
+                    ["fact", "sess", "skill", "turn"],
+                    got,
+                )
                 for query in (turn, fact):
                     for mode in ("vector", "hybrid", "text"):
-                        found = tool("oracle_search", query=query, mode=mode, top_k=8, session_id=session_id)
+                        found = tool(
+                            "oracle_search",
+                            query=query,
+                            mode=mode,
+                            top_k=8,
+                            session_id=session_id,
+                        )
                         self.assertNotIn("error", found, mode)
-                        ids = [str(r.get("memory_id")) for r in found.get("results") or []]
-                        self.assertFalse([i for i in ids if i != added["memory_id"]], (mode, found))
-                        if query == fact and mode != "text":  # the text index syncs in the background
+                        ids = [
+                            str(r.get("memory_id")) for r in found.get("results") or []
+                        ]
+                        self.assertFalse(
+                            [i for i in ids if i != added["memory_id"]], (mode, found)
+                        )
+                        if (
+                            query == fact and mode != "text"
+                        ):  # the text index syncs in the background
                             self.assertIn(added["memory_id"], ids, (mode, found))
             finally:
                 if provider._pool is not None:
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
-                        cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"DELETE FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         conn.commit()
-                        cur.execute(f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {provider._table} WHERE session_id = :sid",
+                            {"sid": session_id},
+                        )  # nosec B608
                         left = cur.fetchone()[0]
                     provider.shutdown()
                     self.assertEqual(left, 0)
@@ -368,14 +497,30 @@ class TestProviderLive(unittest.TestCase):
         bare = f"relay{marker}"
         profile_id = f"{bare}-work"
         rows = {
-            "mirror": (f"md_{uuid.uuid4().hex[:16]}", "fact", {"kind": "builtin", "host": bare}),
+            "mirror": (
+                f"md_{uuid.uuid4().hex[:16]}",
+                "fact",
+                {"kind": "builtin", "host": bare},
+            ),
             "skill of the profile": (
-                f"skill:{profile_id}:relay-{marker}:c0", "skill",
-                {"kind": "skill_ingest", "skill_name": f"relay-{marker}", "host": profile_id}),
-            "tagged with the profile's id": (f"fact_{uuid.uuid4().hex[:16]}", "fact", {"kind": "tool", "host": profile_id}),
+                f"skill:{profile_id}:relay-{marker}:c0",
+                "skill",
+                {
+                    "kind": "skill_ingest",
+                    "skill_name": f"relay-{marker}",
+                    "host": profile_id,
+                },
+            ),
+            "tagged with the profile's id": (
+                f"fact_{uuid.uuid4().hex[:16]}",
+                "fact",
+                {"kind": "tool", "host": profile_id},
+            ),
             "skill of the default profile": (
-                f"skill:{bare}:relay-{marker}:c0", "skill",
-                {"kind": "skill_ingest", "skill_name": f"relay-{marker}", "host": bare}),
+                f"skill:{bare}:relay-{marker}:c0",
+                "skill",
+                {"kind": "skill_ingest", "skill_name": f"relay-{marker}", "host": bare},
+            ),
             "turn": (f"turn_{marker}", "turn", {"kind": "turn"}),
         }
         text = {name: f"The harbor relay {marker} keeps a {name} row." for name in rows}
@@ -392,11 +537,19 @@ class TestProviderLive(unittest.TestCase):
                 own_scan = provider._backfill_scan_thread
                 if own_scan is not None:
                     own_scan.join(60)
-                    self.assertFalse(own_scan.is_alive(), "the provider's start-up scan did not finish")
+                    self.assertFalse(
+                        own_scan.is_alive(),
+                        "the provider's start-up scan did not finish",
+                    )
                 for name, (memory_id, role, metadata) in rows.items():
                     provider._insert(
-                        memory_id=memory_id, session_id=session_id, role=role, content=text[name],
-                        target="memory", metadata=metadata, embed=False,
+                        memory_id=memory_id,
+                        session_id=session_id,
+                        role=role,
+                        content=text[name],
+                        target="memory",
+                        metadata=metadata,
+                        embed=False,
                     )
 
                 def embedded():
@@ -411,8 +564,14 @@ class TestProviderLive(unittest.TestCase):
                 def claimed_by(host_id, bare_host_id):
                     """The rows a scan with these ids claims; nothing is embedded."""
                     claimed = []
-                    with patch.object(provider, "_queue_embed_backfill", lambda mid, content: claimed.append((mid, content))):
-                        count = provider._requeue_null_embeddings(host_id=host_id, bare_host_id=bare_host_id)
+                    with patch.object(
+                        provider,
+                        "_queue_embed_backfill",
+                        lambda mid, content: claimed.append((mid, content)),
+                    ):
+                        count = provider._requeue_null_embeddings(
+                            host_id=host_id, bare_host_id=bare_host_id
+                        )
                     self.assertEqual(count, len(claimed))
                     return sorted(claimed)
 
@@ -421,19 +580,31 @@ class TestProviderLive(unittest.TestCase):
 
                 self.assertEqual(embedded(), dict.fromkeys(ids.values(), 0))
                 self.assertEqual(claimed_by(profile_id, bare), expected(*named))
-                self.assertEqual(claimed_by(bare, bare), expected("mirror", "skill of the default profile"))
+                self.assertEqual(
+                    claimed_by(bare, bare),
+                    expected("mirror", "skill of the default profile"),
+                )
 
                 # The named profile's scan with the backfill behind it.
-                self.assertEqual(provider._requeue_null_embeddings(host_id=profile_id, bare_host_id=bare), 3)
+                self.assertEqual(
+                    provider._requeue_null_embeddings(
+                        host_id=profile_id, bare_host_id=bare
+                    ),
+                    3,
+                )
                 worker = provider._embed_worker
                 if worker is not None:
                     worker.join(120)
                 self.assertFalse(provider._embed_pending, "the backfill did not finish")
-                self.assertEqual(embedded(), {ids[name]: int(name in named) for name in rows})
+                self.assertEqual(
+                    embedded(), {ids[name]: int(name in named) for name in rows}
+                )
                 # Nothing is left for the named profile to claim; the default
                 # profile's skill row still waits for its own profile.
                 self.assertEqual(claimed_by(profile_id, bare), [])
-                self.assertEqual(claimed_by(bare, bare), expected("skill of the default profile"))
+                self.assertEqual(
+                    claimed_by(bare, bare), expected("skill of the default profile")
+                )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
@@ -443,9 +614,15 @@ class TestProviderLive(unittest.TestCase):
     def _session_rows(self, provider, session_id, delete=False):
         with provider._pool.acquire() as conn, conn.cursor() as cur:
             if delete:
-                cur.execute(f"DELETE FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+                cur.execute(
+                    f"DELETE FROM {provider._table} WHERE session_id = :sid",
+                    {"sid": session_id},
+                )  # nosec B608
                 conn.commit()
-            cur.execute(f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid", {"sid": session_id})  # nosec B608
+            cur.execute(
+                f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid",
+                {"sid": session_id},
+            )  # nosec B608
             return sorted(str(r[0]) for r in cur.fetchall())
 
     def _legacy_row(self, provider, memory_id, metadata):
@@ -481,7 +658,14 @@ class TestProviderLive(unittest.TestCase):
             rows = cur.fetchall()
         self.assertEqual(len(rows), 1, (memory_id, rows))
         stored, content, host, metadata, has_vec, model = rows[0]
-        return str(stored), str(content), host, json.loads(str(metadata)), has_vec, model
+        return (
+            str(stored),
+            str(content),
+            host,
+            json.loads(str(metadata)),
+            has_vec,
+            model,
+        )
 
     @contextlib.contextmanager
     def _cooldown_update(self, provider, plugin):
@@ -503,12 +687,20 @@ class TestProviderLive(unittest.TestCase):
         scan = provider._backfill_scan_thread
         if scan is not None:  # a start-up scan of this provider is over first
             scan.join(60)
-            self.assertFalse(scan.is_alive(), "the provider's start-up scan did not finish")
+            self.assertFalse(
+                scan.is_alive(), "the provider's start-up scan did not finish"
+            )
         provider._onnx_failed_at = time.monotonic()
         self.assertTrue(provider._onnx_in_cooldown())
         try:
-            with patch.object(provider, "_queue_embed_backfill", lambda mid, text: queued.append((mid, text))), \
-                    patch.object(plugin.logger, "warning", record):
+            with (
+                patch.object(
+                    provider,
+                    "_queue_embed_backfill",
+                    lambda mid, text: queued.append((mid, text)),
+                ),
+                patch.object(plugin.logger, "warning", record),
+            ):
                 yield queued, said
         finally:
             provider._onnx_failed_at = None
@@ -517,7 +709,11 @@ class TestProviderLive(unittest.TestCase):
         """Whether the start-up scan of this host claims the row, run with the
         ids a start resolves for itself. Nothing is embedded."""
         claimed = []
-        with patch.object(provider, "_queue_embed_backfill", lambda mid, text: claimed.append(str(mid))):
+        with patch.object(
+            provider,
+            "_queue_embed_backfill",
+            lambda mid, text: claimed.append(str(mid)),
+        ):
             provider._requeue_null_embeddings()
         return stored_id in claimed
 
@@ -544,43 +740,80 @@ class TestProviderLive(unittest.TestCase):
             try:
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
-                added = json.loads(provider.handle_tool_call(
-                    "oracle_add", {"content": first, "tags": ["ops"]}))
+                added = json.loads(
+                    provider.handle_tool_call(
+                        "oracle_add", {"content": first, "tags": ["ops"]}
+                    )
+                )
                 mid = added.get("memory_id")
                 self.assertTrue(mid, added)
 
                 # The row of the report: a tool's fact with no host and no
                 # embedding, which no start claims.
-                self._legacy_row(provider, mid, json.dumps({"kind": "tool", "tags": ["ops"]}))
-                stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
-                self.assertEqual((content, host, has_vec, model), (first, None, 0, None))
-                self.assertFalse(self._claims(provider, stored), "a host-less row was claimed")
+                self._legacy_row(
+                    provider, mid, json.dumps({"kind": "tool", "tags": ["ops"]})
+                )
+                stored, content, host, metadata, has_vec, model = (
+                    self._null_embedding_row(provider, mid)
+                )
+                self.assertEqual(
+                    (content, host, has_vec, model), (first, None, 0, None)
+                )
+                self.assertFalse(
+                    self._claims(provider, stored), "a host-less row was claimed"
+                )
 
                 with self._cooldown_update(provider, plugin) as (queued, said):
-                    reply = json.loads(provider.handle_tool_call(
-                        "oracle_update", {"memory_id": mid, "content": second, "tags": ["ops", "relay"]}))
+                    reply = json.loads(
+                        provider.handle_tool_call(
+                            "oracle_update",
+                            {
+                                "memory_id": mid,
+                                "content": second,
+                                "tags": ["ops", "relay"],
+                            },
+                        )
+                    )
                 self.assertEqual(reply.get("result"), "updated", reply)
-                self.assertEqual([line for line in said if line.startswith("oracle_update: ")], [],
-                                 "the stamped statement did not go through")
+                self.assertEqual(
+                    [line for line in said if line.startswith("oracle_update: ")],
+                    [],
+                    "the stamped statement did not go through",
+                )
 
-                stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
+                stored, content, host, metadata, has_vec, model = (
+                    self._null_embedding_row(provider, mid)
+                )
                 # The new text, no embedding, and the id the scan's host
                 # condition reads -- beside the caller's tags and the kind the
                 # row already carried, which the stamp did not displace.
                 self.assertEqual(content, second)
                 self.assertEqual((has_vec, model), (0, None))
                 self.assertEqual(host, plugin.get_host_id())
-                self.assertEqual(metadata, {"kind": "tool", "host": plugin.get_host_id(), "tags": ["ops", "relay"]})
-                self.assertEqual(queued, [(i, second) for i in provider._lookup_ids(mid)])
+                self.assertEqual(
+                    metadata,
+                    {
+                        "kind": "tool",
+                        "host": plugin.get_host_id(),
+                        "tags": ["ops", "relay"],
+                    },
+                )
+                self.assertEqual(
+                    queued, [(i, second) for i in provider._lookup_ids(mid)]
+                )
                 # What the stamp is for: this host's next start claims it.
-                self.assertTrue(self._claims(provider, stored), "the stamped row was not claimed")
+                self.assertTrue(
+                    self._claims(provider, stored), "the stamped row was not claimed"
+                )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
                     provider.shutdown()
                     self.assertEqual(left, [])
 
-    def test_an_update_of_a_row_whose_metadata_is_not_an_object_leaves_it_host_less(self):
+    def test_an_update_of_a_row_whose_metadata_is_not_an_object_leaves_it_host_less(
+        self,
+    ):
         """#133 on a real database: the case the retry in
         store_without_embedding was written for, measured instead of guessed.
 
@@ -616,43 +849,67 @@ class TestProviderLive(unittest.TestCase):
                 self.assertIsNotNone(provider._pool, provider._init_error)
                 with provider._pool.acquire() as conn:
                     version = str(conn.version)
-                for shape, written in (("an array", ["ops", marker]), ("a scalar", f"relay-{marker}")):
+                for shape, written in (
+                    ("an array", ["ops", marker]),
+                    ("a scalar", f"relay-{marker}"),
+                ):
                     with self.subTest(metadata=shape):
                         first = f"The harbor relay {marker} keeps {shape} where its metadata belongs."
                         second = f"The harbor relay {marker} was given new text with {shape} in its metadata."
-                        added = json.loads(provider.handle_tool_call("oracle_add", {"content": first}))
+                        added = json.loads(
+                            provider.handle_tool_call("oracle_add", {"content": first})
+                        )
                         mid = added.get("memory_id")
                         self.assertTrue(mid, added)
                         self._legacy_row(provider, mid, json.dumps(written))
-                        self.assertEqual(self._null_embedding_row(provider, mid)[3], written)
+                        self.assertEqual(
+                            self._null_embedding_row(provider, mid)[3], written
+                        )
 
                         # No tags: the only operation the statement carries is
                         # the stamp, so what it does to this row is all this
                         # test sees.
                         with self._cooldown_update(provider, plugin) as (queued, said):
-                            reply = json.loads(provider.handle_tool_call(
-                                "oracle_update", {"memory_id": mid, "content": second}))
+                            reply = json.loads(
+                                provider.handle_tool_call(
+                                    "oracle_update",
+                                    {"memory_id": mid, "content": second},
+                                )
+                            )
 
-                        stored, content, host, metadata, has_vec, model = self._null_embedding_row(provider, mid)
+                        stored, content, host, metadata, has_vec, model = (
+                            self._null_embedding_row(provider, mid)
+                        )
                         # The content lands, and is handed to the backfill.
                         self.assertEqual(reply.get("result"), "updated", reply)
                         self.assertEqual(content, second)
                         self.assertEqual((has_vec, model), (0, None))
-                        self.assertEqual(queued, [(i, second) for i in provider._lookup_ids(mid)])
+                        self.assertEqual(
+                            queued, [(i, second) for i in provider._lookup_ids(mid)]
+                        )
                         # The stamp is not applied and the document is not
                         # rewritten: the row is left exactly as host-less as
                         # it was, and no start of this host claims it.
                         self.assertIsNone(host)
                         self.assertEqual(metadata, written)
-                        self.assertFalse(self._claims(provider, stored), "a host-less row was claimed")
+                        self.assertFalse(
+                            self._claims(provider, stored),
+                            "a host-less row was claimed",
+                        )
                         # Not an error: no statement failed, so the retry did
                         # not run and nothing was logged. A server that does
                         # refuse the stamp has to be seen, so it fails here.
-                        refusals = [line for line in said if line.startswith("oracle_update: ")]
+                        refusals = [
+                            line for line in said if line.startswith("oracle_update: ")
+                        ]
                         self.assertEqual(
-                            refusals, [],
-                            "the stamped statement was refused on this server; the retry stored the content")
-                        measured[shape] = "not refused (no ORA code), host not set, document unchanged"
+                            refusals,
+                            [],
+                            "the stamped statement was refused on this server; the retry stored the content",
+                        )
+                        measured[shape] = (
+                            "not refused (no ORA code), host not set, document unchanged"
+                        )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
@@ -663,7 +920,9 @@ class TestProviderLive(unittest.TestCase):
         # its assertion.
         warnings.warn(
             f"#133 live (Oracle {version}): the statement that stamps metadata.host over "
-            + "; ".join(f"{shape}: {found}" for shape, found in sorted(measured.items())),
+            + "; ".join(
+                f"{shape}: {found}" for shape, found in sorted(measured.items())
+            ),
             stacklevel=1,
         )
 
@@ -741,7 +1000,9 @@ class TestProviderLive(unittest.TestCase):
                         control = shape == "OBJECT"
                         first = f"The harbor relay {marker} keeps {name} where its metadata belongs."
                         second = f"The harbor relay {marker} was given new text with {name} in its metadata."
-                        added = json.loads(provider.handle_tool_call("oracle_add", {"content": first}))
+                        added = json.loads(
+                            provider.handle_tool_call("oracle_add", {"content": first})
+                        )
                         mid = added.get("memory_id")
                         self.assertTrue(mid, added)
                         self._legacy_row(provider, mid, json.dumps(written))
@@ -752,17 +1013,31 @@ class TestProviderLive(unittest.TestCase):
                         self.assertEqual(document, written)
 
                         tags_only = provider.handle_tool_call(
-                            "oracle_update", {"memory_id": mid, "tags": ["ops", "relay"]})
+                            "oracle_update",
+                            {"memory_id": mid, "tags": ["ops", "relay"]},
+                        )
                         with_content = provider.handle_tool_call(
-                            "oracle_update", {"memory_id": mid, "content": second, "tags": ["ops", "relay"]})
+                            "oracle_update",
+                            {
+                                "memory_id": mid,
+                                "content": second,
+                                "tags": ["ops", "relay"],
+                            },
+                        )
                         after_empty, after = self._metadata_document(provider, mid)
 
                         if control:
                             # The control: an object takes the tags, both
                             # calls say so, and the row carries them.
                             for reply in (tags_only, with_content):
-                                self.assertEqual(json.loads(reply).get("result"), "updated", reply)
-                                self.assertEqual(json.loads(reply).get("tags"), ["ops", "relay"], reply)
+                                self.assertEqual(
+                                    json.loads(reply).get("result"), "updated", reply
+                                )
+                                self.assertEqual(
+                                    json.loads(reply).get("tags"),
+                                    ["ops", "relay"],
+                                    reply,
+                                )
                             self.assertEqual(after.get("tags"), ["ops", "relay"])
                             measured[name] = "tags applied and reported"
                         else:
@@ -775,7 +1050,9 @@ class TestProviderLive(unittest.TestCase):
                             # The document is untouched: no tags, nothing
                             # replaced, the shape it had.
                             self.assertEqual(after, written)
-                            measured[name] = f"{shape}: not applied, not claimed, document unchanged"
+                            measured[name] = (
+                                f"{shape}: not applied, not claimed, document unchanged"
+                            )
                         self.assertFalse(after_empty)
                         # Content that was stored stays stored, refused claim
                         # or not: that is the half of the call that worked.
@@ -812,29 +1089,61 @@ class TestProviderLive(unittest.TestCase):
                 with provider._pool.acquire() as conn, conn.cursor() as cur:
                     cur.execute(plugin._COLUMN_WIDTH_SQL, [provider._table])
                     # Every column is listed; one that is not VARCHAR2 has no width (0).
-                    listed = {str(name): int(width) for name, width in cur.fetchall() if width}
-                    with patch.object(plugin, "_COLUMN_WIDTH_SQL", plugin._COLUMN_WIDTH_SQL + " AND 1 = 0"):
+                    listed = {
+                        str(name): int(width) for name, width in cur.fetchall() if width
+                    }
+                    with patch.object(
+                        plugin,
+                        "_COLUMN_WIDTH_SQL",
+                        plugin._COLUMN_WIDTH_SQL + " AND 1 = 0",
+                    ):
                         described = provider._read_column_widths(cur)
-                if listed:  # the table is this user's own: the dictionary was the source
+                if (
+                    listed
+                ):  # the table is this user's own: the dictionary was the source
                     self.assertEqual(widths, listed)
-                self.assertEqual({c: described.get(c) for c in declared}, {c: widths[c] for c in declared})
+                self.assertEqual(
+                    {c: described.get(c) for c in declared},
+                    {c: widths[c] for c in declared},
+                )
 
                 narrow = sorted(c for c, want in declared.items() if widths[c] < want)
                 reported = provider.health()["schema_warnings"]
-                self.assertEqual(sorted(c for c in declared if any(f".{c} holds " in w for w in reported)), narrow)
+                self.assertEqual(
+                    sorted(
+                        c
+                        for c in declared
+                        if any(f".{c} holds " in w for w in reported)
+                    ),
+                    narrow,
+                )
 
                 width = provider._id_width()
                 self.assertEqual(width, widths["MEMORY_ID"])
                 with self.assertRaises(plugin._IdTooLong) as refused:
-                    provider._insert(memory_id="w" * (width + 1), session_id=session_id, role="fact",
-                                     content=f"width probe {marker}", target="memory")
+                    provider._insert(
+                        memory_id="w" * (width + 1),
+                        session_id=session_id,
+                        role="fact",
+                        content=f"width probe {marker}",
+                        target="memory",
+                    )
                 self.assertIn(f"holds {width}", str(refused.exception))
                 self.assertEqual(self._session_rows(provider, session_id), [])
 
-                if width >= 68:  # the id of #77 is stored where the column has room for it
+                if (
+                    width >= 68
+                ):  # the id of #77 is stored where the column has room for it
                     mid = f"verify-widths-{marker}-".ljust(68, "x")
-                    added = json.loads(provider.handle_tool_call(
-                        "oracle_add", {"content": f"The harbor relay {marker} keeps a long id.", "memory_id": mid}))
+                    added = json.loads(
+                        provider.handle_tool_call(
+                            "oracle_add",
+                            {
+                                "content": f"The harbor relay {marker} keeps a long id.",
+                                "memory_id": mid,
+                            },
+                        )
+                    )
                     self.assertEqual(added.get("memory_id"), mid, added)
                     self.assertEqual(self._session_rows(provider, session_id), [mid])
             finally:
@@ -858,46 +1167,80 @@ class TestProviderLive(unittest.TestCase):
 
         dsn = os.environ.get("OCI_DB_DSN", "")
         if not prepare_database.is_local_dsn(dsn):
-            self.skipTest("creates and drops a scratch table: runs on a database of this machine only")
+            self.skipTest(
+                "creates and drops a scratch table: runs on a database of this machine only"
+            )
         marker = uuid.uuid4().hex[:12]
         session_id = f"verify-narrow-{marker}"
         table = f"HERMES_W77_{marker}".upper()
         plugin = common.load_plugin()
         ddl = plugin.TABLE_DDL.format(table_name=table)
-        narrow_ddl = ddl.replace("memory_id VARCHAR2(128)", "memory_id VARCHAR2(64)").replace(
-            "role VARCHAR2(64)", "role VARCHAR2(32)")
+        narrow_ddl = ddl.replace(
+            "memory_id VARCHAR2(128)", "memory_id VARCHAR2(64)"
+        ).replace("role VARCHAR2(64)", "role VARCHAR2(32)")
         self.assertIn("memory_id VARCHAR2(64) ", narrow_ddl)
         self.assertIn("role VARCHAR2(32),", narrow_ddl)
         settings = dict(os.environ, HERMES_ORACLE_TABLE=table)
-        admin = oracledb.connect(user=os.environ["OCI_DB_USER"], password=os.environ["OCI_DB_PASSWORD"], dsn=dsn)
+        admin = oracledb.connect(
+            user=os.environ["OCI_DB_USER"],
+            password=os.environ["OCI_DB_PASSWORD"],
+            dsn=dsn,
+        )
         provider, created = None, False
         try:
             with admin.cursor() as cur:
                 cur.execute(narrow_ddl)
             created = True
-            with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+            with patch.object(
+                plugin,
+                "get_secret",
+                lambda key, default=None: settings.get(key, default),
+            ):
                 provider = plugin.OracleMemoryProvider()
                 with self.assertLogs(plugin.logger, level="WARNING") as logs:
                     provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
                 self.assertEqual(provider._table.upper(), table)
-                self.assertEqual((provider._column_widths["MEMORY_ID"], provider._column_widths["ROLE"]), (64, 32))
+                self.assertEqual(
+                    (
+                        provider._column_widths["MEMORY_ID"],
+                        provider._column_widths["ROLE"],
+                    ),
+                    (64, 32),
+                )
                 self.assertEqual(provider._id_width(), 64)
                 for column, have, want in (("MEMORY_ID", 64, 128), ("ROLE", 32, 64)):
                     expected = f"column {table}.{column} holds {have} characters, narrower than the {want} "
-                    self.assertTrue(any(expected in line for line in logs.output), (column, logs.output))
-                    self.assertTrue(any(expected in w for w in provider.health()["schema_warnings"]), column)
+                    self.assertTrue(
+                        any(expected in line for line in logs.output),
+                        (column, logs.output),
+                    )
+                    self.assertTrue(
+                        any(
+                            expected in w for w in provider.health()["schema_warnings"]
+                        ),
+                        column,
+                    )
 
                 long_id = f"verify-narrow-{marker}-".ljust(68, "x")
-                refused = provider.handle_tool_call("oracle_add", {"content": f"Relay {marker}.", "memory_id": long_id})
+                refused = provider.handle_tool_call(
+                    "oracle_add", {"content": f"Relay {marker}.", "memory_id": long_id}
+                )
                 self.assertIn("memory_id must be at most 64 characters", refused)
                 self.assertIn(f"{table}.MEMORY_ID", refused)
                 self.assertNotIn("ORA-12899", refused)
                 self.assertEqual(self._session_rows(provider, session_id), [])
 
                 fits = long_id[:64]
-                added = json.loads(provider.handle_tool_call(
-                    "oracle_add", {"content": f"The harbor relay {marker} keeps a short id.", "memory_id": fits}))
+                added = json.loads(
+                    provider.handle_tool_call(
+                        "oracle_add",
+                        {
+                            "content": f"The harbor relay {marker} keeps a short id.",
+                            "memory_id": fits,
+                        },
+                    )
+                )
                 self.assertEqual(added.get("memory_id"), fits, added)
                 self.assertEqual(self._session_rows(provider, session_id), [fits])
                 with admin.cursor() as cur:  # the column is as narrow as it was created
@@ -914,7 +1257,9 @@ class TestProviderLive(unittest.TestCase):
     def _search_reply(self, provider, query, mode, session_id):
         """One oracle_search call as its JSON object; a tool error fails the test."""
         raw = provider.handle_tool_call(
-            "oracle_search", {"query": query, "mode": mode, "top_k": 8, "session_id": session_id})
+            "oracle_search",
+            {"query": query, "mode": mode, "top_k": 8, "session_id": session_id},
+        )
         try:
             return json.loads(raw)
         except ValueError:
@@ -952,28 +1297,46 @@ class TestProviderLive(unittest.TestCase):
         settings = dict(os.environ, HERMES_ORACLE_ONNX_MODEL=model)
         plugin = common.load_plugin()
         with patch.object(plugin, "get_secret", _env_secret):
-            writer, reader = plugin.OracleMemoryProvider(), plugin.OracleMemoryProvider()
+            writer, reader = (
+                plugin.OracleMemoryProvider(),
+                plugin.OracleMemoryProvider(),
+            )
             try:
                 writer.initialize(session_id)
                 self.assertIsNotNone(writer._pool, writer._init_error)
-                added = json.loads(writer.handle_tool_call(
-                    "oracle_add", {"content": f"The harbor relay {marker} answers on both ports."}))
+                added = json.loads(
+                    writer.handle_tool_call(
+                        "oracle_add",
+                        {
+                            "content": f"The harbor relay {marker} answers on both ports."
+                        },
+                    )
+                )
                 memory_id = added.get("memory_id")
                 self.assertTrue(memory_id, added)
 
                 deadline = time.monotonic() + _TEXT_INDEX_WAIT
                 while True:  # the text index syncs in the background
-                    indexed = memory_id in self._reply_ids(self._search_reply(writer, marker, "text", session_id))
+                    indexed = memory_id in self._reply_ids(
+                        self._search_reply(writer, marker, "text", session_id)
+                    )
                     if indexed or time.monotonic() >= deadline:
                         break
                     time.sleep(0.5)
-                self.assertTrue(indexed, f"the text index did not show the row within {_TEXT_INDEX_WAIT:.0f}s")
+                self.assertTrue(
+                    indexed,
+                    f"the text index did not show the row within {_TEXT_INDEX_WAIT:.0f}s",
+                )
                 # The same request with the model in place: both legs run, no flag.
                 healthy = self._search_reply(writer, query, "hybrid", session_id)
                 self.assertEqual(self._reply_ids(healthy), [memory_id], healthy)
                 self.assertNotIn("degraded", healthy)
 
-                with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+                with patch.object(
+                    plugin,
+                    "get_secret",
+                    lambda key, default=None: settings.get(key, default),
+                ):
                     reader.initialize(session_id)
                 self.assertIsNotNone(reader._pool, reader._init_error)
                 self.assertEqual(reader._onnx_model, model)
@@ -988,7 +1351,11 @@ class TestProviderLive(unittest.TestCase):
                 drop = pool.drop
 
                 def recording_fetch(cur, sql, binds, max_rows=None):
-                    entry = {"cursor": cur, "sql": sql, "embeds": "VECTOR_EMBEDDING(" in sql}
+                    entry = {
+                        "cursor": cur,
+                        "sql": sql,
+                        "embeds": "VECTOR_EMBEDDING(" in sql,
+                    }
                     sent.append(entry)
                     try:
                         rows = fetch_rows(cur, sql, binds, max_rows=max_rows)
@@ -1002,10 +1369,18 @@ class TestProviderLive(unittest.TestCase):
                     drops.append(conn)
                     return drop(conn, *args, **kwargs)
 
-                with patch.object(reader, "_fetch_rows", recording_fetch), patch.object(pool, "drop", recording_drop):
+                with (
+                    patch.object(reader, "_fetch_rows", recording_fetch),
+                    patch.object(pool, "drop", recording_drop),
+                ):
                     yield types.SimpleNamespace(
-                        reader=reader, session_id=session_id, memory_id=memory_id, query=query, model=model,
-                        sent=sent, drops=drops,
+                        reader=reader,
+                        session_id=session_id,
+                        memory_id=memory_id,
+                        query=query,
+                        model=model,
+                        sent=sent,
+                        drops=drops,
                     )
             finally:
                 if reader._pool is not None:
@@ -1023,19 +1398,30 @@ class TestProviderLive(unittest.TestCase):
         dropped, and the cooldown starts. The row is stored by a second,
         correctly configured provider (see _row_behind_a_missing_model)."""
         with self._row_behind_a_missing_model() as scene:
-            reply = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
+            reply = self._search_reply(
+                scene.reader, scene.query, "hybrid", scene.session_id
+            )
             self.assertEqual(self._reply_ids(reply), [scene.memory_id], reply)
             self.assertEqual(reply.get("count"), 1, reply)
             self.assertEqual(
                 reply.get("degraded"),
-                {"not_run": "vector", "reason": "embedding_error", "code": "ORA-40284", "answered_by": "text"},
+                {
+                    "not_run": "vector",
+                    "reason": "embedding_error",
+                    "code": "ORA-40284",
+                    "answered_by": "text",
+                },
                 reply,
             )
-            outcomes = [(e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent]
+            outcomes = [
+                (e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent
+            ]
             self.assertEqual(len(scene.sent), 2, outcomes)
             fused, text = scene.sent
             # The fused statement: both legs, refused by the server.
-            self.assertIn(f"VECTOR_EMBEDDING({scene.model} USING :qv AS DATA)", fused["sql"])
+            self.assertIn(
+                f"VECTOR_EMBEDDING({scene.model} USING :qv AS DATA)", fused["sql"]
+            )
             self.assertIn("CONTAINS(content, :q, 1) > 0", fused["sql"])
             self.assertIn("ORA-40284", fused.get("error", ""), outcomes)
             # The text leg alone, on the cursor the refusal came back on.
@@ -1053,16 +1439,30 @@ class TestProviderLive(unittest.TestCase):
         The row is stored by a second, correctly configured provider (see
         _row_behind_a_missing_model)."""
         with self._row_behind_a_missing_model() as scene:
-            refused = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
-            self.assertEqual((refused.get("degraded") or {}).get("reason"), "embedding_error", refused)
+            refused = self._search_reply(
+                scene.reader, scene.query, "hybrid", scene.session_id
+            )
+            self.assertEqual(
+                (refused.get("degraded") or {}).get("reason"),
+                "embedding_error",
+                refused,
+            )
             self.assertTrue(scene.reader._onnx_in_cooldown())
             del scene.sent[:]
 
-            reply = self._search_reply(scene.reader, scene.query, "hybrid", scene.session_id)
+            reply = self._search_reply(
+                scene.reader, scene.query, "hybrid", scene.session_id
+            )
             self.assertEqual(self._reply_ids(reply), [scene.memory_id], reply)
             self.assertEqual(reply.get("count"), 1, reply)
-            self.assertEqual(reply.get("degraded"), {"not_run": "vector", "reason": "cooldown", "answered_by": "text"}, reply)
-            outcomes = [(e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent]
+            self.assertEqual(
+                reply.get("degraded"),
+                {"not_run": "vector", "reason": "cooldown", "answered_by": "text"},
+                reply,
+            )
+            outcomes = [
+                (e["embeds"], e.get("error", e.get("rows"))) for e in scene.sent
+            ]
             self.assertEqual(outcomes, [(False, 1)])
             self.assertIn("CONTAINS(content, :q, 1) > 0", scene.sent[0]["sql"])
             self.assertEqual(scene.drops, [])
@@ -1094,36 +1494,58 @@ class TestProviderLive(unittest.TestCase):
                     """The session's rows once the writer has finished its
                     queue: text -> (id prefix, role, target, has embedding)."""
                     deadline = time.monotonic() + 60
-                    while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
+                    while (
+                        provider._write_queue.unfinished_tasks
+                        and time.monotonic() < deadline
+                    ):
                         time.sleep(0.1)
-                    self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
+                    self.assertEqual(
+                        provider._write_queue.unfinished_tasks,
+                        0,
+                        "background writes did not finish",
+                    )
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
                         cur.execute(
                             f"SELECT content_txt, memory_id, role, target, CASE WHEN embedding IS NULL THEN 0 ELSE 1 END "  # nosec B608
                             f"FROM {provider._table} WHERE session_id = :sid",
                             {"sid": session_id},
                         )
-                        return {str(text): (str(mid)[:3], role, target, has_vec) for text, mid, role, target, has_vec in cur.fetchall()}
+                        return {
+                            str(text): (str(mid)[:3], role, target, has_vec)
+                            for text, mid, role, target, has_vec in cur.fetchall()
+                        }
 
                 row = ("md_", "fact", "memory", 1)
-                provider.on_memory_write("add", "memory", first, {"tool_name": "memory"})
+                provider.on_memory_write(
+                    "add", "memory", first, {"tool_name": "memory"}
+                )
                 self.assertEqual(mirrored(), {first: row})
 
                 # Queued one behind the other, with no wait in between.
                 provider.on_memory_write("add", "memory", brief)
-                provider.on_memory_write("remove", "memory", "", {"previous_content": brief})
+                provider.on_memory_write(
+                    "remove", "memory", "", {"previous_content": brief}
+                )
                 self.assertEqual(mirrored(), {first: row})
 
-                provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                provider.on_memory_write(
+                    "replace", "memory", second, {"previous_content": first}
+                )
                 self.assertEqual(mirrored(), {second: row})
 
-                provider.on_memory_write("remove", "memory", "", {"previous_content": second})
+                provider.on_memory_write(
+                    "remove", "memory", "", {"previous_content": second}
+                )
                 self.assertEqual(mirrored(), {})
 
                 health = provider.health()
                 self.assertEqual(health.get("write_failures"), 0)
-                self.assertEqual(health.get("write_drops"), {"background": 0, "lifecycle": 0})
-                reply = json.loads(provider.handle_tool_call("oracle_get", {"session_id": session_id}))
+                self.assertEqual(
+                    health.get("write_drops"), {"background": 0, "lifecycle": 0}
+                )
+                reply = json.loads(
+                    provider.handle_tool_call("oracle_get", {"session_id": session_id})
+                )
                 self.assertNotIn("write_loss", reply)
             finally:
                 if provider._pool is not None:
@@ -1131,7 +1553,9 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
-    def test_a_replace_whose_delete_fails_leaves_the_previous_mirror_as_the_only_row(self):
+    def test_a_replace_whose_delete_fails_leaves_the_previous_mirror_as_the_only_row(
+        self,
+    ):
         """#87 on a real database: the INSERT and the DELETE of a replace are
         one transaction. A replace whose DELETE fails on every attempt of the
         retry ladder ends with exactly one mirror row for the entry, the
@@ -1153,8 +1577,10 @@ class TestProviderLive(unittest.TestCase):
         # connection of a failed attempt is released to the pool, not dropped.
         refused = "ORA-00060: deadlock detected while waiting for resource (raised by this test)"
         plugin = common.load_plugin()
-        with patch.object(plugin, "get_secret", _env_secret), \
-                patch.object(plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.05):
+        with (
+            patch.object(plugin, "get_secret", _env_secret),
+            patch.object(plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.05),
+        ):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id)
@@ -1184,23 +1610,47 @@ class TestProviderLive(unittest.TestCase):
                 self.assertEqual(mirrored(), [first])
 
                 for failing, failures in ((never_sent, 1), (answer_lost, 2)):
-                    with patch.object(provider, "_delete_memory_mirror", side_effect=failing) as attempts, \
-                            self.assertLogs(plugin.logger, level="WARNING") as cm:
-                        provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                    with (
+                        patch.object(
+                            provider, "_delete_memory_mirror", side_effect=failing
+                        ) as attempts,
+                        self.assertLogs(plugin.logger, level="WARNING") as cm,
+                    ):
+                        provider.on_memory_write(
+                            "replace", "memory", second, {"previous_content": first}
+                        )
                         rows = mirrored()
                     self.assertEqual(rows, [first], failing.__name__)
-                    self.assertEqual(attempts.call_count, plugin._BG_INSERT_ATTEMPTS, failing.__name__)
-                    reports = [r.getMessage() for r in cm.records if "oracle memory mirror failed" in r.getMessage()]
+                    self.assertEqual(
+                        attempts.call_count,
+                        plugin._BG_INSERT_ATTEMPTS,
+                        failing.__name__,
+                    )
+                    reports = [
+                        r.getMessage()
+                        for r in cm.records
+                        if "oracle memory mirror failed" in r.getMessage()
+                    ]
                     self.assertEqual(len(reports), 1, reports)
-                    self.assertIn("action=replace step=delete target=memory", reports[0])
-                    self.assertEqual(provider.health().get("write_failures"), failures, failing.__name__)
+                    self.assertIn(
+                        "action=replace step=delete target=memory", reports[0]
+                    )
+                    self.assertEqual(
+                        provider.health().get("write_failures"),
+                        failures,
+                        failing.__name__,
+                    )
                 self.assertEqual(deleted, [1] * plugin._BG_INSERT_ATTEMPTS)
 
-                provider.on_memory_write("replace", "memory", second, {"previous_content": first})
+                provider.on_memory_write(
+                    "replace", "memory", second, {"previous_content": first}
+                )
                 self.assertEqual(mirrored(), [second])
                 health = provider.health()
                 self.assertEqual(health.get("write_failures"), 2)
-                self.assertEqual(health.get("write_drops"), {"background": 0, "lifecycle": 0})
+                self.assertEqual(
+                    health.get("write_drops"), {"background": 0, "lifecycle": 0}
+                )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
@@ -1213,8 +1663,14 @@ class TestProviderLive(unittest.TestCase):
         deadline = time.monotonic() + 120
         while provider._write_queue.unfinished_tasks and time.monotonic() < deadline:
             time.sleep(0.1)
-        self.assertEqual(provider._write_queue.unfinished_tasks, 0, "background writes did not finish")
-        self.assertTrue(provider._backlog_idle.wait(120), "the replay of kept rows did not finish")
+        self.assertEqual(
+            provider._write_queue.unfinished_tasks,
+            0,
+            "background writes did not finish",
+        )
+        self.assertTrue(
+            provider._backlog_idle.wait(120), "the replay of kept rows did not finish"
+        )
 
     def _keeper(self, plugin, provider, home, agent):
         """A provider of the same profile and scope whose start-up found no
@@ -1254,10 +1710,15 @@ class TestProviderLive(unittest.TestCase):
         text = f"USER: when is the harbor relay {marker} restarted?\nASSISTANT: On Mondays."
         age = 2 * 86400.0
         plugin = common.load_plugin()
-        with patch.object(plugin, "get_secret", _env_secret), tempfile.TemporaryDirectory() as home:
+        with (
+            patch.object(plugin, "get_secret", _env_secret),
+            tempfile.TemporaryDirectory() as home,
+        ):
             provider = plugin.OracleMemoryProvider()
             try:
-                provider.initialize(replay_session, hermes_home=home, agent_identity=f"now-{marker}")
+                provider.initialize(
+                    replay_session, hermes_home=home, agent_identity=f"now-{marker}"
+                )
                 self.assertIsNotNone(provider._pool, provider._init_error)
                 store = plugin._WriteBacklog(plugin._backlog_file(Path(home)))
                 self.assertFalse(store.exists())
@@ -1265,10 +1726,18 @@ class TestProviderLive(unittest.TestCase):
                 keeper = self._keeper(plugin, provider, home, f"then-{marker}")
                 with self.assertLogs(plugin.logger, level="WARNING") as logs:
                     keeper._queue_background_insert(
-                        memory_id=memory_id, session_id=session_id, role="turn", content=text, target="memory",
-                        metadata={"kind": "turn", "marker": marker}, embed=False,
+                        memory_id=memory_id,
+                        session_id=session_id,
+                        role="turn",
+                        content=text,
+                        target="memory",
+                        metadata={"kind": "turn", "marker": marker},
+                        embed=False,
                     )
-                self.assertTrue(logs.records[0].getMessage().endswith(" kept=yes"), logs.records[0].getMessage())
+                self.assertTrue(
+                    logs.records[0].getMessage().endswith(" kept=yes"),
+                    logs.records[0].getMessage(),
+                )
                 raw = sqlite3.connect(str(store.path))
                 raw.execute("UPDATE backlog SET captured_at = captured_at - ?", (age,))
                 raw.commit()
@@ -1276,19 +1745,40 @@ class TestProviderLive(unittest.TestCase):
                 self.assertEqual(self._stored(provider, memory_id), [])
 
                 # A session of the profile starts: the writer finds the store.
-                provider.initialize(replay_session, hermes_home=home, agent_identity=f"now-{marker}")
+                provider.initialize(
+                    replay_session, hermes_home=home, agent_identity=f"now-{marker}"
+                )
                 self._settle_writer(provider)
                 rows = self._stored(provider, memory_id)
                 self.assertEqual(len(rows), 1)
-                session, agent, role, target, content, kept_marker, has_vec, created_at, db_now = rows[0]
-                self.assertEqual((session, agent, role, target, str(content), kept_marker, has_vec),
-                                 (session_id, f"then-{marker}", "turn", "memory", text, marker, 0))
+                (
+                    session,
+                    agent,
+                    role,
+                    target,
+                    content,
+                    kept_marker,
+                    has_vec,
+                    created_at,
+                    db_now,
+                ) = rows[0]
+                self.assertEqual(
+                    (session, agent, role, target, str(content), kept_marker, has_vec),
+                    (session_id, f"then-{marker}", "turn", "memory", text, marker, 0),
+                )
                 stored_age = (db_now - created_at).total_seconds()
                 self.assertGreater(stored_age, age - 300)
                 self.assertLess(stored_age, age + 900)
                 self.assertEqual(store.listing(), [])
                 backlog = provider.health()["write_backlog"]
-                self.assertEqual((backlog["written_again"], backlog["already_stored"], backlog["waiting"]), (1, 0, 0))
+                self.assertEqual(
+                    (
+                        backlog["written_again"],
+                        backlog["already_stored"],
+                        backlog["waiting"],
+                    ),
+                    (1, 0, 0),
+                )
 
                 # Nothing is left to replay: a second pass stores nothing.
                 provider._wake_backlog_replay()
@@ -1302,7 +1792,9 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
                     self.assertEqual(left, [])
 
-    def test_a_replay_of_a_row_already_stored_counts_as_done_and_stores_nothing_twice(self):
+    def test_a_replay_of_a_row_already_stored_counts_as_done_and_stores_nothing_twice(
+        self,
+    ):
         """#63 on a real database: a kept row whose memory_id the table holds
         already is recognised from the server's own answer to the insert (the
         unique-key error, then one look by id). It counts as done and leaves
@@ -1317,20 +1809,35 @@ class TestProviderLive(unittest.TestCase):
         stored_text = f"The harbor relay {marker} was stored before the crash."
         kept_text = f"The harbor relay {marker} is the copy kept in the store."
         plugin = common.load_plugin()
-        with patch.object(plugin, "get_secret", _env_secret), tempfile.TemporaryDirectory() as home:
+        with (
+            patch.object(plugin, "get_secret", _env_secret),
+            tempfile.TemporaryDirectory() as home,
+        ):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id, hermes_home=home)
                 self.assertIsNotNone(provider._pool, provider._init_error)
                 # The insert went in, and the row stayed in the store all the
                 # same: a crash between the commit and the removal.
-                provider._insert(memory_id=memory_id, session_id=session_id, role="turn", content=stored_text,
-                                 target="memory", metadata={"kind": "turn", "marker": marker}, embed=False)
+                provider._insert(
+                    memory_id=memory_id,
+                    session_id=session_id,
+                    role="turn",
+                    content=stored_text,
+                    target="memory",
+                    metadata={"kind": "turn", "marker": marker},
+                    embed=False,
+                )
                 keeper = self._keeper(plugin, provider, home, "hermes")
                 with self.assertLogs(plugin.logger, level="WARNING"):
                     keeper._queue_background_insert(
-                        memory_id=memory_id, session_id=session_id, role="turn", content=kept_text,
-                        target="memory", metadata={"kind": "turn", "marker": marker}, embed=False,
+                        memory_id=memory_id,
+                        session_id=session_id,
+                        role="turn",
+                        content=kept_text,
+                        target="memory",
+                        metadata={"kind": "turn", "marker": marker},
+                        embed=False,
                     )
                 store = plugin._WriteBacklog(plugin._backlog_file(Path(home)))
                 self.assertEqual([r["memory_id"] for r in store.listing()], [memory_id])
@@ -1342,7 +1849,14 @@ class TestProviderLive(unittest.TestCase):
                 self.assertEqual(self._session_rows(provider, session_id), [memory_id])
                 self.assertEqual(store.listing(), [])
                 backlog = provider.health()["write_backlog"]
-                self.assertEqual((backlog["written_again"], backlog["already_stored"], backlog["parked"]), (0, 1, 0))
+                self.assertEqual(
+                    (
+                        backlog["written_again"],
+                        backlog["already_stored"],
+                        backlog["parked"],
+                    ),
+                    (0, 1, 0),
+                )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
@@ -1371,38 +1885,61 @@ class TestProviderLive(unittest.TestCase):
         own_dir = root / "profiles" / profile / "skills"
         sibling_dir = root / "profiles" / f"{profile}2" / "skills"
         default_dir = root / "skills"
-        plans = [{"profile": profile, "old_host": host, "new_host": own, "roots": [own_dir]}]
+        plans = [
+            {"profile": profile, "old_host": host, "new_host": own, "roots": [own_dir]}
+        ]
 
         def name(what):
             return f"{what}{marker}"
 
         def copy(host_id, what, where, chunks, total):
             path = str(where / name(what) / "SKILL.md")
-            return [(f"skill:{host_id}:{name(what)}:c{i}", host_id, name(what), path, total) for i in chunks]
+            return [
+                (f"skill:{host_id}:{name(what)}:c{i}", host_id, name(what), path, total)
+                for i in chunks
+            ]
 
         def ids(host_id, what, chunks):
             return [f"skill:{host_id}:{name(what)}:c{i}" for i in chunks]
 
         written = (
             # whole: under both ids, the bare-id copy has one chunk more -> the bare-id copy goes
-            copy(own, "whole", own_dir, [0, 1], 2) + copy(host, "whole", own_dir, [0, 1, 2], 3)
+            copy(own, "whole", own_dir, [0, 1], 2)
+            + copy(host, "whole", own_dir, [0, 1, 2], 3)
             # moved: only under the bare id -> moves
             + copy(host, "moved", own_dir, [0, 1], 2)
             # dflt: the default profile's own skill of a name the profile has too -> stays
-            + copy(own, "dflt", own_dir, [0], 1) + copy(host, "dflt", default_dir, [0], 1)
+            + copy(own, "dflt", own_dir, [0], 1)
+            + copy(host, "dflt", default_dir, [0], 1)
             # meta: the profile's copy is one meta row, the bare-id copy a document -> stays
-            + copy(own, "meta", own_dir, [0], None) + copy(host, "meta", own_dir, [0, 1], 2)
+            + copy(own, "meta", own_dir, [0], None)
+            + copy(host, "meta", own_dir, [0, 1], 2)
             # part: the profile's copy declares two chunks and holds one -> stays
-            + copy(own, "part", own_dir, [0], 2) + copy(host, "part", own_dir, [0, 1], 2)
+            + copy(own, "part", own_dir, [0], 2)
+            + copy(host, "part", own_dir, [0, 1], 2)
             # sib: a sibling profile whose name starts with this one's -> stays
-            + copy(sibling, "sib", sibling_dir, [0], 1) + copy(host, "sib", sibling_dir, [0], 1)
+            + copy(sibling, "sib", sibling_dir, [0], 1)
+            + copy(host, "sib", sibling_dir, [0], 1)
         )
         all_ids = sorted(r[0] for r in written)
         dropped = ids(host, "whole", [0, 1, 2])
-        after = sorted((set(all_ids) - set(dropped) - set(ids(host, "moved", [0, 1]))) | set(ids(own, "moved", [0, 1])))
+        after = sorted(
+            (set(all_ids) - set(dropped) - set(ids(host, "moved", [0, 1])))
+            | set(ids(own, "moved", [0, 1]))
+        )
         not_dropped = [
-            {"profile": profile, "skill": name("meta"), "reason": "target_meta_only", "rows": 2},
-            {"profile": profile, "skill": name("part"), "reason": "target_incomplete", "rows": 2},
+            {
+                "profile": profile,
+                "skill": name("meta"),
+                "reason": "target_meta_only",
+                "rows": 2,
+            },
+            {
+                "profile": profile,
+                "skill": name("part"),
+                "reason": "target_incomplete",
+                "rows": 2,
+            },
         ]
 
         plugin = common.load_plugin()
@@ -1421,7 +1958,9 @@ class TestProviderLive(unittest.TestCase):
                             "WHERE session_id = :sid",
                             {"sid": session_id},
                         )
-                        return {str(mid): (ref, tag) for mid, ref, tag in cur.fetchall()}
+                        return {
+                            str(mid): (ref, tag) for mid, ref, tag in cur.fetchall()
+                        }
 
                 with provider._pool.acquire() as conn:
                     with conn.cursor() as cur:
@@ -1431,12 +1970,24 @@ class TestProviderLive(unittest.TestCase):
                             "VALUES (:mid, :sid, :agent, 'skill', :text, SYSTIMESTAMP, 'memory', :meta, :txt, :ref)",
                             [
                                 {
-                                    "mid": mid, "sid": session_id, "agent": host_id,
+                                    "mid": mid,
+                                    "sid": session_id,
+                                    "agent": host_id,
                                     "text": f"[skill_ingest] [skill:{skill}] {skill} {marker}",
                                     "txt": f"[skill_ingest] [skill:{skill}] {skill} {marker}",
-                                    "meta": json.dumps({"kind": "skill_ingest", "skill_name": skill, "path": path,
-                                                        "host": host_id,
-                                                        **({} if total is None else {"total_chunks": total})}),
+                                    "meta": json.dumps(
+                                        {
+                                            "kind": "skill_ingest",
+                                            "skill_name": skill,
+                                            "path": path,
+                                            "host": host_id,
+                                            **(
+                                                {}
+                                                if total is None
+                                                else {"total_chunks": total}
+                                            ),
+                                        }
+                                    ),
                                     "ref": f"skill:{host_id}:{skill}",
                                 }
                                 for mid, host_id, skill, path, total in written
@@ -1447,51 +1998,79 @@ class TestProviderLive(unittest.TestCase):
 
                     # Without the flag: the collisions are listed with a hint, nothing is written.
                     plain = ss.relabel_profile_rows(conn, table, plans, dry_run=True)
-                    self.assertEqual(sorted(c["memory_id"] for c in plain["collisions"]),
-                                     sorted(ids(host, "whole", [0, 1]) + ids(host, "meta", [0]) + ids(host, "part", [0])))
+                    self.assertEqual(
+                        sorted(c["memory_id"] for c in plain["collisions"]),
+                        sorted(
+                            ids(host, "whole", [0, 1])
+                            + ids(host, "meta", [0])
+                            + ids(host, "part", [0])
+                        ),
+                    )
                     self.assertIn("--drop-superseded", plain["hint"])
 
                     # Dry run with the flag: the plan, and still nothing written.
-                    dry = ss.relabel_profile_rows(conn, table, plans, dry_run=True, drop_superseded=True)
+                    dry = ss.relabel_profile_rows(
+                        conn, table, plans, dry_run=True, drop_superseded=True
+                    )
                     self.assertEqual(sorted(dry["dropped"]), dropped)
                     self.assertEqual(dry["moved_rows"], 2)
                     self.assertEqual(dry["not_dropped"], not_dropped)
                     conn.rollback()
                     self.assertEqual(sorted(stored(conn)), all_ids)
 
-                    done = ss.relabel_profile_rows(conn, table, plans, dry_run=False, drop_superseded=True)
+                    done = ss.relabel_profile_rows(
+                        conn, table, plans, dry_run=False, drop_superseded=True
+                    )
                     self.assertEqual(sorted(done["dropped"]), dropped)
                     self.assertEqual(done["dropped_rows"], 3)
                     self.assertEqual(done["dropped_skills"], {profile: [name("whole")]})
                     self.assertEqual(done["moved_rows"], 2)
                     self.assertEqual(done["moved_skills"], {profile: [name("moved")]})
                     self.assertEqual(done["not_dropped"], not_dropped)
-                    self.assertEqual(sorted(c["memory_id"] for c in done["collisions"]),
-                                     sorted(ids(host, "meta", [0]) + ids(host, "part", [0])))
-                    self.assertEqual(done["left_by_reason"], {"outside_roots": 2})  # dflt and sib
+                    self.assertEqual(
+                        sorted(c["memory_id"] for c in done["collisions"]),
+                        sorted(ids(host, "meta", [0]) + ids(host, "part", [0])),
+                    )
+                    self.assertEqual(
+                        done["left_by_reason"], {"outside_roots": 2}
+                    )  # dflt and sib
 
                     rows = stored(conn)
                     self.assertEqual(sorted(rows), after)
                     for mid in ids(own, "moved", [0, 1]):
-                        self.assertEqual(rows[mid], (f"skill:{own}:{name('moved')}", own))
-                    for mid in ids(host, "dflt", [0]) + ids(host, "sib", [0]) + ids(host, "meta", [0, 1]):
+                        self.assertEqual(
+                            rows[mid], (f"skill:{own}:{name('moved')}", own)
+                        )
+                    for mid in (
+                        ids(host, "dflt", [0])
+                        + ids(host, "sib", [0])
+                        + ids(host, "meta", [0, 1])
+                    ):
                         self.assertEqual(rows[mid][1], host)
 
                     # Nothing is left to do: a second run writes nothing.
-                    again = ss.relabel_profile_rows(conn, table, plans, dry_run=False, drop_superseded=True)
+                    again = ss.relabel_profile_rows(
+                        conn, table, plans, dry_run=False, drop_superseded=True
+                    )
                     self.assertEqual((again["dropped"], again["moved_rows"]), ([], 0))
                     self.assertEqual(again["not_dropped"], not_dropped)
                     self.assertEqual(sorted(stored(conn)), after)
             finally:
                 if provider._pool is not None:
-                    mine = {"sid": session_id, "pfx": f"skill:{host}%"}  # the marker has no LIKE wildcard
+                    mine = {
+                        "sid": session_id,
+                        "pfx": f"skill:{host}%",
+                    }  # the marker has no LIKE wildcard
                     with provider._pool.acquire() as conn, conn.cursor() as cur:
                         cur.execute(
-                            f"DELETE FROM {provider._table} WHERE session_id = :sid OR memory_id LIKE :pfx", mine)  # nosec B608
+                            f"DELETE FROM {provider._table} WHERE session_id = :sid OR memory_id LIKE :pfx",
+                            mine,
+                        )  # nosec B608
                         conn.commit()
                         cur.execute(
                             f"SELECT memory_id FROM {provider._table} WHERE session_id = :sid OR memory_id LIKE :pfx",  # nosec B608
-                            mine)
+                            mine,
+                        )
                         left = [str(r[0]) for r in cur.fetchall()]
                     provider.shutdown()
                     self.assertEqual(left, [])
@@ -1540,16 +2119,26 @@ class TestProviderLive(unittest.TestCase):
 
         dsn = os.environ.get("OCI_DB_DSN", "")
         if not prepare_database.is_local_dsn(dsn):
-            self.skipTest("creates and drops a scratch table: runs on a database of this machine only")
+            self.skipTest(
+                "creates and drops a scratch table: runs on a database of this machine only"
+            )
         self.maxDiff = None
         marker = uuid.uuid4().hex[:12]
         table = f"HERMES_S72_{marker}".upper()
         names = ("operator", "user", "other", "unscoped")
         sessions = {name: f"verify-standing-{name}-{marker}" for name in names}
         both = ["global", "instruction"]
-        settings = dict(os.environ, HERMES_ORACLE_TABLE=table, HERMES_ORACLE_OPTIONAL_RULES="oracle_only")
+        settings = dict(
+            os.environ,
+            HERMES_ORACLE_TABLE=table,
+            HERMES_ORACLE_OPTIONAL_RULES="oracle_only",
+        )
         plugin = common.load_plugin()
-        admin = oracledb.connect(user=os.environ["OCI_DB_USER"], password=os.environ["OCI_DB_PASSWORD"], dsn=dsn)
+        admin = oracledb.connect(
+            user=os.environ["OCI_DB_USER"],
+            password=os.environ["OCI_DB_PASSWORD"],
+            dsn=dsn,
+        )
         providers = {}
 
         def start(name, mode, **kwargs):
@@ -1588,58 +2177,120 @@ class TestProviderLive(unittest.TestCase):
             return [(provider._show_id(mid), body) for mid, body in rows], tagged
 
         def section(provider):
-            return [line for line in provider.system_prompt_block().splitlines()
-                    if line.startswith("<instruction ") and marker in line]
+            return [
+                line
+                for line in provider.system_prompt_block().splitlines()
+                if line.startswith("<instruction ") and marker in line
+            ]
 
         def last_line(provider):
             return provider.system_prompt_block().splitlines()[-1]
 
         try:
-            with patch.object(plugin, "get_secret", lambda key, default=None: settings.get(key, default)):
+            with patch.object(
+                plugin,
+                "get_secret",
+                lambda key, default=None: settings.get(key, default),
+            ):
                 # Every provider is started before a row is written: a start
                 # may scan the table for rows without an embedding.
                 operator = start("operator", "auto", platform="cli")
-                user = start("user", "auto", platform="telegram", gateway_session_key=f"relay:{marker}-a")
-                other = start("other", "auto", platform="telegram", gateway_session_key=f"relay:{marker}-b")
+                user = start(
+                    "user",
+                    "auto",
+                    platform="telegram",
+                    gateway_session_key=f"relay:{marker}-a",
+                )
+                other = start(
+                    "other",
+                    "auto",
+                    platform="telegram",
+                    gateway_session_key=f"relay:{marker}-b",
+                )
                 unscoped = start("unscoped", "off", platform="cli")
                 self.assertEqual(
-                    (operator._scope_id, user._scope_id, other._scope_id, unscoped._scope_id),
+                    (
+                        operator._scope_id,
+                        user._scope_id,
+                        other._scope_id,
+                        unscoped._scope_id,
+                    ),
                     ("global", f"u:relay:{marker}-a", f"u:relay:{marker}-b", None),
                 )
                 for provider in providers.values():
                     scan = provider._backfill_scan_thread
                     if scan is not None:
                         scan.join(60)
-                        self.assertFalse(scan.is_alive(), "a start-up scan did not finish")
+                        self.assertFalse(
+                            scan.is_alive(), "a start-up scan did not finish"
+                        )
 
                 # In the order of writing. The operator's rows:
                 late = add(operator, text("a note that gains its tags later"))
                 units = add(operator, text("answer in furlongs"), tags=both)
                 operator._insert(
-                    memory_id=f"fact_{marker}_old", session_id=sessions["operator"], role="fact",
-                    content=text("use <b>plain</b> words & short sentences"), target="memory",
+                    memory_id=f"fact_{marker}_old",
+                    session_id=sessions["operator"],
+                    role="fact",
+                    content=text("use <b>plain</b> words & short sentences"),
+                    target="memory",
                     # no kind, and tags in the case another tool wrote them in
-                    metadata={"tags": ["Global", "INSTRUCTION"]}, embed=False,
+                    metadata={"tags": ["Global", "INSTRUCTION"]},
+                    embed=False,
                 )
-                named = add(operator, text("the operator's rule under a chosen id"),
-                            memory_id=f"rule:{marker}", tags=both)
-                exact = add(operator, record("a rule of exactly four hundred characters", 400), tags=both)
-                ships = f"{marker} " + "\U0001F6A2" * (400 - len(marker) - 1)
-                self.assertEqual((len(ships), len(ships.encode("utf-16-le")) // 2), (400, 787))
+                named = add(
+                    operator,
+                    text("the operator's rule under a chosen id"),
+                    memory_id=f"rule:{marker}",
+                    tags=both,
+                )
+                exact = add(
+                    operator,
+                    record("a rule of exactly four hundred characters", 400),
+                    tags=both,
+                )
+                ships = f"{marker} " + "\U0001f6a2" * (400 - len(marker) - 1)
+                self.assertEqual(
+                    (len(ships), len(ships.encode("utf-16-le")) // 2), (400, 787)
+                )
                 operator._insert(
-                    memory_id=f"fact_{marker}_ships", session_id=sessions["operator"], role="fact",
-                    content=ships, target="memory", metadata={"kind": "tool", "tags": both}, embed=False,
+                    memory_id=f"fact_{marker}_ships",
+                    session_id=sessions["operator"],
+                    role="fact",
+                    content=ships,
+                    target="memory",
+                    metadata={"kind": "tool", "tags": both},
+                    embed=False,
                 )
-                medium = add(operator, record("the record of a decision, fetched and left out", 500), tags=both)
-                long = add(operator, record("a long record, whose text stays in the database", 2000), tags=both)
+                medium = add(
+                    operator,
+                    record("the record of a decision, fetched and left out", 500),
+                    tags=both,
+                )
+                long = add(
+                    operator,
+                    record("a long record, whose text stays in the database", 2000),
+                    tags=both,
+                )
                 # The first user's rule, under the id the operator chose too; the second user has a record only.
-                mine = add(user, text("the first user's rule"), memory_id=f"rule:{marker}", tags=both)
-                theirs = add(other, record("the second user's long record", 900), tags=both)
+                mine = add(
+                    user,
+                    text("the first user's rule"),
+                    memory_id=f"rule:{marker}",
+                    tags=both,
+                )
+                theirs = add(
+                    other, record("the second user's long record", 900), tags=both
+                )
                 self.assertEqual((named, mine), (f"rule:{marker}", f"rule:{marker}"))
                 # Rows that are not standing instructions.
                 add(operator, text("a fact without a tag"))
                 add(operator, text("a fact tagged global only"), tags=["global"])
-                add(operator, text("a fact tagged instruction only"), tags=["instruction"])
+                add(
+                    operator,
+                    text("a fact tagged instruction only"),
+                    tags=["instruction"],
+                )
                 not_rules = {
                     "skill": (f"skill:relay{marker}:rules:c0", "skill", "skill_ingest"),
                     "chunk": (f"chk_{marker}", "chunk", "chunk"),
@@ -1650,20 +2301,34 @@ class TestProviderLive(unittest.TestCase):
                 }
                 for what, (memory_id, role, kind) in not_rules.items():
                     operator._insert(
-                        memory_id=memory_id, session_id=sessions["operator"], role=role,
-                        content=text(f"a {what} row that carries both tags"), target="memory",
-                        metadata={"kind": kind, "tags": both}, embed=False,
+                        memory_id=memory_id,
+                        session_id=sessions["operator"],
+                        role=role,
+                        content=text(f"a {what} row that carries both tags"),
+                        target="memory",
+                        metadata={"kind": kind, "tags": both},
+                        embed=False,
                     )
                 user._insert(
-                    memory_id=f"chk_{marker}_user", session_id=sessions["user"], role="chunk",
-                    content=text("a chunk of the first user that carries both tags"), target="memory",
-                    metadata={"kind": "chunk", "tags": both}, embed=False,
+                    memory_id=f"chk_{marker}_user",
+                    session_id=sessions["user"],
+                    role="chunk",
+                    content=text("a chunk of the first user that carries both tags"),
+                    target="memory",
+                    metadata={"kind": "chunk", "tags": both},
+                    embed=False,
                 )
                 # Last of all: the second row written gets a new text, so it is the
                 # row embedded last, and the first row written gets its tags.
-                for change in ({"memory_id": units, "content": text("answer in metric units")},
-                               {"memory_id": late, "tags": both}):
-                    self.assertEqual(tool(operator, "oracle_update", **change).get("result"), "updated", change)
+                for change in (
+                    {"memory_id": units, "content": text("answer in metric units")},
+                    {"memory_id": late, "tags": both},
+                ):
+                    self.assertEqual(
+                        tool(operator, "oracle_update", **change).get("result"),
+                        "updated",
+                        change,
+                    )
                 with admin.cursor() as cur:
                     cur.execute(
                         f"SELECT COUNT(*) FROM {table} o WHERE o.memory_id = :changed AND EXISTS ("  # nosec B608
@@ -1671,15 +2336,28 @@ class TestProviderLive(unittest.TestCase):
                         "AND n.embedding_updated_at < o.embedding_updated_at)",
                         {"changed": units},
                     )
-                    self.assertEqual(cur.fetchone()[0], 1, "no row was written later and embedded earlier")
+                    self.assertEqual(
+                        cur.fetchone()[0],
+                        1,
+                        "no row was written later and embedded earlier",
+                    )
 
                 changed = (units, text("answer in metric units"))
-                chosen = (f"rule:{marker}", text("the operator's rule under a chosen id"))
-                old = (f"fact_{marker}_old", text("use <b>plain</b> words & short sentences"))
+                chosen = (
+                    f"rule:{marker}",
+                    text("the operator's rule under a chosen id"),
+                )
+                old = (
+                    f"fact_{marker}_old",
+                    text("use <b>plain</b> words & short sentences"),
+                )
                 tagged_later = (late, text("a note that gains its tags later"))
                 fits = (exact, record("a rule of exactly four hundred characters", 400))
                 double = (f"fact_{marker}_ships", ships)
-                fetched = (medium, record("the record of a decision, fetched and left out", 500))
+                fetched = (
+                    medium,
+                    record("the record of a decision, fetched and left out", 500),
+                )
                 first_user = (f"rule:{marker}", text("the first user's rule"))
 
                 # Last written first; the changed rule is where it was written.
@@ -1692,29 +2370,50 @@ class TestProviderLive(unittest.TestCase):
                 stored = user._store_id(f"rule:{marker}")
                 self.assertNotEqual(stored, f"rule:{marker}")
                 self.assertEqual(
-                    answer(unscoped), ([(stored, first_user[1])] + written + [(theirs, ""), (long, "")], 10))
+                    answer(unscoped),
+                    (
+                        [(stored, first_user[1])]
+                        + written
+                        + [(theirs, ""), (long, "")],
+                        10,
+                    ),
+                )
 
                 # The section a session receives: the rows that fit, escaped.
-                escaped = text("use &lt;b&gt;plain&lt;/b&gt; words &amp; short sentences")
-                self.assertEqual(section(operator), [
-                    f'<instruction id="fact_{marker}_ships">{ships}</instruction>',
-                    f'<instruction id="{exact}">{fits[1]}</instruction>',
-                    f'<instruction id="rule:{marker}">{chosen[1]}</instruction>',
-                    f'<instruction id="fact_{marker}_old">{escaped}</instruction>',
-                    f'<instruction id="{units}">{changed[1]}</instruction>',
-                    f'<instruction id="{late}">{tagged_later[1]}</instruction>',
-                ])
+                escaped = text(
+                    "use &lt;b&gt;plain&lt;/b&gt; words &amp; short sentences"
+                )
+                self.assertEqual(
+                    section(operator),
+                    [
+                        f'<instruction id="fact_{marker}_ships">{ships}</instruction>',
+                        f'<instruction id="{exact}">{fits[1]}</instruction>',
+                        f'<instruction id="rule:{marker}">{chosen[1]}</instruction>',
+                        f'<instruction id="fact_{marker}_old">{escaped}</instruction>',
+                        f'<instruction id="{units}">{changed[1]}</instruction>',
+                        f'<instruction id="{late}">{tagged_later[1]}</instruction>',
+                    ],
+                )
                 self.assertEqual(last_line(operator), plugin._standing_more(2))
                 # Every row of the user is shown: no line after it.
-                self.assertEqual(section(user), [f'<instruction id="rule:{marker}">{first_user[1]}</instruction>'])
+                self.assertEqual(
+                    section(user),
+                    [f'<instruction id="rule:{marker}">{first_user[1]}</instruction>'],
+                )
                 self.assertEqual(last_line(user), section(user)[0])
                 for provider in (operator, user):
-                    self.assertIn(plugin._STANDING_HEADING, provider.system_prompt_block())
+                    self.assertIn(
+                        plugin._STANDING_HEADING, provider.system_prompt_block()
+                    )
                 # The second user's only tagged row is too long: the heading and the line.
                 self.assertEqual(section(other), [])
                 self.assertTrue(
                     other.system_prompt_block().endswith(
-                        "\n\n" + plugin._STANDING_HEADING + "\n" + plugin._standing_more(1)),
+                        "\n\n"
+                        + plugin._STANDING_HEADING
+                        + "\n"
+                        + plugin._standing_more(1)
+                    ),
                     other.system_prompt_block()[-400:],
                 )
         finally:
@@ -1723,7 +2422,10 @@ class TestProviderLive(unittest.TestCase):
                     provider.shutdown()
             left = 0  # nothing to leave behind when the table was never created
             with admin.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", {"t": table})
+                cur.execute(
+                    "SELECT COUNT(*) FROM user_tables WHERE table_name = :t",
+                    {"t": table},
+                )
                 if cur.fetchone()[0]:
                     cur.execute(
                         f"DELETE FROM {table} WHERE session_id IN (:s0, :s1, :s2, :s3)",  # nosec B608
@@ -1733,7 +2435,10 @@ class TestProviderLive(unittest.TestCase):
                     cur.execute(f"SELECT COUNT(*) FROM {table}")  # nosec B608
                     left = cur.fetchone()[0]
                     cur.execute(f"DROP TABLE {table} PURGE")
-                cur.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", {"t": table})
+                cur.execute(
+                    "SELECT COUNT(*) FROM user_tables WHERE table_name = :t",
+                    {"t": table},
+                )
                 still_there = cur.fetchone()[0]
             admin.close()
             self.assertEqual((left, still_there), (0, 0))
@@ -1752,7 +2457,10 @@ class TestProviderLive(unittest.TestCase):
         (what each read of the data dictionary listed, in order)."""
         provider_class = plugin.OracleMemoryProvider
         run_ddl, read_columns, index_rows = (
-            provider_class._run_ddl, provider_class._read_columns, provider_class._index_rows)
+            provider_class._run_ddl,
+            provider_class._read_columns,
+            provider_class._index_rows,
+        )
         seen = types.SimpleNamespace(sent=[], columns=[], indexes=[])
 
         def recording_run_ddl(cur, sql):
@@ -1776,9 +2484,13 @@ class TestProviderLive(unittest.TestCase):
 
         forget()
         try:
-            with patch.object(provider_class, "_run_ddl", staticmethod(recording_run_ddl)), \
-                 patch.object(provider_class, "_read_columns", recording_read_columns), \
-                 patch.object(provider_class, "_index_rows", recording_index_rows):
+            with (
+                patch.object(
+                    provider_class, "_run_ddl", staticmethod(recording_run_ddl)
+                ),
+                patch.object(provider_class, "_read_columns", recording_read_columns),
+                patch.object(provider_class, "_index_rows", recording_index_rows),
+            ):
                 yield seen
         finally:
             forget()
@@ -1789,9 +2501,17 @@ class TestProviderLive(unittest.TestCase):
         the table's index rows as the data dictionary listed them."""
         missing = []
         if not any(r[1] == "DOMAIN" and str(r[5]).upper() == "CONTENT" for r in rows):
-            missing.append(plugin.TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table))
+            missing.append(
+                plugin.TEXT_INDEX_DDL.format(
+                    index_name=f"{table}_TXT_IDX", table_name=table
+                )
+            )
         if not any(r[1] == "VECTOR" for r in rows):
-            missing.append(plugin.VECTOR_INDEX_DDL.format(index_name=f"{table}_VEC_IDX", table_name=table))
+            missing.append(
+                plugin.VECTOR_INDEX_DDL.format(
+                    index_name=f"{table}_VEC_IDX", table_name=table
+                )
+            )
         return missing
 
     def _assert_sent(self, plugin, sent, expected):
@@ -1799,7 +2519,11 @@ class TestProviderLive(unittest.TestCase):
         order. One goes out a second time only after it lost a lock or DDL
         race (the one retry). Returns the answers that were such a race."""
         statements = [sql for sql, _ in sent]
-        races = [answer for _, answer in sent if any(code in answer for code in plugin._DDL_RACE_CODES)]
+        races = [
+            answer
+            for _, answer in sent
+            if any(code in answer for code in plugin._DDL_RACE_CODES)
+        ]
         self.assertEqual(list(dict.fromkeys(statements)), expected, sent)
         self.assertLessEqual(len(statements) - len(expected), len(races), sent)
         return races
@@ -1809,8 +2533,12 @@ class TestProviderLive(unittest.TestCase):
         added = json.loads(provider.handle_tool_call("oracle_add", {"content": fact}))
         memory_id = added.get("memory_id")
         self.assertTrue(memory_id, added)
-        got = json.loads(provider.handle_tool_call("oracle_get", {"memory_id": memory_id}))
-        self.assertEqual([r.get("content") for r in got.get("results") or []], [fact], got)
+        got = json.loads(
+            provider.handle_tool_call("oracle_get", {"memory_id": memory_id})
+        )
+        self.assertEqual(
+            [r.get("content") for r in got.get("results") or []], [fact], got
+        )
         found = self._search_reply(provider, fact, "vector", session_id)
         self.assertEqual(self._reply_ids(found), [memory_id], found)
         self.assertEqual(self._session_rows(provider, session_id), [memory_id])
@@ -1829,32 +2557,68 @@ class TestProviderLive(unittest.TestCase):
         marker = uuid.uuid4().hex[:12]
         session_id = f"verify-noddl-{marker}"
         plugin = common.load_plugin()
-        with patch.object(plugin, "get_secret", _env_secret), self._recorded_bootstrap(plugin) as seen:
+        with (
+            patch.object(plugin, "get_secret", _env_secret),
+            self._recorded_bootstrap(plugin) as seen,
+        ):
             provider = plugin.OracleMemoryProvider()
             try:
                 provider.initialize(session_id)
                 self.assertIsNotNone(provider._pool, provider._init_error)
-                self.assertTrue(seen.columns, "this initialize() did not run the schema bootstrap")
+                self.assertTrue(
+                    seen.columns, "this initialize() did not run the schema bootstrap"
+                )
                 table = provider._table.upper()
-                declared = {name.upper() for name in re.findall(r"(?m)^\s+(\w+)\s", plugin.TABLE_DDL)}
+                declared = {
+                    name.upper()
+                    for name in re.findall(r"(?m)^\s+(\w+)\s", plugin.TABLE_DDL)
+                }
                 self.assertEqual(len(declared), 16)
-                self.assertEqual(sorted(declared - set(seen.columns[0])), [], "the dictionary does not list the table")
+                self.assertEqual(
+                    sorted(declared - set(seen.columns[0])),
+                    [],
+                    "the dictionary does not list the table",
+                )
 
                 expected = []
                 if provider._schema_policy != "REQUIRE_EXISTING":
-                    expected = self._index_statements_for(plugin, table, seen.indexes[0])
+                    expected = self._index_statements_for(
+                        plugin, table, seen.indexes[0]
+                    )
                 self._assert_sent(plugin, seen.sent, expected)
                 self.assertEqual(
-                    [sql for sql, _ in seen.sent if re.match(r"\s*(CREATE\s+TABLE|ALTER|DROP)\b", sql, re.I)], [], seen.sent)
+                    [
+                        sql
+                        for sql, _ in seen.sent
+                        if re.match(r"\s*(CREATE\s+TABLE|ALTER|DROP)\b", sql, re.I)
+                    ],
+                    [],
+                    seen.sent,
+                )
                 # A statement is sent for a missing index only, and health() names that index.
                 reported = provider.health()["schema_warnings"]
                 for statement in expected:
-                    kind = "vector index" if "VECTOR INDEX" in statement else "Oracle Text index"
-                    if not any(sql == statement and not answer for sql, answer in seen.sent):  # not created now either
-                        self.assertTrue(any(f"no {kind} on {table}." in w for w in reported), (statement, reported))
-                self.assertFalse([w for w in reported if w.startswith("creating the ")], reported)
+                    kind = (
+                        "vector index"
+                        if "VECTOR INDEX" in statement
+                        else "Oracle Text index"
+                    )
+                    if not any(
+                        sql == statement and not answer for sql, answer in seen.sent
+                    ):  # not created now either
+                        self.assertTrue(
+                            any(f"no {kind} on {table}." in w for w in reported),
+                            (statement, reported),
+                        )
+                self.assertFalse(
+                    [w for w in reported if w.startswith("creating the ")], reported
+                )
 
-                self._stores_and_finds(provider, session_id, f"The harbor relay {marker} needed no schema statement.")
+                self._stores_and_finds(
+                    provider,
+                    session_id,
+                    f"The harbor relay {marker} needed no schema statement.",
+                )
             finally:
                 if provider._pool is not None:
                     left = self._session_rows(provider, session_id, delete=True)
@@ -1877,46 +2641,86 @@ class TestProviderLive(unittest.TestCase):
         from scripts import _common as common
 
         if not prepare_database.is_local_dsn(os.environ.get("OCI_DB_DSN", "")):
-            self.skipTest("sends the whole bootstrap sequence at the table: runs on a database of this machine only")
+            self.skipTest(
+                "sends the whole bootstrap sequence at the table: runs on a database of this machine only"
+            )
         marker = uuid.uuid4().hex[:12]
         session_id = f"verify-unlisted-{marker}"
         plugin = common.load_plugin()
         with patch.object(plugin, "get_secret", _env_secret):
-            looked, unlisted = plugin.OracleMemoryProvider(), plugin.OracleMemoryProvider()
+            looked, unlisted = (
+                plugin.OracleMemoryProvider(),
+                plugin.OracleMemoryProvider(),
+            )
             try:
                 with self._recorded_bootstrap(plugin) as first:
                     looked.initialize(session_id)
                 self.assertIsNotNone(looked._pool, looked._init_error)
-                if looked._schema_policy == "REQUIRE_EXISTING" or looked._scope_id is not None:
-                    self.skipTest("counts the statements of a start that may run DDL and binds no scope")
+                if (
+                    looked._schema_policy == "REQUIRE_EXISTING"
+                    or looked._scope_id is not None
+                ):
+                    self.skipTest(
+                        "counts the statements of a start that may run DDL and binds no scope"
+                    )
                 table = looked._table.upper()
                 missing = self._index_statements_for(plugin, table, first.indexes[0])
                 races = self._assert_sent(plugin, first.sent, missing)
 
-                with self._recorded_bootstrap(plugin) as second, \
-                     patch.object(plugin, "_COLUMN_WIDTH_SQL", plugin._COLUMN_WIDTH_SQL + " AND 1 = 0"):
+                with (
+                    self._recorded_bootstrap(plugin) as second,
+                    patch.object(
+                        plugin,
+                        "_COLUMN_WIDTH_SQL",
+                        plugin._COLUMN_WIDTH_SQL + " AND 1 = 0",
+                    ),
+                ):
                     unlisted.initialize(session_id)
                 self.assertIsNotNone(unlisted._pool, unlisted._init_error)
                 self.assertEqual(second.columns[0], {})
                 whole = [
                     plugin.TABLE_DDL.format(table_name=table),
-                    plugin.TEXT_INDEX_DDL.format(index_name=f"{table}_TXT_IDX", table_name=table),
-                    plugin.VECTOR_INDEX_DDL.format(index_name=f"{table}_VEC_IDX", table_name=table),
-                ] + [f"ALTER TABLE {table} ADD ({column} {definition})" for column, definition in plugin._UPGRADE_COLUMNS]
+                    plugin.TEXT_INDEX_DDL.format(
+                        index_name=f"{table}_TXT_IDX", table_name=table
+                    ),
+                    plugin.VECTOR_INDEX_DDL.format(
+                        index_name=f"{table}_VEC_IDX", table_name=table
+                    ),
+                ] + [
+                    f"ALTER TABLE {table} ADD ({column} {definition})"
+                    for column, definition in plugin._UPGRADE_COLUMNS
+                ]
                 self.assertEqual(len(whole), 13)
                 races += self._assert_sent(plugin, second.sent, whole)
                 # What exists is answered "already there"; only a missing index can be refused.
-                refused = [(sql, answer) for sql, answer in second.sent if answer and answer not in races]
-                self.assertEqual([sql for sql, _ in refused if sql not in missing], [], refused)
+                refused = [
+                    (sql, answer)
+                    for sql, answer in second.sent
+                    if answer and answer not in races
+                ]
+                self.assertEqual(
+                    [sql for sql, _ in refused if sql not in missing], [], refused
+                )
 
                 if not races:  # a lost race is reported by the start it happened in
-                    self.assertEqual(unlisted.health()["schema_warnings"], looked.health()["schema_warnings"])
-                self.assertEqual(unlisted.health()["vector_index"], looked.health()["vector_index"])
+                    self.assertEqual(
+                        unlisted.health()["schema_warnings"],
+                        looked.health()["schema_warnings"],
+                    )
+                self.assertEqual(
+                    unlisted.health()["vector_index"], looked.health()["vector_index"]
+                )
                 declared = looked._ddl_widths()
                 self.assertEqual(
-                    {c: unlisted._column_widths.get(c) for c in declared}, {c: looked._column_widths.get(c) for c in declared})
+                    {c: unlisted._column_widths.get(c) for c in declared},
+                    {c: looked._column_widths.get(c) for c in declared},
+                )
 
-                self._stores_and_finds(unlisted, session_id, f"The harbor relay {marker} answered every statement.")
+                self._stores_and_finds(
+                    unlisted,
+                    session_id,
+                    f"The harbor relay {marker} answered every statement.",
+                )
             finally:
                 left = None
                 for provider in (unlisted, looked):
@@ -1945,9 +2749,17 @@ class TestOperatorScriptsLive(unittest.TestCase):
         env = dict(os.environ, HERMES_HOME=home, PYTHONDONTWRITEBYTECODE="1")
         proc = subprocess.run(
             [sys.executable, str(self.REPO / "scripts" / script), *args],
-            env=env, cwd=home, capture_output=True, text=True, timeout=300,
+            env=env,
+            cwd=home,
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
-        self.assertNotIn(os.environ["OCI_DB_PASSWORD"], proc.stdout + proc.stderr, f"{script} printed the password")
+        self.assertNotIn(
+            os.environ["OCI_DB_PASSWORD"],
+            proc.stdout + proc.stderr,
+            f"{script} printed the password",
+        )
         return proc
 
     def test_doctor_reaches_the_database(self):
@@ -1960,14 +2772,20 @@ class TestOperatorScriptsLive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             proc = self._run(home, "doctor.py")
         out = proc.stdout
-        self.assertNotIn(os.environ["OCI_DB_DSN"], out + proc.stderr, "the doctor printed the connect string")
+        self.assertNotIn(
+            os.environ["OCI_DB_DSN"],
+            out + proc.stderr,
+            "the doctor printed the connect string",
+        )
         self.assertIn("\nprobe: SELECT 1 ok\n", out, out + proc.stderr)
         self.assertNotIn("PROBLEM", proc.stderr)
         self.assertRegex(out, r"(?m)^optional rules in force: ")
         verdict = out.rstrip("\n").splitlines()[-1]
         if importlib.util.find_spec("hermes_cli") is None:
             self.assertRegex(out, r"(?m)^hermes configuration: NOT READ")
-            self.assertTrue(verdict.startswith("doctor: INCOMPLETE: not checked: "), verdict)
+            self.assertTrue(
+                verdict.startswith("doctor: INCOMPLETE: not checked: "), verdict
+            )
             self.assertNotIn("doctor: OK", out)
             self.assertEqual(proc.returncode, 3, out + proc.stderr)
         else:  # an interpreter with Hermes reads the configuration of the scratch home
@@ -1978,7 +2796,16 @@ class TestOperatorScriptsLive(unittest.TestCase):
         text = f"The quay crane {memory_id} was inspected."
         with tempfile.TemporaryDirectory() as home:
             try:
-                added = self._run(home, "memory_cli.py", "add", text, "--memory-id", memory_id, "--tags", "cli-live")
+                added = self._run(
+                    home,
+                    "memory_cli.py",
+                    "add",
+                    text,
+                    "--memory-id",
+                    memory_id,
+                    "--tags",
+                    "cli-live",
+                )
                 self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
                 self.assertNotIn("error", json.loads(added.stdout))
 
@@ -1989,22 +2816,33 @@ class TestOperatorScriptsLive(unittest.TestCase):
                 self.assertEqual(got["results"][0]["memory_id"], memory_id)
                 self.assertIn(text, json.dumps(got["results"][0]))
 
-                by_tag = self._run(home, "memory_cli.py", "get", "--tags", "cli-live", "--limit", "50")
+                by_tag = self._run(
+                    home, "memory_cli.py", "get", "--tags", "cli-live", "--limit", "50"
+                )
                 self.assertEqual(by_tag.returncode, 0, by_tag.stdout + by_tag.stderr)
-                self.assertIn(memory_id, [row["memory_id"] for row in json.loads(by_tag.stdout)["results"]])
+                self.assertIn(
+                    memory_id,
+                    [row["memory_id"] for row in json.loads(by_tag.stdout)["results"]],
+                )
 
-                deleted = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+                deleted = self._run(
+                    home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete"
+                )
                 self.assertEqual(deleted.returncode, 0, deleted.stdout + deleted.stderr)
 
                 gone = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id)
                 self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
                 self.assertEqual(json.loads(gone.stdout)["count"], 0)
 
-                again = self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+                again = self._run(
+                    home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete"
+                )
                 self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
                 self.assertIn("error", json.loads(again.stdout))
             finally:
-                self._run(home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete")
+                self._run(
+                    home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete"
+                )
 
 
 if __name__ == "__main__":

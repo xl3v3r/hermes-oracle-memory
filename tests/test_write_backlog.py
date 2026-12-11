@@ -42,7 +42,9 @@ def _mode(path):
 
 
 def _tuning(*capture):
-    return dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture))
+    return dict(
+        oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(capture)
+    )
 
 
 def _provider(home, *, scope=None, pool=True, agent="agent-a", session="sess-1"):
@@ -65,8 +67,13 @@ def _provider(home, *, scope=None, pool=True, agent="agent-a", session="sess-1")
 
 def _item(memory_id="turn_0001", content=SECRET, **over):
     item = {
-        "memory_id": memory_id, "session_id": "sess-9", "role": "turn", "content": content,
-        "target": "memory", "metadata": {"kind": "turn"}, "embed": False,
+        "memory_id": memory_id,
+        "session_id": "sess-9",
+        "role": "turn",
+        "content": content,
+        "target": "memory",
+        "metadata": {"kind": "turn"},
+        "embed": False,
     }
     item.update(over)
     return item
@@ -155,7 +162,9 @@ class _FakeConn:
             if self.db.errors:
                 raise self.db.errors.pop(0)
             if binds[0] in self.db.rows:
-                raise RuntimeError("ORA-00001: unique constraint (APP.SYS_C0012345) violated")
+                raise RuntimeError(
+                    "ORA-00001: unique constraint (APP.SYS_C0012345) violated"
+                )
             self.db.rows[binds[0]] = (sql, tuple(binds))
             self.db.inserts.append(binds[0])
         else:
@@ -221,9 +230,27 @@ class TestRowIsKept(_Home):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(
-            {k: row[k] for k in ("memory_id", "kind", "session_id", "agent_id", "role", "target", "content")},
-            {"memory_id": "turn_x", "kind": "turn", "session_id": "s1", "agent_id": "agent-a",
-             "role": "turn", "target": "memory", "content": "USER: remember X"},
+            {
+                k: row[k]
+                for k in (
+                    "memory_id",
+                    "kind",
+                    "session_id",
+                    "agent_id",
+                    "role",
+                    "target",
+                    "content",
+                )
+            },
+            {
+                "memory_id": "turn_x",
+                "kind": "turn",
+                "session_id": "s1",
+                "agent_id": "agent-a",
+                "role": "turn",
+                "target": "memory",
+                "content": "USER: remember X",
+            },
         )
         self.assertEqual(json.loads(row["metadata"]), {"kind": "turn"})
         self.assertEqual((row["scoped"], row["scope_id"], row["embed"]), (0, None, 0))
@@ -235,8 +262,10 @@ class TestRowIsKept(_Home):
         self.assertIsNone(row["claim_owner"])
         self.assertEqual(
             _messages(cm),
-            ["oracle background insert failed: DPY-4005: timed out waiting\nfor the pool; "
-             "kind=turn memory_id=turn_x session=s1 attempt=3/3 kept=yes"],
+            [
+                "oracle background insert failed: DPY-4005: timed out waiting\nfor the pool; "
+                "kind=turn memory_id=turn_x session=s1 attempt=3/3 kept=yes"
+            ],
         )
 
     def test_a_row_dropped_before_queueing_is_kept(self):
@@ -245,22 +274,33 @@ class TestRowIsKept(_Home):
         before = time.time()
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             p._queue_background_insert(
-                memory_id="sess_0002", session_id="", role="session", content=SECRET, target="memory",
-                metadata={"kind": "session_end"}, embed=False,
+                memory_id="sess_0002",
+                session_id="",
+                role="session",
+                content=SECRET,
+                target="memory",
+                metadata={"kind": "session_end"},
+                embed=False,
             )
         self.assertEqual(
             _messages(cm),
-            ["oracle background insert dropped: provider not initialized; kind=session_end "
-             "memory_id=sess_0002 session=- kept=yes"],
+            [
+                "oracle background insert dropped: provider not initialized; kind=session_end "
+                "memory_id=sess_0002 session=- kept=yes"
+            ],
         )
         self.assertEqual(p.health()["write_drops"]["background"], 1)
         row = _rows(self.home)[0]
-        self.assertEqual((row["memory_id"], row["kind"], row["role"], row["content"]),
-                         ("sess_0002", "session_end", "session", SECRET))
+        self.assertEqual(
+            (row["memory_id"], row["kind"], row["role"], row["content"]),
+            ("sess_0002", "session_end", "session", SECRET),
+        )
         # The session the insert would have bound: the provider's own.
         self.assertEqual(row["session_id"], "sess-1")
-        self.assertEqual((row["reason"], row["error_code"], row["error_line"]),
-                         ("dropped", None, "provider not initialized"))
+        self.assertEqual(
+            (row["reason"], row["error_code"], row["error_line"]),
+            ("dropped", None, "provider not initialized"),
+        )
         self.assertGreaterEqual(row["captured_at"], before)
 
     def test_a_row_dropped_after_shutdown_is_kept(self):
@@ -276,19 +316,39 @@ class TestRowIsKept(_Home):
         p = self.provider(pool=False)
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             p.sync_turn("please remember that the deploy window is Tuesday", "noted")
-            p.on_session_end([{"role": "user", "content": "a message long enough to be kept as session notes"}])
-            p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
+            p.on_session_end(
+                [
+                    {
+                        "role": "user",
+                        "content": "a message long enough to be kept as session notes",
+                    }
+                ]
+            )
+            p._on_skill_lifecycle_impl(
+                action="used", skill_name="pdf", session_id="sess-1"
+            )
         rows = _rows(self.home)
-        self.assertEqual([(r["kind"], r["role"], r["embed"]) for r in rows],
-                         [("turn", "turn", 0), ("session_end", "session", 0), ("skill_usage", "fact", 0)])
-        self.assertEqual(json.loads(rows[2]["metadata"]), {"kind": "skill_usage", "skill": "pdf", "action": "used"})
+        self.assertEqual(
+            [(r["kind"], r["role"], r["embed"]) for r in rows],
+            [
+                ("turn", "turn", 0),
+                ("session_end", "session", 0),
+                ("skill_usage", "fact", 0),
+            ],
+        )
+        self.assertEqual(
+            json.loads(rows[2]["metadata"]),
+            {"kind": "skill_usage", "skill": "pdf", "action": "used"},
+        )
 
     def test_an_embedded_row_keeps_its_flag_and_a_scoped_row_its_scope(self):
         p = self.provider(pool=False, scope="u:telegram:42")
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             p._queue_background_insert(**_item(memory_id="fact_1", embed=True))
         row = _rows(self.home)[0]
-        self.assertEqual((row["embed"], row["scoped"], row["scope_id"]), (1, 1, "u:telegram:42"))
+        self.assertEqual(
+            (row["embed"], row["scoped"], row["scope_id"]), (1, 1, "u:telegram:42")
+        )
 
     def test_a_queued_row_carries_the_time_it_was_captured(self):
         p = self.provider()
@@ -302,8 +362,19 @@ class TestRowIsKept(_Home):
         self.assertNotIn(oracle_plugin._CAPTURED_KEY, p._insert.call_args.kwargs)
         # The row also carries the scope it was queued under (None here: scoping
         # off), and the writer passes it to the insert as scope=.
-        self.assertEqual(set(p._insert.call_args.kwargs),
-                         {"memory_id", "session_id", "role", "content", "target", "metadata", "embed", "scope"})
+        self.assertEqual(
+            set(p._insert.call_args.kwargs),
+            {
+                "memory_id",
+                "session_id",
+                "role",
+                "content",
+                "target",
+                "metadata",
+                "embed",
+                "scope",
+            },
+        )
         self.assertIsNone(p._insert.call_args.kwargs["scope"])
 
     def test_the_same_row_kept_twice_is_one_row(self):
@@ -317,13 +388,27 @@ class TestRowIsKept(_Home):
 class TestNotKept(_Home):
     def test_a_mirror_unit_that_fails_is_not_kept(self):
         p = self.provider()
-        p._apply_memory_mirror = MagicMock(side_effect=RuntimeError("DPY-4005: timed out"))
-        unit = {"mirror": {"action": "add", "target": "memory", "session_id": "sess-1", "host": "h",
-                           "insert": _item(memory_id="md_1"), "delete": None}}
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm, \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001):
+        p._apply_memory_mirror = MagicMock(
+            side_effect=RuntimeError("DPY-4005: timed out")
+        )
+        unit = {
+            "mirror": {
+                "action": "add",
+                "target": "memory",
+                "session_id": "sess-1",
+                "host": "h",
+                "insert": _item(memory_id="md_1"),
+                "delete": None,
+            }
+        }
+        with (
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001),
+        ):
             p._write_item_with_retry(unit)
-        self.assertTrue(_messages(cm)[0].startswith("oracle memory mirror failed: DPY-4005"))
+        self.assertTrue(
+            _messages(cm)[0].startswith("oracle memory mirror failed: DPY-4005")
+        )
         self.assertNotIn("kept=", _messages(cm)[0])
         self.assertFalse(self.store_file().exists())
         self.assertEqual(p.health()["write_backlog"]["kept"], 0)
@@ -338,18 +423,28 @@ class TestNotKept(_Home):
 
     def test_a_skill_event_that_is_dropped_is_not_kept(self):
         p = self.provider(pool=False)
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm, \
-                patch.object(p, "_revive_with_last_config", return_value=False):
+        with (
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+            patch.object(p, "_revive_with_last_config", return_value=False),
+        ):
             p.on_skill_lifecycle(action="edited", skill_name="pdf")
-        self.assertTrue(any(m.startswith("on_skill_lifecycle: dropping") for m in _messages(cm)), _messages(cm))
+        self.assertTrue(
+            any(m.startswith("on_skill_lifecycle: dropping") for m in _messages(cm)),
+            _messages(cm),
+        )
         self.assertFalse(any("kept=" in m for m in _messages(cm)))
         self.assertFalse(self.store_file().exists())
 
     def test_a_provider_that_failed_closed_keeps_nothing(self):
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret",
-                          lambda k, d=None: "required" if k == "HERMES_ORACLE_SCOPE_MODE" else d), \
-                self.assertLogs(oracle_plugin.logger, level="ERROR"):
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                lambda k, d=None: "required" if k == "HERMES_ORACLE_SCOPE_MODE" else d,
+            ),
+            self.assertLogs(oracle_plugin.logger, level="ERROR"),
+        ):
             p.initialize("sess-1", hermes_home=str(self.home), platform="telegram")
         self.assertIn("no memory scope can be bound", p._init_error)
         p._tuning = _tuning("turn")
@@ -360,7 +455,10 @@ class TestNotKept(_Home):
         self.assertFalse(self.store_file().parent.exists())
         health = p.health()
         self.assertEqual(health["write_drops"]["background"], 0)
-        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 0))
+        self.assertEqual(
+            (health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]),
+            (0, 0),
+        )
 
     def test_a_provider_that_was_never_initialized_keeps_nothing(self):
         p = oracle_plugin.OracleMemoryProvider()
@@ -373,9 +471,11 @@ class TestNotKept(_Home):
     def test_a_row_handed_to_a_live_peer_is_not_kept(self):
         dead, live = self.provider(), self.provider()
         dead._write_stop.set()
-        with patch.object(dead, "_live_provider_for", return_value=live), \
-                patch.object(live, "_ensure_write_worker"), \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(dead, "_live_provider_for", return_value=live),
+            patch.object(live, "_ensure_write_worker"),
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             dead._queue_background_insert(**_item())
         self.assertEqual(live._write_queue.qsize(), 1)
         self.assertFalse(self.store_file().exists())
@@ -391,11 +491,18 @@ class TestStoreFailures(_Home):
         return _messages(cm)
 
     def _assert_not_kept(self, p, why, messages):
-        self.assertTrue(messages[0].startswith("oracle background insert dropped: provider not initialized; "))
+        self.assertTrue(
+            messages[0].startswith(
+                "oracle background insert dropped: provider not initialized; "
+            )
+        )
         self.assertTrue(messages[0].endswith(f" kept=no ({why})"), messages[0])
         health = p.health()
         self.assertEqual(health["write_drops"]["background"], 1)
-        self.assertEqual((health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]), (0, 1))
+        self.assertEqual(
+            (health["write_backlog"]["kept"], health["write_backlog"]["not_kept"]),
+            (0, 1),
+        )
         for m in messages:
             assert_no_secrets(self, m, SECRETS)
 
@@ -411,7 +518,9 @@ class TestStoreFailures(_Home):
             messages = self._dropped(p)
             self._assert_not_kept(p, "no profile folder", messages)
 
-    @unittest.skipUnless(POSIX and os.geteuid() != 0, "needs a file mode the user cannot write through")
+    @unittest.skipUnless(
+        POSIX and os.geteuid() != 0, "needs a file mode the user cannot write through"
+    )
     def test_unwritable_folder(self):
         p = self.provider(pool=False)
         os.chmod(self.home, 0o500)
@@ -453,10 +562,17 @@ class TestStoreFailures(_Home):
         conn.close()
         before = self.store_file().read_bytes()
         q = self.provider(pool=False)
-        self._assert_not_kept(q, "store schema is not this version's", self._dropped(q, memory_id="turn_new"))
+        self._assert_not_kept(
+            q,
+            "store schema is not this version's",
+            self._dropped(q, memory_id="turn_new"),
+        )
         self.assertEqual(self.store_file().read_bytes(), before)
         health = q.health()["write_backlog"]
-        self.assertEqual((health["store"], health["waiting"]), ("store schema is not this version's", None))
+        self.assertEqual(
+            (health["store"], health["waiting"]),
+            ("store schema is not this version's", None),
+        )
         # A replay leaves it alone as well, and says so once.
         live = self.provider()
         live._backlog_pending = True
@@ -466,8 +582,10 @@ class TestStoreFailures(_Home):
             live._replay_backlog()
         self.assertEqual(
             _messages(cm),
-            ["oracle write backlog: the local store cannot be used and is left as it is "
-             "(store schema is not this version's)"],
+            [
+                "oracle write backlog: the local store cannot be used and is left as it is "
+                "(store schema is not this version's)"
+            ],
         )
         live._insert.assert_not_called()
         self.assertEqual(self.store_file().read_bytes(), before)
@@ -485,8 +603,12 @@ class TestStoreFailures(_Home):
 
     def test_a_store_error_never_raises_into_the_writer(self):
         p = self.provider()
-        with patch.object(oracle_plugin._WriteBacklog, "keep", side_effect=ValueError(SECRET)), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(
+                oracle_plugin._WriteBacklog, "keep", side_effect=ValueError(SECRET)
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             _fail_ladder(p, _item())
         self.assertTrue(_messages(cm)[0].endswith(" attempt=3/3 kept=no (store error)"))
         self.assertEqual(p.health()["write_failures"], 1)
@@ -496,25 +618,43 @@ class TestStoreFailures(_Home):
 
         p = self.provider(pool=False)
         # While the file is created, and while SQLite writes it.
-        for where, error in (("_secure", OSError(errno.ENOSPC, "No space left on device")),
-                             ("_open", sqlite3.OperationalError("database or disk is full"))):
-            with self.subTest(where=where), \
-                    patch.object(oracle_plugin._WriteBacklog, where, side_effect=error):
+        for where, error in (
+            ("_secure", OSError(errno.ENOSPC, "No space left on device")),
+            ("_open", sqlite3.OperationalError("database or disk is full")),
+        ):
+            with (
+                self.subTest(where=where),
+                patch.object(oracle_plugin._WriteBacklog, where, side_effect=error),
+            ):
                 messages = self._dropped(p)
-                self.assertTrue(messages[0].endswith(" kept=no (disk full)"), messages[0])
+                self.assertTrue(
+                    messages[0].endswith(" kept=no (disk full)"), messages[0]
+                )
 
     def test_the_reasons_are_fixed_words(self):
         import errno
 
         cases = (
             (sqlite3.OperationalError("database is locked"), "store locked"),
-            (sqlite3.OperationalError("attempt to write a readonly database"), "store not writable"),
-            (sqlite3.OperationalError("unable to open database file"), "store not writable"),
+            (
+                sqlite3.OperationalError("attempt to write a readonly database"),
+                "store not writable",
+            ),
+            (
+                sqlite3.OperationalError("unable to open database file"),
+                "store not writable",
+            ),
             (sqlite3.OperationalError(f"near {SECRET}"), "store error"),
             (sqlite3.DatabaseError("file is not a database"), "store unreadable"),
-            (sqlite3.DatabaseError("database disk image is malformed"), "store unreadable"),
+            (
+                sqlite3.DatabaseError("database disk image is malformed"),
+                "store unreadable",
+            ),
             (PermissionError(errno.EACCES, "Permission denied"), "store not writable"),
-            (FileNotFoundError(errno.ENOENT, "No such file or directory"), "no profile folder"),
+            (
+                FileNotFoundError(errno.ENOENT, "No such file or directory"),
+                "no profile folder",
+            ),
             (OSError(errno.EIO, f"Input/output error {SECRET}"), "store error"),
             (ValueError(SECRET), "store error"),
             (oracle_plugin._BacklogUnavailable("store locked"), "store locked"),
@@ -526,7 +666,9 @@ class TestStoreFailures(_Home):
     def test_a_row_without_text_is_not_kept(self):
         p = self.provider(pool=False)
         messages = self._dropped(p, content=None)
-        self.assertTrue(messages[0].endswith(" kept=no (row not storable)"), messages[0])
+        self.assertTrue(
+            messages[0].endswith(" kept=no (row not storable)"), messages[0]
+        )
 
 
 @unittest.skipUnless(POSIX, "file modes")
@@ -581,7 +723,9 @@ class TestPrivacy(_Home):
         old = os.umask(0o022)
         conn = sqlite3.connect(str(self.store_file()), isolation_level=None)
         try:
-            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(
+                conn.execute("PRAGMA journal_mode").fetchone()[0], "delete"
+            )
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("UPDATE backlog SET attempts = attempts + 1")
             self.assertTrue(journal.exists())
@@ -590,7 +734,9 @@ class TestPrivacy(_Home):
         finally:
             conn.close()
             os.umask(old)
-        self.assertEqual(sorted(f.name for f in self.store_file().parent.iterdir()), ["backlog.db"])
+        self.assertEqual(
+            sorted(f.name for f in self.store_file().parent.iterdir()), ["backlog.db"]
+        )
 
     def test_text_of_a_row_that_left_the_store_is_not_in_the_file(self):
         self._keep_one()
@@ -611,7 +757,9 @@ class TestPrivacy(_Home):
                     p._backlog_pending = True
                     p._replay_backlog()
             with patch.object(oracle_plugin, "_BACKLOG_MAX_ROWS", 1):
-                _fail_ladder(p, _item(memory_id="turn_0002"), "ORA-12899: value too large")
+                _fail_ladder(
+                    p, _item(memory_id="turn_0002"), "ORA-12899: value too large"
+                )
             p._log_loss_summary("session end")
         text = "\n".join(_messages(cm)) + json.dumps(p.health()) + p._write_loss_note()
         self.assertIn("parked", text)
@@ -646,12 +794,17 @@ class TestReplay(_Home):
             "VALUES (:1, :2, :3, :4, :5, NULL, SYSTIMESTAMP - NUMTODSINTERVAL(:6, 'SECOND'), :7, :8, :9, NULL, "
             "SYSTIMESTAMP)",
         )
-        self.assertEqual(binds[:5], ("turn_a", "sess-then", "agent-keeper", "turn", SECRET))
+        self.assertEqual(
+            binds[:5], ("turn_a", "sess-then", "agent-keeper", "turn", SECRET)
+        )
         self.assertAlmostEqual(binds[5], 3600.0, delta=30.0)
         self.assertEqual(binds[6:], ("memory", json.dumps({"kind": "turn"}), SECRET))
         self.assertEqual(_rows(self.home), [])
         health = p.health()["write_backlog"]
-        self.assertEqual((health["waiting"], health["written_again"], health["already_stored"]), (0, 1, 0))
+        self.assertEqual(
+            (health["waiting"], health["written_again"], health["already_stored"]),
+            (0, 1, 0),
+        )
         # A second replay stores nothing.
         p._backlog_pending = True
         p._replay_backlog()
@@ -659,8 +812,15 @@ class TestReplay(_Home):
 
     def test_an_ordinary_write_keeps_its_statement(self):
         p = self.db_provider()
-        p._insert(memory_id="turn_live", session_id="s", role="turn", content="c", target="memory",
-                  metadata={"kind": "turn"}, embed=False)
+        p._insert(
+            memory_id="turn_live",
+            session_id="s",
+            role="turn",
+            content="c",
+            target="memory",
+            metadata={"kind": "turn"},
+            embed=False,
+        )
         sql, binds = p._pool.rows["turn_live"]
         self.assertEqual(
             sql,
@@ -668,7 +828,19 @@ class TestReplay(_Home):
             "embedding, created_at, target, metadata, content_txt, embedding_model, embedding_updated_at) "
             "VALUES (:1, :2, :3, :4, :5, NULL, SYSTIMESTAMP, :6, :7, :8, NULL, SYSTIMESTAMP)",
         )
-        self.assertEqual(binds, ("turn_live", "s", "agent-a", "turn", "c", "memory", json.dumps({"kind": "turn"}), "c"))
+        self.assertEqual(
+            binds,
+            (
+                "turn_live",
+                "s",
+                "agent-a",
+                "turn",
+                "c",
+                "memory",
+                json.dumps({"kind": "turn"}),
+                "c",
+            ),
+        )
 
     def test_an_embedded_row_is_embedded_again_and_a_scoped_row_carries_its_scope(self):
         keeper = self.provider(pool=False, scope="u:telegram:42")
@@ -700,9 +872,13 @@ class TestReplay(_Home):
         p = self.db_provider()
         p._backlog_pending = True
         # The insert commits; the process dies before the row leaves the store.
-        with patch.object(oracle_plugin._WriteBacklog, "done", side_effect=SystemExit("killed")), \
-                patch.object(oracle_plugin._WriteBacklog, "release"), \
-                self.assertRaises(SystemExit):
+        with (
+            patch.object(
+                oracle_plugin._WriteBacklog, "done", side_effect=SystemExit("killed")
+            ),
+            patch.object(oracle_plugin._WriteBacklog, "release"),
+            self.assertRaises(SystemExit),
+        ):
             p._replay_backlog()
         self.assertEqual(p._pool.inserts, ["turn_a"])
         self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_a"])
@@ -722,12 +898,16 @@ class TestReplay(_Home):
     def test_a_unique_error_the_table_does_not_confirm_is_not_taken_for_stored(self):
         self._kept(memory_id="turn_a")
         p = self.db_provider()
-        p._pool.errors.append(RuntimeError("ORA-00001: unique constraint (APP.SOME_OTHER_UK) violated"))
+        p._pool.errors.append(
+            RuntimeError("ORA-00001: unique constraint (APP.SOME_OTHER_UK) violated")
+        )
         p._backlog_pending = True
         p._replay_backlog()
         rows = _rows(self.home)
-        self.assertEqual([(r["memory_id"], r["failures"], r["replay_error"]) for r in rows],
-                         [("turn_a", 1, "ORA-00001")])
+        self.assertEqual(
+            [(r["memory_id"], r["failures"], r["replay_error"]) for r in rows],
+            [("turn_a", 1, "ORA-00001")],
+        )
         self.assertEqual(p.health()["write_backlog"]["already_stored"], 0)
 
     def test_oldest_first_and_a_bounded_number_per_pass(self):
@@ -750,17 +930,28 @@ class TestReplay(_Home):
         keeper = self.provider(pool=False)
         for n in range(3):
             self._kept(keeper, memory_id=f"turn_{n}")
-        for error in ("DPY-4005: timed out waiting for the pool", "ORA-00060: deadlock detected",
-                      "ORA-03113: end-of-file on communication channel", "DPY-4024: call timeout exceeded"):
+        for error in (
+            "DPY-4005: timed out waiting for the pool",
+            "ORA-00060: deadlock detected",
+            "ORA-03113: end-of-file on communication channel",
+            "DPY-4024: call timeout exceeded",
+        ):
             with self.subTest(error=error):
                 p = self.db_provider()
                 p._pool.errors.append(RuntimeError(error))
                 p._backlog_pending = True
                 p._replay_backlog()
-                self.assertEqual(p._pool.inserts, [])  # the rows behind it were not tried
+                self.assertEqual(
+                    p._pool.inserts, []
+                )  # the rows behind it were not tried
                 rows = _rows(self.home)
-                self.assertEqual([(r["memory_id"], r["failures"], r["parked"], r["claim_owner"]) for r in rows],
-                                 [(f"turn_{n}", 0, 0, None) for n in range(3)])
+                self.assertEqual(
+                    [
+                        (r["memory_id"], r["failures"], r["parked"], r["claim_owner"])
+                        for r in rows
+                    ],
+                    [(f"turn_{n}", 0, 0, None) for n in range(3)],
+                )
                 self.assertFalse(p._replay_due)
                 self.assertTrue(p._backlog_pending)
                 # Not at once after the next good write either.
@@ -781,30 +972,44 @@ class TestReplay(_Home):
 
         p._insert.side_effect = insert
         p._replay_backlog()
-        self.assertEqual([(r["failures"], r["claim_owner"]) for r in _rows(self.home)], [(0, None)])
+        self.assertEqual(
+            [(r["failures"], r["claim_owner"]) for r in _rows(self.home)], [(0, None)]
+        )
 
-    def test_a_permanent_error_parks_the_row_after_the_limit_and_the_rows_behind_it_are_written(self):
+    def test_a_permanent_error_parks_the_row_after_the_limit_and_the_rows_behind_it_are_written(
+        self,
+    ):
         keeper = self.provider(pool=False)
         for n in range(3):
             self._kept(keeper, memory_id=f"turn_{n}")
         p = self.db_provider()
-        bad = "ORA-12899: value too large for column \"APP\".\"T\".\"ROLE\" (actual: 70, maximum: 64)"
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm, \
-                patch.object(oracle_plugin, "_BACKLOG_ROW_RETRY_SECS", 0.0):
+        bad = 'ORA-12899: value too large for column "APP"."T"."ROLE" (actual: 70, maximum: 64)'
+        with (
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+            patch.object(oracle_plugin, "_BACKLOG_ROW_RETRY_SECS", 0.0),
+        ):
             for attempt in range(1, oracle_plugin._BACKLOG_PARK_AFTER + 1):
                 p._pool.errors.append(RuntimeError(bad))
                 p._backlog_pending = True
                 p._replay_backlog()
                 row = _rows(self.home)[0]
-                self.assertEqual((row["memory_id"], row["failures"], row["attempts"]), ("turn_0", attempt, attempt))
+                self.assertEqual(
+                    (row["memory_id"], row["failures"], row["attempts"]),
+                    ("turn_0", attempt, attempt),
+                )
         # The rows behind it went in on the first pass.
         self.assertEqual(p._pool.inserts, ["turn_1", "turn_2"])
         row = _rows(self.home)[0]
-        self.assertEqual((row["parked"], row["replay_error"], row["error_code"]), (1, "ORA-12899", None))
+        self.assertEqual(
+            (row["parked"], row["replay_error"], row["error_code"]),
+            (1, "ORA-12899", None),
+        )
         self.assertEqual(
             _messages(cm),
-            ["oracle write backlog: row parked after 3 failed attempts to write it again (ORA-12899); "
-             "kind=turn memory_id=turn_0 session=sess-9"],
+            [
+                "oracle write backlog: row parked after 3 failed attempts to write it again (ORA-12899); "
+                "kind=turn memory_id=turn_0 session=sess-9"
+            ],
         )
         # Parked: kept, shown, not tried again.
         p._backlog_pending = True
@@ -828,18 +1033,33 @@ class TestReplay(_Home):
             p._backlog_pending = True
             p._replay_backlog()
         row = _rows(self.home)[0]
-        self.assertEqual((row["memory_id"], row["failures"], row["attempts"], row["parked"]), ("turn_0", 1, 1, 0))
-        self.assertAlmostEqual(row["retry_at"], time.time() + oracle_plugin._BACKLOG_ROW_RETRY_SECS, delta=60)
+        self.assertEqual(
+            (row["memory_id"], row["failures"], row["attempts"], row["parked"]),
+            ("turn_0", 1, 1, 0),
+        )
+        self.assertAlmostEqual(
+            row["retry_at"],
+            time.time() + oracle_plugin._BACKLOG_ROW_RETRY_SECS,
+            delta=60,
+        )
         store = _store(self.home)
         self.assertEqual(store.claim(None, "o1", 5, now=row["retry_at"] - 1), [])
-        self.assertEqual([r["memory_id"] for r in store.claim(None, "o1", 5, now=row["retry_at"] + 1)], ["turn_0"])
+        self.assertEqual(
+            [
+                r["memory_id"]
+                for r in store.claim(None, "o1", 5, now=row["retry_at"] + 1)
+            ],
+            ["turn_0"],
+        )
 
     def test_three_refusals_in_a_row_end_the_pass(self):
         keeper = self.provider(pool=False)
         for n in range(6):
             self._kept(keeper, memory_id=f"turn_{n}")
         p = self.db_provider()
-        p._pool.errors += [RuntimeError("ORA-01653: unable to extend table APP.T") for _ in range(4)]
+        p._pool.errors += [
+            RuntimeError("ORA-01653: unable to extend table APP.T") for _ in range(4)
+        ]
         p._backlog_pending = True
         p._replay_backlog()
         self.assertEqual(p._pool.inserts, [])
@@ -852,8 +1072,10 @@ class TestReplay(_Home):
         p._backlog_not_before = 0.0
         p._replay_backlog()
         self.assertEqual(p._pool.inserts, ["turn_4", "turn_5"])
-        self.assertEqual([(r["memory_id"], r["failures"]) for r in _rows(self.home)],
-                         [("turn_0", 1), ("turn_1", 1), ("turn_2", 1), ("turn_3", 1)])
+        self.assertEqual(
+            [(r["memory_id"], r["failures"]) for r in _rows(self.home)],
+            [("turn_0", 1), ("turn_1", 1), ("turn_2", 1), ("turn_3", 1)],
+        )
 
     def test_an_error_without_a_database_code_counts_once_and_stops_the_pass(self):
         keeper = self.provider(pool=False)
@@ -864,8 +1086,10 @@ class TestReplay(_Home):
         p._backlog_pending = True
         p._replay_backlog()
         self.assertEqual(p._pool.inserts, [])
-        self.assertEqual([(r["memory_id"], r["failures"]) for r in _rows(self.home)],
-                         [("turn_0", 1), ("turn_1", 0)])
+        self.assertEqual(
+            [(r["memory_id"], r["failures"]) for r in _rows(self.home)],
+            [("turn_0", 1), ("turn_1", 0)],
+        )
 
     def test_an_id_too_long_for_the_table_is_a_permanent_error(self):
         self._kept(memory_id="turn_" + "x" * 40)
@@ -874,7 +1098,10 @@ class TestReplay(_Home):
         p._recheck_column_widths = MagicMock()
         p._backlog_pending = True
         p._replay_backlog()
-        self.assertEqual([(r["failures"], r["replay_error"]) for r in _rows(self.home)], [(1, "_IdTooLong")])
+        self.assertEqual(
+            [(r["failures"], r["replay_error"]) for r in _rows(self.home)],
+            [(1, "_IdTooLong")],
+        )
 
     def test_nothing_is_replayed_without_a_pool_or_after_shutdown(self):
         self._kept(memory_id="turn_a")
@@ -903,10 +1130,10 @@ class TestScope(_Home):
 
     def test_a_users_row_is_written_only_by_a_provider_of_its_own_scope(self):
         self._kept_under("u:telegram:42")
-        self.assertEqual(self._replays("global"), 0)          # the operator's
-        self.assertEqual(self._replays("u:telegram:43"), 0)   # another user's
-        self.assertEqual(self._replays("u:TELEGRAM:42"), 0)   # exactly, not nearly
-        self.assertEqual(self._replays(None), 0)              # scoping off
+        self.assertEqual(self._replays("global"), 0)  # the operator's
+        self.assertEqual(self._replays("u:telegram:43"), 0)  # another user's
+        self.assertEqual(self._replays("u:TELEGRAM:42"), 0)  # exactly, not nearly
+        self.assertEqual(self._replays(None), 0)  # scoping off
         self.assertEqual(len(_rows(self.home)), 1)
         self.assertEqual(self._replays("u:telegram:42"), 1)
         self.assertEqual(_rows(self.home), [])
@@ -942,6 +1169,7 @@ class TestScope(_Home):
 
 class _DriverPool(_FakeDb):
     """What the mocked driver hands out as its session pool."""
+
     busy, max = 0, 6
 
     def close(self, *args, **kwargs):
@@ -956,8 +1184,16 @@ class TestScopeBound(_Home):
 
     def setUp(self):
         super().setUp()
-        self.secrets = {"OCI_DB_USER": "MEM", "OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low"}
-        get_secret = patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: self.secrets.get(k, d))
+        self.secrets = {
+            "OCI_DB_USER": "MEM",
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+        }
+        get_secret = patch.object(
+            oracle_plugin,
+            "get_secret",
+            side_effect=lambda k, d=None: self.secrets.get(k, d),
+        )
         get_secret.start()
         self.addCleanup(get_secret.stop)
         oracle_plugin._reset_pool_registry()
@@ -968,7 +1204,11 @@ class TestScopeBound(_Home):
         work and no startup scan. Returns the SessionPool mock."""
         for target, attribute, value in (
             (oracle_plugin.OracleMemoryProvider, "_ensure_schema", lambda self: None),
-            (oracle_plugin.OracleMemoryProvider, "_start_backfill_scan", lambda self: None),
+            (
+                oracle_plugin.OracleMemoryProvider,
+                "_start_backfill_scan",
+                lambda self: None,
+            ),
         ):
             patcher = patch.object(target, attribute, value)
             patcher.start()
@@ -982,8 +1222,13 @@ class TestScopeBound(_Home):
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             keeper._queue_background_insert(**_item(memory_id="turn_a"))
         rows = _rows(self.home)
-        self.assertEqual([(r["memory_id"], r["scoped"], r["attempts"], r["claim_owner"]) for r in rows],
-                         [("turn_a", 0, 0, None)])
+        self.assertEqual(
+            [
+                (r["memory_id"], r["scoped"], r["attempts"], r["claim_owner"])
+                for r in rows
+            ],
+            [("turn_a", 0, 0, None)],
+        )
         return rows
 
     @staticmethod
@@ -996,7 +1241,10 @@ class TestScopeBound(_Home):
             opened = real_store()
             if opened is not None:
                 real_claim = opened.claim
-                opened.claim = lambda *a, **kw: (claims.append(a), real_claim(*a, **kw))[1]
+                opened.claim = lambda *a, **kw: (
+                    claims.append(a),
+                    real_claim(*a, **kw),
+                )[1]
             return opened
 
         p._backlog_store = store
@@ -1004,39 +1252,61 @@ class TestScopeBound(_Home):
 
     def _row_that_cannot_be_written(self, p, db, memory_id):
         """Queue one row for the background writer; *db* fails every attempt."""
-        db.errors = [RuntimeError("DPY-4005: timed out")] * oracle_plugin._BG_INSERT_ATTEMPTS
-        with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm, \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001):
+        db.errors = [
+            RuntimeError("DPY-4005: timed out")
+        ] * oracle_plugin._BG_INSERT_ATTEMPTS
+        with (
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001),
+        ):
             p._queue_background_insert(**_item(memory_id=memory_id))
             _settle(p)
         self.assertEqual(db.errors, [])
         return _messages(cm)
 
-    def test_a_provider_refused_for_its_scope_is_not_opened_again_and_keeps_and_replays_nothing(self):
+    def test_a_provider_refused_for_its_scope_is_not_opened_again_and_keeps_and_replays_nothing(
+        self,
+    ):
         waiting = self._waiting_without_a_scope()
         first, second = _DriverPool(), _DriverPool()
         session_pool = self.driver(first, second)
         self.secrets["HERMES_ORACLE_SCOPE_MODE"] = "required"
         p = oracle_plugin.OracleMemoryProvider()
         self._providers.append(p)
-        p.initialize("sess-1", hermes_home=str(self.home), platform="api_server", gateway_session_key="owui:alice")
-        self.assertEqual((p._scope_id, p._scope_bound, p._initialized), ("u:owui:alice", True, True))
-        _settle(p)  # initialize() found the store file and had the writer look: nothing waits under this scope
+        p.initialize(
+            "sess-1",
+            hermes_home=str(self.home),
+            platform="api_server",
+            gateway_session_key="owui:alice",
+        )
+        self.assertEqual(
+            (p._scope_id, p._scope_bound, p._initialized), ("u:owui:alice", True, True)
+        )
+        _settle(
+            p
+        )  # initialize() found the store file and had the writer look: nothing waits under this scope
         self.assertEqual(_rows(self.home), waiting)
         # The same instance again, now with nothing that names a user: refused.
         with self.assertLogs(oracle_plugin.logger, level="ERROR"):
             p.initialize("sess-2", hermes_home=str(self.home), platform="api_server")
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
-        self.assertEqual((p._pool, p._scope_id, p._scope_bound, p._initialized), (None, None, False, False))
+        self.assertEqual(
+            (p._pool, p._scope_id, p._scope_bound, p._initialized),
+            (None, None, False, False),
+        )
         # A skill event no live provider serves does not open its pool again
         # (#97): the second pool is never asked for, and the event is said.
         p._tuning = _tuning("turn")
         claims = self._claims(p)
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            p.on_skill_lifecycle(action="edited", skill_name="pdf", session_id="sess-gone")
+            p.on_skill_lifecycle(
+                action="edited", skill_name="pdf", session_id="sess-gone"
+            )
         self.assertEqual(len(_messages(cm)), 1)
         self.assertIn("serves a session without memory", _messages(cm)[0])
-        self.assertEqual((session_pool.call_count, p._pool, p._initialized), (1, None, False))
+        self.assertEqual(
+            (session_pool.call_count, p._pool, p._initialized), (1, None, False)
+        )
         self.assertEqual((p._scope_id, p._scope_bound), (None, False))
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
 
@@ -1051,8 +1321,13 @@ class TestScopeBound(_Home):
         self.assertEqual((first.inserts, second.inserts), ([], []))
         self.assertEqual(_rows(self.home), waiting)
         counts = p._backlog_health()
-        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (0, 0, 0))
-        self.assertEqual((p.health()["write_failures"], p.health()["write_drops"]["background"]), (0, 0))
+        self.assertEqual(
+            (counts["kept"], counts["not_kept"], counts["written_again"]), (0, 0, 0)
+        )
+        self.assertEqual(
+            (p.health()["write_failures"], p.health()["write_drops"]["background"]),
+            (0, 0),
+        )
 
     def test_an_open_pool_without_a_bound_scope_keeps_and_replays_nothing(self):
         waiting = self._waiting_without_a_scope()
@@ -1067,35 +1342,52 @@ class TestScopeBound(_Home):
         p._insert.assert_not_called()
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             _fail_ladder(p, _item(memory_id="turn_b"))
-        self.assertTrue(_messages(cm)[0].endswith(" attempt=3/3 kept=no (no memory scope)"), _messages(cm))
+        self.assertTrue(
+            _messages(cm)[0].endswith(" attempt=3/3 kept=no (no memory scope)"),
+            _messages(cm),
+        )
         self.assertEqual(_rows(self.home), waiting)
         health = p.health()["write_backlog"]
-        self.assertEqual((health["kept"], health["not_kept"], health["waiting"]), (0, 1, 1))
+        self.assertEqual(
+            (health["kept"], health["not_kept"], health["waiting"]), (0, 1, 1)
+        )
 
     def test_a_provider_initialized_with_scoping_off_keeps_and_replays(self):
         db = _DriverPool()
         self.driver(db)
         p = oracle_plugin.OracleMemoryProvider()
         self._providers.append(p)
-        p.initialize("sess-1", hermes_home=str(self.home))  # no HERMES_ORACLE_SCOPE_MODE: off
-        self.assertEqual((p._scope_id, p._scope_bound, p._initialized), (None, True, True))
+        p.initialize(
+            "sess-1", hermes_home=str(self.home)
+        )  # no HERMES_ORACLE_SCOPE_MODE: off
+        self.assertEqual(
+            (p._scope_id, p._scope_bound, p._initialized), (None, True, True)
+        )
         self.assertTrue(p._backlog_scope_known())
         self.assertEqual(
             self._row_that_cannot_be_written(p, db, "turn_a"),
-            ["oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_a session=sess-9 "
-             "attempt=3/3 kept=yes"],
+            [
+                "oracle background insert failed: DPY-4005: timed out; kind=turn memory_id=turn_a session=sess-9 "
+                "attempt=3/3 kept=yes"
+            ],
         )
-        self.assertEqual([(r["memory_id"], r["scoped"], r["scope_id"]) for r in _rows(self.home)],
-                         [("turn_a", 0, None)])
+        self.assertEqual(
+            [(r["memory_id"], r["scoped"], r["scope_id"]) for r in _rows(self.home)],
+            [("turn_a", 0, None)],
+        )
         # The next write that works brings the kept row along.
         claims = self._claims(p)
         p._queue_background_insert(**_item(memory_id="turn_b"))
         _settle(p)
-        self.assertEqual([c[0] for c in claims][:1], [None])  # the scope it claims under: none
+        self.assertEqual(
+            [c[0] for c in claims][:1], [None]
+        )  # the scope it claims under: none
         self.assertEqual(db.inserts, ["turn_b", "turn_a"])
         self.assertEqual(_rows(self.home), [])
         counts = p._backlog_health()
-        self.assertEqual((counts["kept"], counts["not_kept"], counts["written_again"]), (1, 0, 1))
+        self.assertEqual(
+            (counts["kept"], counts["not_kept"], counts["written_again"]), (1, 0, 1)
+        )
 
 
 class TestBounds(_Home):
@@ -1107,7 +1399,9 @@ class TestBounds(_Home):
 
     def _keep(self, p, n, content="x" * 100):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            p._queue_background_insert(**_item(memory_id=f"turn_{n}", session_id=f"sess-{n}", content=content))
+            p._queue_background_insert(
+                **_item(memory_id=f"turn_{n}", session_id=f"sess-{n}", content=content)
+            )
         return _messages(cm)
 
     def test_rows_the_oldest_waiting_row_is_evicted_with_a_warning_and_a_count(self):
@@ -1118,14 +1412,20 @@ class TestBounds(_Home):
             messages = self._keep(p, 3, content=SECRET)
         self.assertEqual(
             messages,
-            ["oracle write backlog: evicted the oldest waiting row to make room; "
-             "kind=turn memory_id=turn_0 session=sess-0",
-             "oracle background insert dropped: provider not initialized; kind=turn memory_id=turn_3 "
-             "session=sess-3 kept=yes"],
+            [
+                "oracle write backlog: evicted the oldest waiting row to make room; "
+                "kind=turn memory_id=turn_0 session=sess-0",
+                "oracle background insert dropped: provider not initialized; kind=turn memory_id=turn_3 "
+                "session=sess-3 kept=yes",
+            ],
         )
-        self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_1", "turn_2", "turn_3"])
+        self.assertEqual(
+            [r["memory_id"] for r in _rows(self.home)], ["turn_1", "turn_2", "turn_3"]
+        )
         health = p.health()["write_backlog"]
-        self.assertEqual((health["waiting"], health["evicted"], health["kept"]), (3, 1, 4))
+        self.assertEqual(
+            (health["waiting"], health["evicted"], health["kept"]), (3, 1, 4)
+        )
 
     def test_bytes(self):
         p = self.provider(pool=False)
@@ -1134,8 +1434,13 @@ class TestBounds(_Home):
                 self._keep(p, n, content="y" * 1000)
             self.assertEqual(p.health()["write_backlog"]["evicted"], 0)
             messages = self._keep(p, 2, content="é" * 600)  # 1200 bytes
-        self.assertEqual(len([m for m in messages if m.startswith("oracle write backlog: evicted")]), 1)
-        self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_1", "turn_2"])
+        self.assertEqual(
+            len([m for m in messages if m.startswith("oracle write backlog: evicted")]),
+            1,
+        )
+        self.assertEqual(
+            [r["memory_id"] for r in _rows(self.home)], ["turn_1", "turn_2"]
+        )
         health = p.health()["write_backlog"]
         self.assertEqual(health["evicted"], 1)
         self.assertLessEqual(health["bytes"], 2500)
@@ -1145,7 +1450,9 @@ class TestBounds(_Home):
         p = self.provider(pool=False)
         with patch.object(oracle_plugin, "_BACKLOG_MAX_BYTES", 500):
             messages = self._keep(p, 0, content="z" * 600)
-        self.assertTrue(messages[0].endswith(" kept=no (row larger than the store)"), messages[0])
+        self.assertTrue(
+            messages[0].endswith(" kept=no (row larger than the store)"), messages[0]
+        )
 
     def test_a_parked_row_is_evicted_only_when_no_row_is_waiting(self):
         p = self.provider(pool=False)
@@ -1157,7 +1464,9 @@ class TestBounds(_Home):
         conn.close()
         with patch.object(oracle_plugin, "_BACKLOG_MAX_ROWS", 2):
             self._keep(p, 2)
-            self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_0", "turn_2"])
+            self.assertEqual(
+                [r["memory_id"] for r in _rows(self.home)], ["turn_0", "turn_2"]
+            )
         with patch.object(oracle_plugin, "_BACKLOG_MAX_ROWS", 1):
             self._keep(p, 3)
         self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_3"])
@@ -1177,7 +1486,9 @@ class TestTwoProcesses(_Home):
     def test_a_row_claimed_by_one_pass_is_not_taken_by_another(self):
         first = self.a.claim(None, "proc-a", 3)
         second = self.b.claim(None, "proc-b", 3)
-        self.assertEqual([r["memory_id"] for r in first], ["turn_0", "turn_1", "turn_2"])
+        self.assertEqual(
+            [r["memory_id"] for r in first], ["turn_0", "turn_1", "turn_2"]
+        )
         self.assertEqual([r["memory_id"] for r in second], ["turn_3"])
         self.assertEqual(self.b.claim(None, "proc-c", 3), [])
         # Only the owner of a claim may write the row.
@@ -1186,8 +1497,15 @@ class TestTwoProcesses(_Home):
 
     def test_an_expired_claim_is_taken_again(self):
         now = time.time()
-        self.a.claim(None, "proc-a", 4, now=now - oracle_plugin._BACKLOG_CLAIM_LEASE_SECS - 1)
-        self.assertEqual(self.b.claim(None, "proc-b", 4, now=now - oracle_plugin._BACKLOG_CLAIM_LEASE_SECS + 5), [])
+        self.a.claim(
+            None, "proc-a", 4, now=now - oracle_plugin._BACKLOG_CLAIM_LEASE_SECS - 1
+        )
+        self.assertEqual(
+            self.b.claim(
+                None, "proc-b", 4, now=now - oracle_plugin._BACKLOG_CLAIM_LEASE_SECS + 5
+            ),
+            [],
+        )
         taken = self.b.claim(None, "proc-b", 4, now=now)
         self.assertEqual(len(taken), 4)
         # The first owner lost its claim with the lease.
@@ -1240,16 +1558,22 @@ class TestWriterThread(_Home):
         p._insert = insert
         return calls
 
-    def test_kept_rows_are_written_again_after_the_next_good_write_on_the_writer_thread(self):
+    def test_kept_rows_are_written_again_after_the_next_good_write_on_the_writer_thread(
+        self,
+    ):
         p = self.provider()
         fail = {"on": True}
         calls = self._insert_recorder(p, fail)
-        with patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._queue_background_insert(**_item(memory_id="turn_a"))
             p._queue_background_insert(**_item(memory_id="turn_b"))
             _settle(p)
-        self.assertEqual([r["memory_id"] for r in _rows(self.home)], ["turn_a", "turn_b"])
+        self.assertEqual(
+            [r["memory_id"] for r in _rows(self.home)], ["turn_a", "turn_b"]
+        )
         fail["on"] = False
         p._queue_background_insert(**_item(memory_id="turn_c"))
         _settle(p)
@@ -1258,7 +1582,9 @@ class TestWriterThread(_Home):
         self.assertNotEqual(p._write_worker.ident, threading.get_ident())
         self.assertEqual(_rows(self.home), [])
         health = p.health()["write_backlog"]
-        self.assertEqual((health["kept"], health["written_again"], health["waiting"]), (2, 2, 0))
+        self.assertEqual(
+            (health["kept"], health["written_again"], health["waiting"]), (2, 2, 0)
+        )
 
     def test_a_good_write_with_nothing_waiting_starts_no_replay(self):
         p = self.provider()
@@ -1283,18 +1609,28 @@ class TestWriterThread(_Home):
         p = oracle_plugin.OracleMemoryProvider()
         self._providers.append(p)
         secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "U"}
-        with patch.object(oracle_plugin, "get_secret", lambda k, d=None: secrets.get(k, d)), \
-                patch.object(p, "_initialize_pool_locked", lambda *a: setattr(p, "_pool", MagicMock())), \
-                patch.object(p, "_wake_backlog_replay") as wake:
+        with (
+            patch.object(
+                oracle_plugin, "get_secret", lambda k, d=None: secrets.get(k, d)
+            ),
+            patch.object(
+                p,
+                "_initialize_pool_locked",
+                lambda *a: setattr(p, "_pool", MagicMock()),
+            ),
+            patch.object(p, "_wake_backlog_replay") as wake,
+        ):
             p.initialize("sess-1", hermes_home=str(self.home))
         wake.assert_called_once_with()
         self.assertTrue(p._scope_bound)
 
     def test_initialize_without_a_pool_wakes_nothing(self):
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", lambda k, d=None: d), \
-                patch.object(p, "_wake_backlog_replay") as wake, \
-                self.assertLogs(oracle_plugin.logger, level="ERROR"):
+        with (
+            patch.object(oracle_plugin, "get_secret", lambda k, d=None: d),
+            patch.object(p, "_wake_backlog_replay") as wake,
+            self.assertLogs(oracle_plugin.logger, level="ERROR"),
+        ):
             p.initialize("sess-1", hermes_home=str(self.home))
         wake.assert_not_called()
         self.assertTrue(p._scope_bound)  # the scope was bound before the pool failed
@@ -1351,8 +1687,10 @@ class TestWriterThread(_Home):
         p._write_worker.join(10)
         self.assertFalse(p._write_worker.is_alive())
         self.assertEqual(order, ["kept_0"])
-        self.assertEqual([(r["memory_id"], r["claim_owner"]) for r in _rows(self.home)],
-                         [("kept_1", None), ("kept_2", None)])
+        self.assertEqual(
+            [(r["memory_id"], r["claim_owner"]) for r in _rows(self.home)],
+            [("kept_1", None), ("kept_2", None)],
+        )
 
 
 class TestSuccessPath(_Home):
@@ -1372,13 +1710,32 @@ class TestSuccessPath(_Home):
 
             return patch.object(oracle_plugin._WriteBacklog, name, wrapper)
 
-        with spy("_open"), spy("exists"), spy("keep"), spy("claim"), spy("stats"), \
-                patch.object(oracle_plugin.sqlite3, "connect", side_effect=AssertionError("store opened")), \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            spy("_open"),
+            spy("exists"),
+            spy("keep"),
+            spy("claim"),
+            spy("stats"),
+            patch.object(
+                oracle_plugin.sqlite3,
+                "connect",
+                side_effect=AssertionError("store opened"),
+            ),
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p._wake_backlog_replay()  # what initialize() does once it has a pool
             p.sync_turn("please remember that the deploy window is Tuesday", "noted")
-            p.on_session_end([{"role": "user", "content": "a message long enough to be kept as session notes"}])
-            p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
+            p.on_session_end(
+                [
+                    {
+                        "role": "user",
+                        "content": "a message long enough to be kept as session notes",
+                    }
+                ]
+            )
+            p._on_skill_lifecycle_impl(
+                action="used", skill_name="pdf", session_id="sess-1"
+            )
             _settle(p)
         self.assertEqual(p._insert.call_count, 3)
         # One look for the file at start-up; no other call into the store, on any thread.
@@ -1390,12 +1747,23 @@ class TestSuccessPath(_Home):
         p = self.provider()
         self.assertEqual(
             p.health()["write_backlog"],
-            {"store": "none", "waiting": 0, "parked": 0, "bytes": 0, "kept": 0, "written_again": 0,
-             "already_stored": 0, "evicted": 0, "not_kept": 0},
+            {
+                "store": "none",
+                "waiting": 0,
+                "parked": 0,
+                "bytes": 0,
+                "kept": 0,
+                "written_again": 0,
+                "already_stored": 0,
+                "evicted": 0,
+                "not_kept": 0,
+            },
         )
         self.assertEqual(sorted(f.name for f in self.home.iterdir()), [])
 
-    def test_the_callers_thread_does_no_store_work_while_the_writer_keeps_and_replays(self):
+    def test_the_callers_thread_does_no_store_work_while_the_writer_keeps_and_replays(
+        self,
+    ):
         p = self.provider()
         fail = {"on": True}
         store_threads = set()
@@ -1410,9 +1778,11 @@ class TestSuccessPath(_Home):
                 raise RuntimeError("DPY-4005: timed out")
 
         p._insert = insert
-        with patch.object(oracle_plugin._WriteBacklog, "_open", spy_open), \
-                patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(oracle_plugin._WriteBacklog, "_open", spy_open),
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.001),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             p.sync_turn("please remember that the deploy window is Tuesday", "noted")
             _settle(p)
             fail["on"] = False
@@ -1431,20 +1801,45 @@ class TestReporting(_Home):
         health = p.health()
         self.assertEqual(health["write_failures"], 2)
         backlog = health["write_backlog"]
-        self.assertEqual((backlog["store"], backlog["waiting"], backlog["parked"]), ("ok", 2, 0))
+        self.assertEqual(
+            (backlog["store"], backlog["waiting"], backlog["parked"]), ("ok", 2, 0)
+        )
         self.assertGreater(backlog["bytes"], 7)
-        self.assertEqual((backlog["kept"], backlog["written_again"], backlog["already_stored"],
-                          backlog["evicted"], backlog["not_kept"]), (2, 0, 0, 0, 0))
+        self.assertEqual(
+            (
+                backlog["kept"],
+                backlog["written_again"],
+                backlog["already_stored"],
+                backlog["evicted"],
+                backlog["not_kept"],
+            ),
+            (2, 0, 0, 0, 0),
+        )
         # Counts only: the scope names a user, the rows hold text.
-        self.assertEqual(set(backlog), {"store", "waiting", "parked", "bytes", "kept", "written_again",
-                                        "already_stored", "evicted", "not_kept"})
+        self.assertEqual(
+            set(backlog),
+            {
+                "store",
+                "waiting",
+                "parked",
+                "bytes",
+                "kept",
+                "written_again",
+                "already_stored",
+                "evicted",
+                "not_kept",
+            },
+        )
 
     def test_the_note_says_how_many_rows_are_kept(self):
         p = self.provider()
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
             _fail_ladder(p, _item(memory_id="turn_a"))
-            with patch.object(oracle_plugin._WriteBacklog, "keep",
-                              side_effect=oracle_plugin._BacklogUnavailable("store locked")):
+            with patch.object(
+                oracle_plugin._WriteBacklog,
+                "keep",
+                side_effect=oracle_plugin._BacklogUnavailable("store locked"),
+            ):
                 _fail_ladder(p, _item(memory_id="turn_b"))
         self.assertEqual(
             p._write_loss_note(),
@@ -1458,7 +1853,11 @@ class TestReporting(_Home):
     def test_the_note_says_zero_when_nothing_was_kept(self):
         p = oracle_plugin.OracleMemoryProvider()
         p._record_drop("lifecycle")
-        self.assertTrue(p._write_loss_note().endswith("write_failures=0. Kept in a local store to be written again: 0."))
+        self.assertTrue(
+            p._write_loss_note().endswith(
+                "write_failures=0. Kept in a local store to be written again: 0."
+            )
+        )
 
     def test_the_summary_says_how_many_rows_are_kept(self):
         p = self.provider()
@@ -1474,9 +1873,20 @@ class TestReporting(_Home):
 
     def test_a_session_note_that_was_not_built_says_it_was_not_kept(self):
         p = self.provider()
-        with patch.object(p, "_queue_background_insert", side_effect=RuntimeError("boom")), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            p.on_session_end([{"role": "user", "content": "a message long enough to be kept as session notes"}])
+        with (
+            patch.object(
+                p, "_queue_background_insert", side_effect=RuntimeError("boom")
+            ),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
+            p.on_session_end(
+                [
+                    {
+                        "role": "user",
+                        "content": "a message long enough to be kept as session notes",
+                    }
+                ]
+            )
         self.assertEqual(
             _messages(cm)[0],
             "oracle background insert dropped: session note not built (boom); kind=session_end memory_id=- "
@@ -1494,7 +1904,9 @@ class TestReporting(_Home):
             p._replay_backlog()
         self.assertEqual(
             _messages(cm),
-            ["oracle write backlog: 1 kept row(s) written again, 0 found already stored, 0 failed"],
+            [
+                "oracle write backlog: 1 kept row(s) written again, 0 found already stored, 0 failed"
+            ],
         )
         self.assertEqual(cm.records[0].levelname, "INFO")
 

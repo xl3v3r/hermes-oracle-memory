@@ -8,7 +8,7 @@ root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 
@@ -25,12 +25,19 @@ class TestLoadSkillList(unittest.TestCase):
         """Verify pagination offset, page size limit, and 'more' flag calculation."""
         # 51 rows (one per distinct name) -> more is True
         rows = [
-            (f"skill-{i:03d}", "cat", f"[skill_ingest] [skill:skill-{i:03d}] skill-{i:03d} — Description {i}\nWhen to use: always", 1)
+            (
+                f"skill-{i:03d}",
+                "cat",
+                f"[skill_ingest] [skill:skill-{i:03d}] skill-{i:03d} — Description {i}\nWhen to use: always",
+                1,
+            )
             for i in range(51)
         ]
         self.mock_cursor.fetchall.return_value = rows
 
-        raw_res = self.provider.handle_tool_call("oracle_load_skill", {"action": "list", "offset": 100})
+        raw_res = self.provider.handle_tool_call(
+            "oracle_load_skill", {"action": "list", "offset": 100}
+        )
         res = json.loads(raw_res)
 
         self.assertEqual(res["offset"], 100)
@@ -39,7 +46,10 @@ class TestLoadSkillList(unittest.TestCase):
         self.assertEqual(len(res["skills"]), 50)
         self.assertEqual(res["skills"][0]["name"], "skill-000")
         self.assertEqual(res["skills"][0]["description"], "Description 0")
-        sql, binds = self.mock_cursor.execute.call_args[0][0], self.mock_cursor.execute.call_args[0][1]
+        sql, binds = (
+            self.mock_cursor.execute.call_args[0][0],
+            self.mock_cursor.execute.call_args[0][1],
+        )
         self.assertEqual(binds["o"], 100)
         self.assertEqual(binds["limit"], 51)
         # Paging is over distinct names (one row per name), so pages never repeat a name.
@@ -51,7 +61,9 @@ class TestLoadSkillList(unittest.TestCase):
             ("dup", "cat", "[skill_ingest] [skill:dup] dup — Two copies", 2),
             ("one", "cat", "[skill_ingest] [skill:one] one — One copy", 1),
         ]
-        res = json.loads(self.provider.handle_tool_call("oracle_load_skill", {"action": "list"}))
+        res = json.loads(
+            self.provider.handle_tool_call("oracle_load_skill", {"action": "list"})
+        )
         self.assertEqual(res["skills"][0]["copies"], 2)
         self.assertNotIn("copies", res["skills"][1])
 
@@ -83,22 +95,37 @@ class TestLoadSkillList(unittest.TestCase):
         ]
         self.mock_cursor.fetchall.return_value = rows
 
-        raw_res = self.provider.handle_tool_call("oracle_load_skill", {"action": "list", "filter": "tools"})
+        raw_res = self.provider.handle_tool_call(
+            "oracle_load_skill", {"action": "list", "filter": "tools"}
+        )
         res = json.loads(raw_res)
 
         self.assertEqual(res["count_in_page"], 4)
         self.assertEqual(res["skills"][0]["description"], "Standardize address formats")
-        self.assertEqual(res["skills"][1]["description"], "Convert markdown to HTML tables")
-        self.assertEqual(res["skills"][2]["description"], "Simple plain description line")
-        self.assertEqual(res["skills"][3]["description"], "Validate and standardize US postal addresses")
+        self.assertEqual(
+            res["skills"][1]["description"], "Convert markdown to HTML tables"
+        )
+        self.assertEqual(
+            res["skills"][2]["description"], "Simple plain description line"
+        )
+        self.assertEqual(
+            res["skills"][3]["description"],
+            "Validate and standardize US postal addresses",
+        )
 
     def test_filter_applies_sql_filter_without_full_scan(self):
         """Verify filter parameter passes SQL LIKE bind and avoids pulling full corpus."""
         self.mock_cursor.fetchall.return_value = [
-            ("apple-notes", "apple", "[skill_ingest] [skill:apple-notes] apple-notes — Export notes\nWhen to use: export")
+            (
+                "apple-notes",
+                "apple",
+                "[skill_ingest] [skill:apple-notes] apple-notes — Export notes\nWhen to use: export",
+            )
         ]
 
-        raw_res = self.provider.handle_tool_call("oracle_load_skill", {"action": "list", "filter": "apple"})
+        raw_res = self.provider.handle_tool_call(
+            "oracle_load_skill", {"action": "list", "filter": "apple"}
+        )
         res = json.loads(raw_res)
 
         # Check executed query contained SQL filter

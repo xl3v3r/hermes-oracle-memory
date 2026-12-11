@@ -1,5 +1,6 @@
 """Handoff rows (1.1.1.3): caller-chosen memory_id (upsert) and metadata.tags,
 plus the exact-read oracle_get tool. All DB access is mocked."""
+
 import json
 import os
 import sys
@@ -38,7 +39,9 @@ def _writes_only(p):
 class TestNormalizers(unittest.TestCase):
     def test_tags_list_string_json_and_csv(self):
         n = oracle_plugin._normalize_tags
-        self.assertEqual(n(["Handoff", " project:X ", "handoff"]), ["handoff", "project:x"])
+        self.assertEqual(
+            n(["Handoff", " project:X ", "handoff"]), ["handoff", "project:x"]
+        )
         self.assertEqual(n("handoff, project:x"), ["handoff", "project:x"])
         self.assertEqual(n('["a","B"]'), ["a", "b"])
         self.assertEqual(n(None), [])
@@ -59,10 +62,26 @@ class TestNormalizers(unittest.TestCase):
 
     def test_memory_id(self):
         m = oracle_plugin._normalize_memory_id
-        for ok in ("handoff:oracle-plugin:release", "fact_abc123", "wal_20261017_user_lang", "a", "user@host/x.y"):
+        for ok in (
+            "handoff:oracle-plugin:release",
+            "fact_abc123",
+            "wal_20261017_user_lang",
+            "a",
+            "user@host/x.y",
+        ):
             self.assertEqual(m(ok), ok)
         self.assertEqual(m("  padded  "), "padded")
-        for bad in ("", "   ", None, 7, ":leading", "has space", "x" * 129, "semi;colon", "quote'"):
+        for bad in (
+            "",
+            "   ",
+            None,
+            7,
+            ":leading",
+            "has space",
+            "x" * 129,
+            "semi;colon",
+            "quote'",
+        ):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 m(bad)
 
@@ -82,7 +101,11 @@ class TestNormalizers(unittest.TestCase):
 class TestAddWithMemoryIdAndTags(unittest.TestCase):
     def test_add_with_tags_stores_metadata_tags(self):
         p, _, cur = _provider()
-        out = json.loads(p.handle_tool_call("oracle_add", {"content": "fact one", "tags": ["Handoff", "project:x"]}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_add", {"content": "fact one", "tags": ["Handoff", "project:x"]}
+            )
+        )
         self.assertEqual(out["tags"], ["handoff", "project:x"])
         self.assertTrue(out["memory_id"].startswith("fact_"))
         sql, binds = cur.execute.call_args[0]
@@ -91,7 +114,11 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
             json.loads(binds[7]),
             # #133: the writing host's id, so the startup scan can claim the
             # row if it ever has to be stored without an embedding.
-            {"kind": "tool", "host": oracle_plugin.get_host_id(), "tags": ["handoff", "project:x"]},
+            {
+                "kind": "tool",
+                "host": oracle_plugin.get_host_id(),
+                "tags": ["handoff", "project:x"],
+            },
         )
 
     def test_add_with_memory_id_inserts_when_absent(self):
@@ -99,7 +126,12 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
         _writes_only(p)
         out = json.loads(
             p.handle_tool_call(
-                "oracle_add", {"content": "state: X", "memory_id": "handoff:proj:topic", "tags": ["handoff"]}
+                "oracle_add",
+                {
+                    "content": "state: X",
+                    "memory_id": "handoff:proj:topic",
+                    "tags": ["handoff"],
+                },
             )
         )
         self.assertEqual(out["memory_id"], "handoff:proj:topic")
@@ -114,7 +146,12 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
         _writes_only(p)
         out = json.loads(
             p.handle_tool_call(
-                "oracle_add", {"content": "state: Y", "memory_id": "handoff:proj:topic", "tags": ["handoff", "p"]}
+                "oracle_add",
+                {
+                    "content": "state: Y",
+                    "memory_id": "handoff:proj:topic",
+                    "tags": ["handoff", "p"],
+                },
             )
         )
         self.assertTrue(out["upserted"])
@@ -125,14 +162,20 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
         self.assertEqual(cur.execute.call_count, 2)
         # The UPDATE by name, not by position: #140 added a read of the row's
         # metadata shape after it, inside the same transaction.
-        sql, binds = next(c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0])
+        sql, binds = next(
+            c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0]
+        )
         self.assertIn("JSON_TRANSFORM", sql)
         self.assertEqual(binds["id"], "handoff:proj:topic")
         self.assertEqual(json.loads(binds["tags"]), ["handoff", "p"])
 
     def test_add_upsert_without_tags_keeps_existing_tags(self):
         p, _, cur = _provider(rowcount=1)
-        json.loads(p.handle_tool_call("oracle_add", {"content": "state: Z", "memory_id": "handoff:a"}))
+        json.loads(
+            p.handle_tool_call(
+                "oracle_add", {"content": "state: Z", "memory_id": "handoff:a"}
+            )
+        )
         sql, binds = cur.execute.call_args[0]
         self.assertNotIn("JSON_TRANSFORM", sql)
         self.assertNotIn("tags", binds)
@@ -146,10 +189,16 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
             calls["n"] += 1
             if "INSERT" in sql:
                 cur.rowcount = 1  # the concurrent writer's row now exists
-                raise Exception("ORA-00001: unique constraint (HERMES_AGENT_MEMORY.SYS_C001) violated")
+                raise Exception(
+                    "ORA-00001: unique constraint (HERMES_AGENT_MEMORY.SYS_C001) violated"
+                )
 
         cur.execute.side_effect = execute
-        out = json.loads(p.handle_tool_call("oracle_add", {"content": "s", "memory_id": "handoff:race"}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_add", {"content": "s", "memory_id": "handoff:race"}
+            )
+        )
         self.assertTrue(out["upserted"])
         self.assertEqual(calls["n"], 3)  # UPDATE(0 rows) -> INSERT(dup) -> UPDATE
         self.assertFalse(p._onnx_in_cooldown())
@@ -159,23 +208,35 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
 
         def execute(sql, binds=None):
             if "INSERT" in sql:
-                raise Exception("ORA-00001: unique constraint (HERMES_AGENT_MEMORY.SYS_C001) violated")
+                raise Exception(
+                    "ORA-00001: unique constraint (HERMES_AGENT_MEMORY.SYS_C001) violated"
+                )
 
         cur.execute.side_effect = execute  # every UPDATE matches 0 rows
-        out = p.handle_tool_call("oracle_add", {"content": "s", "memory_id": "handoff:gone"})
+        out = p.handle_tool_call(
+            "oracle_add", {"content": "s", "memory_id": "handoff:gone"}
+        )
         self.assertNotIn('"upserted": true', out)
         self.assertIn("concurrent delete", out)
 
     def test_memory_id_with_multiple_facts_is_rejected(self):
         p, _, cur = _provider()
-        out = p.handle_tool_call("oracle_add", {"facts": ["a", "b"], "memory_id": "handoff:x"})
+        out = p.handle_tool_call(
+            "oracle_add", {"facts": ["a", "b"], "memory_id": "handoff:x"}
+        )
         self.assertIn("single fact", out)
         cur.execute.assert_not_called()
 
     def test_invalid_memory_id_and_tags_are_tool_errors(self):
         p, _, cur = _provider()
-        self.assertIn("memory_id must", p.handle_tool_call("oracle_add", {"content": "a", "memory_id": "bad id"}))
-        self.assertIn("tag too long", p.handle_tool_call("oracle_add", {"content": "a", "tags": ["x" * 80]}))
+        self.assertIn(
+            "memory_id must",
+            p.handle_tool_call("oracle_add", {"content": "a", "memory_id": "bad id"}),
+        )
+        self.assertIn(
+            "tag too long",
+            p.handle_tool_call("oracle_add", {"content": "a", "tags": ["x" * 80]}),
+        )
         cur.execute.assert_not_called()
 
     def test_batch_add_carries_tags(self):
@@ -192,11 +253,17 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
 class TestUpdateTags(unittest.TestCase):
     def test_tags_only_update(self):
         p, _, cur = _provider(rowcount=1)
-        out = json.loads(p.handle_tool_call("oracle_update", {"memory_id": "handoff:x", "tags": ["done"]}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_update", {"memory_id": "handoff:x", "tags": ["done"]}
+            )
+        )
         self.assertEqual(out["tags"], ["done"])
         # The UPDATE by name, not by position: #138 added a read of the row's
         # metadata shape after it, inside the same transaction.
-        sql, binds = next(c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0])
+        sql, binds = next(
+            c[0] for c in cur.execute.call_args_list if "UPDATE" in c[0][0]
+        )
         self.assertIn("JSON_TRANSFORM", sql)
         self.assertNotIn("VECTOR_EMBEDDING", sql)  # no re-embed when content unchanged
         self.assertEqual(binds, {"id": "handoff:x", "tags": '["done"]'})
@@ -205,29 +272,46 @@ class TestUpdateTags(unittest.TestCase):
         p, _, cur = _provider(rowcount=1)
         p._onnx_mark_failed("ORA-40284: model does not exist")
         self.assertTrue(p._onnx_in_cooldown())
-        out = json.loads(p.handle_tool_call("oracle_update", {"memory_id": "handoff:x", "tags": []}))
+        out = json.loads(
+            p.handle_tool_call("oracle_update", {"memory_id": "handoff:x", "tags": []})
+        )
         self.assertEqual(out["tags"], [])
 
     def test_update_requires_content_or_tags(self):
         p, _, _ = _provider()
-        self.assertIn("required", p.handle_tool_call("oracle_update", {"memory_id": "m1"}))
+        self.assertIn(
+            "required", p.handle_tool_call("oracle_update", {"memory_id": "m1"})
+        )
 
     def test_update_missing_row(self):
         p, _, cur = _provider(rowcount=0)
         cur.fetchone.return_value = (0,)  # not a skill-corpus row either
-        self.assertIn("Memory not found", p.handle_tool_call("oracle_update", {"memory_id": "nope", "tags": ["a"]}))
+        self.assertIn(
+            "Memory not found",
+            p.handle_tool_call("oracle_update", {"memory_id": "nope", "tags": ["a"]}),
+        )
 
 
 class TestOracleGet(unittest.TestCase):
     ROW = (
-        "handoff:proj:topic", "sess-1", "agent-1", "fact", "memory", "state: X",
+        "handoff:proj:topic",
+        "sess-1",
+        "agent-1",
+        "fact",
+        "memory",
+        "state: X",
         {"kind": "tool", "tags": ["handoff", "project:proj"]},
-        datetime(2026, 11, 14, 20, 0, tzinfo=timezone.utc), None,
+        datetime(2026, 11, 14, 20, 0, tzinfo=timezone.utc),
+        None,
     )
 
     def test_get_by_id_reports_missing(self):
         p, _, cur = _provider(fetch=[self.ROW])
-        out = json.loads(p.handle_tool_call("oracle_get", {"memory_ids": ["handoff:proj:topic", "handoff:gone"]}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_get", {"memory_ids": ["handoff:proj:topic", "handoff:gone"]}
+            )
+        )
         self.assertEqual(out["count"], 1)
         self.assertEqual(out["missing"], ["handoff:gone"])
         r = out["results"][0]
@@ -248,19 +332,32 @@ class TestOracleGet(unittest.TestCase):
             p, _, cur = _provider(fetch=[])
             json.loads(p.handle_tool_call("oracle_get", {"memory_ids": raw}))
             _, binds = cur.execute.call_args[0]
-            self.assertEqual([binds[k] for k in sorted(b for b in binds if b.startswith("m"))], want, raw)
+            self.assertEqual(
+                [binds[k] for k in sorted(b for b in binds if b.startswith("m"))],
+                want,
+                raw,
+            )
 
     def test_get_truncated_by_limit_does_not_report_missing(self):
         p, _, _ = _provider(fetch=[self.ROW])
-        out = json.loads(p.handle_tool_call(
-            "oracle_get", {"memory_ids": ["handoff:proj:topic", "handoff:b", "handoff:c"], "limit": 1}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_get",
+                {
+                    "memory_ids": ["handoff:proj:topic", "handoff:b", "handoff:c"],
+                    "limit": 1,
+                },
+            )
+        )
         self.assertTrue(out["truncated"])
         self.assertNotIn("missing", out)
 
     def test_get_ids_with_tags_defaults_limit_to_id_count(self):
         ids = [f"handoff:{i}" for i in range(30)]
         p, _, cur = _provider(fetch=[self.ROW])
-        out = json.loads(p.handle_tool_call("oracle_get", {"memory_ids": ids, "tags": ["handoff"]}))
+        out = json.loads(
+            p.handle_tool_call("oracle_get", {"memory_ids": ids, "tags": ["handoff"]})
+        )
         _, binds = cur.execute.call_args[0]
         self.assertEqual(binds["lim"], 30)
         self.assertNotIn("truncated", out)
@@ -268,7 +365,12 @@ class TestOracleGet(unittest.TestCase):
 
     def test_get_by_tags_any(self):
         p, _, cur = _provider(fetch=[self.ROW])
-        json.loads(p.handle_tool_call("oracle_get", {"tags": ["Handoff", "x"], "tag_match": "any", "limit": 500}))
+        json.loads(
+            p.handle_tool_call(
+                "oracle_get",
+                {"tags": ["Handoff", "x"], "tag_match": "any", "limit": 500},
+            )
+        )
         sql, binds = cur.execute.call_args[0]
         self.assertIn(" OR ", sql)
         self.assertEqual(binds["tg0"], "handoff")
@@ -279,14 +381,18 @@ class TestOracleGet(unittest.TestCase):
         lob.read.return_value = '{"tags":["a"]}'
         row = self.ROW[:5] + (lob, '{"tags":["a"]}') + self.ROW[7:]
         p, _, _ = _provider(fetch=[row])
-        out = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "handoff:proj:topic"}))
+        out = json.loads(
+            p.handle_tool_call("oracle_get", {"memory_id": "handoff:proj:topic"})
+        )
         self.assertEqual(out["results"][0]["content"], '{"tags":["a"]}')
         self.assertEqual(out["results"][0]["tags"], ["a"])
 
     def test_get_needs_a_selector(self):
         p, _, cur = _provider()
         self.assertIn("needs memory_id", p.handle_tool_call("oracle_get", {}))
-        self.assertIn("needs memory_id", p.handle_tool_call("oracle_get", {"agent_id": "a"}))
+        self.assertIn(
+            "needs memory_id", p.handle_tool_call("oracle_get", {"agent_id": "a"})
+        )
         cur.execute.assert_not_called()
 
     def test_get_works_during_onnx_cooldown(self):
@@ -297,7 +403,9 @@ class TestOracleGet(unittest.TestCase):
 
     def test_get_empty(self):
         p, _, _ = _provider(fetch=[])
-        out = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "handoff:none"}))
+        out = json.loads(
+            p.handle_tool_call("oracle_get", {"memory_id": "handoff:none"})
+        )
         self.assertEqual(out["count"], 0)
         self.assertEqual(out["missing"], ["handoff:none"])
 
@@ -319,10 +427,18 @@ class TestSearchTags(unittest.TestCase):
     def test_search_results_with_datetime_serialize(self):
         p, _, _ = _provider()
         p._search = MagicMock(
-            return_value=[{"memory_id": "a", "content": "c", "score": 0.5,
-                           "created_at": datetime(2026, 11, 1, tzinfo=timezone.utc)}]
+            return_value=[
+                {
+                    "memory_id": "a",
+                    "content": "c",
+                    "score": 0.5,
+                    "created_at": datetime(2026, 11, 1, tzinfo=timezone.utc),
+                }
+            ]
         )
-        out = json.loads(p.handle_tool_call("oracle_search", {"query": "c", "tags": "handoff"}))
+        out = json.loads(
+            p.handle_tool_call("oracle_search", {"query": "c", "tags": "handoff"})
+        )
         self.assertEqual(out["results"][0]["created_at"], "2026-11-01T00:00:00+00:00")
         self.assertEqual(p._search.call_args.kwargs["tags"], ["handoff"])
 
@@ -331,7 +447,9 @@ class TestSearchTags(unittest.TestCase):
         self.assertIn("memory_id", by_name["oracle_add"]["parameters"]["properties"])
         self.assertIn("tags", by_name["oracle_add"]["parameters"]["properties"])
         self.assertIn("tags", by_name["oracle_search"]["parameters"]["properties"])
-        self.assertEqual(by_name["oracle_update"]["parameters"]["required"], ["memory_id"])
+        self.assertEqual(
+            by_name["oracle_update"]["parameters"]["required"], ["memory_id"]
+        )
         self.assertIn("oracle_get", by_name)
         self.assertIn("10. HANDOFFS", oracle_plugin._prompt_body())
 

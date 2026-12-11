@@ -46,7 +46,10 @@ _TABLESPACE = "HERMES_SMOKE"
 def is_local_dsn(dsn: str) -> bool:
     """True for host:port/service on this machine. Anything else, including
     a TNS alias or a full descriptor, counts as remote."""
-    m = re.fullmatch(r"(?:tcps?://)?(\[[0-9a-fA-F:]+\]|[^:/\s()]+)(?::\d+)?/[\w.$#-]+", (dsn or "").strip())
+    m = re.fullmatch(
+        r"(?:tcps?://)?(\[[0-9a-fA-F:]+\]|[^:/\s()]+)(?::\d+)?/[\w.$#-]+",
+        (dsn or "").strip(),
+    )
     return bool(m) and m.group(1).lower() in _LOCAL_HOSTS
 
 
@@ -64,7 +67,9 @@ def wait_for_database(connect, timeout: float, log=print):
         except Exception as e:  # noqa: BLE001
             last = (str(e).strip().splitlines() or [type(e).__name__])[0]
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"database not reachable after {timeout:.0f}s: {last}") from e
+                raise RuntimeError(
+                    f"database not reachable after {timeout:.0f}s: {last}"
+                ) from e
             log(f"waiting for the database ({last[:80]})")
             time.sleep(5)
 
@@ -81,9 +86,13 @@ def data_tablespace(cur, log=print) -> str:
     row = cur.fetchone()
     if row and row[0] != "SYSTEM":
         return row[0]
-    cur.execute("SELECT COUNT(*) FROM dba_tablespaces WHERE tablespace_name = :n", [_TABLESPACE])
+    cur.execute(
+        "SELECT COUNT(*) FROM dba_tablespaces WHERE tablespace_name = :n", [_TABLESPACE]
+    )
     if not cur.fetchone()[0]:
-        cur.execute("SELECT file_name FROM dba_data_files WHERE tablespace_name = 'SYSTEM' FETCH FIRST 1 ROWS ONLY")
+        cur.execute(
+            "SELECT file_name FROM dba_data_files WHERE tablespace_name = 'SYSTEM' FETCH FIRST 1 ROWS ONLY"
+        )
         directory = cur.fetchone()[0].rsplit("/", 1)[0]
         cur.execute(
             f"CREATE TABLESPACE {_TABLESPACE} DATAFILE '{directory}/{_TABLESPACE.lower()}01.dbf' "
@@ -97,7 +106,9 @@ def create_schema_user(cur, user: str, password: str, reuse: bool, log=print) ->
     cur.execute("SELECT COUNT(*) FROM all_users WHERE username = :u", [user.upper()])
     if cur.fetchone()[0]:
         if not reuse:
-            raise RuntimeError(f"user {user} already exists; pass --reuse to keep it and load the model")
+            raise RuntimeError(
+                f"user {user} already exists; pass --reuse to keep it and load the model"
+            )
         log(f"keeping existing user {user}")
         return
     tablespace = data_tablespace(cur, log)
@@ -118,15 +129,23 @@ def load_model(conn, model_name: str, data: bytes, log=print) -> int:
 
     with conn.cursor() as cur:
         try:
-            cur.execute("BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :n, force => TRUE); END;", n=model_name)
+            cur.execute(
+                "BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :n, force => TRUE); END;",
+                n=model_name,
+            )
         except oracledb.DatabaseError:
             pass
         cur.setinputsizes(d=oracledb.DB_TYPE_BLOB)
         cur.execute(
             "BEGIN DBMS_VECTOR.LOAD_ONNX_MODEL(model_name => :n, model_data => :d, metadata => JSON(:m)); END;",
-            n=model_name, d=data, m=make_embedding_model.LOAD_METADATA,
+            n=model_name,
+            d=data,
+            m=make_embedding_model.LOAD_METADATA,
         )
-        cur.execute(f"SELECT VECTOR_EMBEDDING({model_name} USING :t AS data) FROM dual", t="smoke test")  # nosec B608
+        cur.execute(
+            f"SELECT VECTOR_EMBEDDING({model_name} USING :t AS data) FROM dual",
+            t="smoke test",
+        )  # nosec B608
         dims = len(cur.fetchone()[0])
     log(f"loaded model {model_name} ({len(data)} bytes, {dims} dimensions)")
     return dims
@@ -134,8 +153,17 @@ def load_model(conn, model_name: str, data: bytes, log=print) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--reuse", action="store_true", help="keep an existing schema user and only load the model")
-    parser.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for the database (default 600)")
+    parser.add_argument(
+        "--reuse",
+        action="store_true",
+        help="keep an existing schema user and only load the model",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="seconds to wait for the database (default 600)",
+    )
     args = parser.parse_args(argv)
 
     dsn = os.environ.get("OCI_DB_DSN") or "127.0.0.1:1521/FREEPDB1"
@@ -145,18 +173,34 @@ def main(argv: list[str] | None = None) -> int:
     password = os.environ.get("OCI_DB_PASSWORD") or ""
     model_name = os.environ.get("HERMES_ORACLE_ONNX_MODEL") or "HERMES_SMOKE_EMBED"
 
-    missing = [k for k, v in (("SMOKE_DB_ADMIN_PASSWORD", admin_password), ("OCI_DB_USER", user),
-                              ("OCI_DB_PASSWORD", password)) if not v]
+    missing = [
+        k
+        for k, v in (
+            ("SMOKE_DB_ADMIN_PASSWORD", admin_password),
+            ("OCI_DB_USER", user),
+            ("OCI_DB_PASSWORD", password),
+        )
+        if not v
+    ]
     if missing:
         print(f"missing settings: {', '.join(missing)}", file=sys.stderr)
         return 2
     if not is_local_dsn(dsn):
-        print("refusing: OCI_DB_DSN must be host:port/service on this machine (127.0.0.1 or localhost); "
-              "this script creates a user and is meant for a local test container", file=sys.stderr)
+        print(
+            "refusing: OCI_DB_DSN must be host:port/service on this machine (127.0.0.1 or localhost); "
+            "this script creates a user and is meant for a local test container",
+            file=sys.stderr,
+        )
         return 2
-    for label, name in (("OCI_DB_USER", user), ("HERMES_ORACLE_ONNX_MODEL", model_name)):
+    for label, name in (
+        ("OCI_DB_USER", user),
+        ("HERMES_ORACLE_ONNX_MODEL", model_name),
+    ):
         if not _NAME_RE.fullmatch(name):
-            print(f"{label} must be a plain identifier (letters, digits, underscore)", file=sys.stderr)
+            print(
+                f"{label} must be a plain identifier (letters, digits, underscore)",
+                file=sys.stderr,
+            )
             return 2
 
     try:
@@ -164,11 +208,15 @@ def main(argv: list[str] | None = None) -> int:
 
         model = make_embedding_model.build_model()
     except ImportError as e:
-        print(f"missing package: {e.name}. Install it: python -m pip install oracledb onnx", file=sys.stderr)
+        print(
+            f"missing package: {e.name}. Install it: python -m pip install oracledb onnx",
+            file=sys.stderr,
+        )
         return 2
 
     admin = wait_for_database(
-        lambda: oracledb.connect(user=admin_user, password=admin_password, dsn=dsn), args.timeout
+        lambda: oracledb.connect(user=admin_user, password=admin_password, dsn=dsn),
+        args.timeout,
     )
     try:
         with admin.cursor() as cur:
@@ -184,9 +232,14 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         conn.close()
     if dims != make_embedding_model.DIMENSIONS:
-        print(f"the model returned {dims} dimensions, expected {make_embedding_model.DIMENSIONS}", file=sys.stderr)
+        print(
+            f"the model returned {dims} dimensions, expected {make_embedding_model.DIMENSIONS}",
+            file=sys.stderr,
+        )
         return 1
-    print(f"ready: run tests/verify_provider.py with HERMES_ORACLE_ONNX_MODEL={model_name}")
+    print(
+        f"ready: run tests/verify_provider.py with HERMES_ORACLE_ONNX_MODEL={model_name}"
+    )
     return 0
 
 

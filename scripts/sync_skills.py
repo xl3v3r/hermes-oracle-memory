@@ -22,7 +22,6 @@ from typing import Any, Iterator, Sequence
 logger = logging.getLogger("hermes.oracle_sync_skills")
 
 
-
 def _load_common() -> Any:
     """scripts/_common.py, loaded by path. This file is run as a script,
     imported by tests, and loaded by the plugin under another module name, so
@@ -32,7 +31,9 @@ def _load_common() -> Any:
     name = "hermes_oracle_scripts_common"
     module = sys.modules.get(name)
     if module is None:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name("_common.py"))
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().with_name("_common.py")
+        )
         if spec is None or spec.loader is None:
             raise ImportError("scripts/_common.py is missing")
         module = importlib.util.module_from_spec(spec)
@@ -58,6 +59,7 @@ def _load_common() -> Any:
 def _reexec_with_oracle_driver() -> None:
     try:
         import oracledb  # noqa: F401
+
         return
     except Exception:
         pass
@@ -75,7 +77,9 @@ def _reexec_with_oracle_driver() -> None:
     candidates: list[str] = []
     for home in homes:
         for tail in (("bin", "python"), ("Scripts", "python.exe")):
-            pattern = str(home.joinpath("installs", "*", "environments", "*", "venv", *tail))
+            pattern = str(
+                home.joinpath("installs", "*", "environments", "*", "venv", *tail)
+            )
             candidates += [c for c in sorted(glob.glob(pattern)) if c not in candidates]
     for candidate in candidates:
         if not os.path.exists(candidate):
@@ -90,7 +94,9 @@ def _reexec_with_oracle_driver() -> None:
             continue
         if probe.returncode == 0:
             env = dict(os.environ, _HERMES_ORACLE_SYNC_REEXEC="1")
-            os.execve(candidate, [candidate, os.path.abspath(__file__), *sys.argv[1:]], env)
+            os.execve(
+                candidate, [candidate, os.path.abspath(__file__), *sys.argv[1:]], env
+            )
 
 
 if __name__ == "__main__":  # never re-exec a host process that imported us
@@ -99,8 +105,10 @@ if __name__ == "__main__":  # never re-exec a host process that imported us
 try:
     from agent.memory_provider import MemoryProvider
 except ImportError:  # outside Hermes: only isinstance() checks use it
+
     class MemoryProvider:  # type: ignore[no-redef]
         pass
+
 
 repo_root = Path(__file__).resolve().parent.parent
 
@@ -114,7 +122,9 @@ def _ingest_timeout_ms() -> int:
         if not (secs > 0 and secs != float("inf")):
             raise ValueError
     except ValueError:
-        logger.warning("ignoring invalid HERMES_ORACLE_INGEST_TIMEOUT=%r; using 600", raw)
+        logger.warning(
+            "ignoring invalid HERMES_ORACLE_INGEST_TIMEOUT=%r; using 600", raw
+        )
         secs = 600.0
     return int(min(max(secs, 30.0), 7200.0) * 1000)
 
@@ -146,7 +156,7 @@ class SkillInfo:
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter from markdown text.
-    
+
     Returns (frontmatter_dict, markdown_body).
     Supports PyYAML when available, with a full-featured pure-Python fallback.
     """
@@ -177,6 +187,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     # 1. Try PyYAML
     try:
         import yaml
+
         parsed = yaml.safe_load(raw_fm)
         if isinstance(parsed, dict):
             return parsed, body
@@ -229,8 +240,10 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         # Bullet list item under current_key (e.g. - item)
         m_bullet = re.match(r"^-\s+(.*)$", line_str)
         if m_bullet and current_key:
-            b_val = m_bullet.group(1).strip().strip('"\'')
-            if current_key not in current_target or not isinstance(current_target[current_key], list):
+            b_val = m_bullet.group(1).strip().strip("\"'")
+            if current_key not in current_target or not isinstance(
+                current_target[current_key], list
+            ):
                 current_target[current_key] = []
             current_target[current_key].append(b_val)
             continue
@@ -252,11 +265,15 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
                 continue
 
             if val.startswith("[") and val.endswith("]"):
-                items = [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
+                items = [
+                    x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()
+                ]
                 current_target[key] = items
                 continue
 
-            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            if (val.startswith('"') and val.endswith('"')) or (
+                val.startswith("'") and val.endswith("'")
+            ):
                 val = val[1:-1]
 
             current_target[key] = val
@@ -280,7 +297,13 @@ def extract_body_triggers(body: str) -> list[str]:
     )
     any_header_re = re.compile(r"^(?:#{1,4}\s+|\*\*[A-Z])")
 
-    negative_prefixes = ("don't use", "do not use", "not for", "never use", "anti-pattern")
+    negative_prefixes = (
+        "don't use",
+        "do not use",
+        "not for",
+        "never use",
+        "anti-pattern",
+    )
 
     for line in body.splitlines():
         line_s = line.strip()
@@ -304,10 +327,14 @@ def extract_body_triggers(body: str) -> list[str]:
             if m:
                 bullet = m.group(1).strip().strip('"').strip("'")
                 bullet_lower = bullet.lower()
-                if bullet and not any(bullet_lower.startswith(p) for p in negative_prefixes):
+                if bullet and not any(
+                    bullet_lower.startswith(p) for p in negative_prefixes
+                ):
                     triggers.append(bullet)
-            elif (line_s.startswith('"') and line_s.endswith('"')) or (line_s.startswith("'") and line_s.endswith("'")):
-                triggers.append(line_s.strip('"\''))
+            elif (line_s.startswith('"') and line_s.endswith('"')) or (
+                line_s.startswith("'") and line_s.endswith("'")
+            ):
+                triggers.append(line_s.strip("\"'"))
             elif line_s and not line_s.startswith("#") and not line_s.startswith("**"):
                 triggers.append(line_s)
     return triggers
@@ -397,7 +424,13 @@ def parse_skill_file(skill_path: Path | str) -> SkillInfo | None:
             category = str(meta_block.get("category") or "").strip()
     if not category:
         parent_name = path.parent.parent.name
-        if parent_name not in ("skills", "agents", "home", "root", "") and not parent_name.startswith("."):
+        if parent_name not in (
+            "skills",
+            "agents",
+            "home",
+            "root",
+            "",
+        ) and not parent_name.startswith("."):
             category = parent_name
         else:
             category = "general"
@@ -418,7 +451,9 @@ def parse_skill_file(skill_path: Path | str) -> SkillInfo | None:
                 if fpath.suffix.lower() in valid_exts:
                     try:
                         rel_path = fpath.relative_to(path.parent).as_posix()
-                        ref_text = fpath.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+                        ref_text = fpath.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).replace("\r\n", "\n")
                         references.append((rel_path, ref_text))
                         ref_mtimes.append(fpath.stat().st_mtime)
                     except Exception as e:
@@ -474,7 +509,9 @@ def default_skill_roots(home: Path | None = None) -> list[Path]:
 
 
 # Trees that never hold live skills: Hermes moves archived skills to .archive/.
-IGNORED_SUBDIRS = frozenset({".archive", ".git", ".venv", ".pytest_cache", ".locks", ".curator_backups"})
+IGNORED_SUBDIRS = frozenset(
+    {".archive", ".git", ".venv", ".pytest_cache", ".locks", ".curator_backups"}
+)
 
 
 def is_live_skill_file(path: Any) -> bool:
@@ -484,7 +521,9 @@ def is_live_skill_file(path: Any) -> bool:
         return False
     try:
         p = Path(str(path))
-        return p.is_file() and not any(part in IGNORED_SUBDIRS for part in p.resolve().parts)
+        return p.is_file() and not any(
+            part in IGNORED_SUBDIRS for part in p.resolve().parts
+        )
     except OSError:
         return False
 
@@ -540,7 +579,9 @@ def same_file(a: str | Path, b: str | Path) -> bool:
         return False
 
 
-def live_elsewhere(stored_path: Any, own_file: str | Path | None, roots: Sequence[str | Path]) -> bool:
+def live_elsewhere(
+    stored_path: Any, own_file: str | Path | None, roots: Sequence[str | Path]
+) -> bool:
     """True when *stored_path* is a SKILL.md that still exists, is not
     *own_file* and lies outside *roots*: another profile on this host (same
     host id) owns that copy, so this one must not replace or delete it."""
@@ -553,7 +594,11 @@ def live_elsewhere(stored_path: Any, own_file: str | Path | None, roots: Sequenc
 
 
 def copy_is_current(
-    stored_hash: Any, stored_path: Any, skill_hash: str, skill_path: str | Path, roots: Sequence[str | Path]
+    stored_hash: Any,
+    stored_path: Any,
+    skill_hash: str,
+    skill_path: str | Path,
+    roots: Sequence[str | Path],
 ) -> bool:
     """True when this host's stored copy has the file's hash and records the
     file's path. A copy whose path is gone or names another file is rewritten
@@ -578,7 +623,9 @@ def copy_is_current(
     return not (canonical and not path_in_roots(sp, roots))
 
 
-def archived_link_target(stored_path: Any, roots: Sequence[str | Path], dir_name: str) -> bool:
+def archived_link_target(
+    stored_path: Any, roots: Sequence[str | Path], dir_name: str
+) -> bool:
     """True when a root's .archive/ holds the archived symlink for *dir_name*
     (Hermes moves the link itself, flat, with an optional -<timestamp> suffix on
     collision) and it points at *stored_path*'s skill dir: the stored target
@@ -596,7 +643,11 @@ def archived_link_target(stored_path: Any, roots: Sequence[str | Path], dir_name
             if not arch.is_dir():
                 continue
             for cand in arch.iterdir():
-                if stamped.match(cand.name) and cand.is_symlink() and cand.resolve() == target:
+                if (
+                    stamped.match(cand.name)
+                    and cand.is_symlink()
+                    and cand.resolve() == target
+                ):
                     return True
         except OSError:
             continue
@@ -672,7 +723,9 @@ def local_skill_names(dirs: Sequence[str | Path] | None = None) -> set[str]:
     names: set[str] = set()
     for fpath in iter_skill_files(dirs):
         try:
-            fm, _ = parse_frontmatter(fpath.read_text(encoding="utf-8", errors="replace"))
+            fm, _ = parse_frontmatter(
+                fpath.read_text(encoding="utf-8", errors="replace")
+            )
         except OSError:
             continue
         names.add(str(fm.get("name") or "").strip() or fpath.parent.name)
@@ -785,7 +838,9 @@ def own_skill_rows_binds(host: str, name: str) -> dict[str, str]:
     return {"pfx": like_escape(f"skill:{host}:{name}:c") + "%"}
 
 
-def format_skill_payload(skill: SkillInfo, mode: str = "meta", host: str = "") -> list[dict[str, Any]]:
+def format_skill_payload(
+    skill: SkillInfo, mode: str = "meta", host: str = ""
+) -> list[dict[str, Any]]:
     """Format SkillInfo into Oracle memory database rows."""
     parts = [f"[skill_ingest] [skill:{skill.name}] {skill.name}"]
     if skill.description:
@@ -794,7 +849,9 @@ def format_skill_payload(skill: SkillInfo, mode: str = "meta", host: str = "") -
     if skill.triggers:
         trigger_bullets = []
         desc_lower = skill.description.lower()
-        triggers_list = skill.triggers if isinstance(skill.triggers, list) else [skill.triggers]
+        triggers_list = (
+            skill.triggers if isinstance(skill.triggers, list) else [skill.triggers]
+        )
         for tr in triggers_list:
             if str(tr).lower() not in desc_lower:
                 trigger_bullets.append(str(tr))
@@ -977,8 +1034,11 @@ def sync_skills_library(
     if prune_host:
         prune_roots = [str(prune_host)]
     elif prune:
-        prune_roots = [str(r) for r in resolve_skill_roots(dirs)] if not isinstance(skills_or_mode, (list, tuple)) \
+        prune_roots = (
+            [str(r) for r in resolve_skill_roots(dirs)]
+            if not isinstance(skills_or_mode, (list, tuple))
             else ([host_root] if host_root else [])
+        )
     else:
         prune_roots = []
 
@@ -1002,12 +1062,22 @@ def sync_skills_library(
     is_direct_conn = _is_connection(target_provider_or_conn, provider)
 
     if not is_direct_conn:
-        if not target_provider_or_conn or not getattr(target_provider_or_conn, "_pool", None):
+        if not target_provider_or_conn or not getattr(
+            target_provider_or_conn, "_pool", None
+        ):
             if not dry_run:
                 err = "Oracle memory provider pool is not initialized"
-                if target_provider_or_conn and hasattr(target_provider_or_conn, "_init_error") and target_provider_or_conn._init_error:
+                if (
+                    target_provider_or_conn
+                    and hasattr(target_provider_or_conn, "_init_error")
+                    and target_provider_or_conn._init_error
+                ):
                     err = target_provider_or_conn._init_error
-                elif target_provider_or_conn and hasattr(target_provider_or_conn, "unavailable_reason") and target_provider_or_conn.unavailable_reason():
+                elif (
+                    target_provider_or_conn
+                    and hasattr(target_provider_or_conn, "unavailable_reason")
+                    and target_provider_or_conn.unavailable_reason()
+                ):
                     err = target_provider_or_conn.unavailable_reason()
                 raise RuntimeError(err)
 
@@ -1142,7 +1212,14 @@ def sync_skills_library(
                             if m:
                                 sname = m.group(1)
 
-                    item = {"mid": mid, "name": sname, "hash": shash, "path": spath, "host": shost, "full": sfull}
+                    item = {
+                        "mid": mid,
+                        "name": sname,
+                        "hash": shash,
+                        "path": spath,
+                        "host": shost,
+                        "full": sfull,
+                    }
                     if sname:
                         existing_by_name.setdefault(sname, []).append(item)
                     existing_map[mid] = item
@@ -1151,41 +1228,61 @@ def sync_skills_library(
                 to_upsert: list[SkillInfo] = []
                 for skill in skills:
                     copies = existing_by_name.get(skill.name, [])
-                    own = [c for c in copies if str(c.get("mid", "")).startswith(own_prefix)]
+                    own = [
+                        c
+                        for c in copies
+                        if str(c.get("mid", "")).startswith(own_prefix)
+                    ]
                     skill_hash = skill.hash or skill.content_hash
                     # This host's copy is stored from a SKILL.md that still
                     # exists outside the profile's roots: another profile owns
                     # it, or it comes from a root no longer configured. Kept
                     # (not even force replaces it) unless replace_foreign.
-                    foreign = [c for c in own if live_elsewhere(c.get("path"), skill.path, owner_roots)]
+                    foreign = [
+                        c
+                        for c in own
+                        if live_elsewhere(c.get("path"), skill.path, owner_roots)
+                    ]
                     reason = "outside_profile"
-                    if not foreign and dirs and not path_in_roots(skill.path, default_roots):
+                    if (
+                        not foreign
+                        and dirs
+                        and not path_in_roots(skill.path, default_roots)
+                    ):
                         reason = "default_dir"
                         # A --dirs run outside the default roots never replaces
                         # a copy stored from a live SKILL.md under them: later
                         # default runs and the lifecycle hook would treat this
                         # run's copy as foreign.
                         foreign = [
-                            c for c in own
-                            if is_live_skill_file(c.get("path")) and not same_file(c.get("path"), skill.path)
+                            c
+                            for c in own
+                            if is_live_skill_file(c.get("path"))
+                            and not same_file(c.get("path"), skill.path)
                             and path_in_roots(c.get("path"), default_roots)
                         ]
                     if foreign and not replace_foreign:
                         stats["skipped_foreign"] += 1
                         stats["foreign_skills"].append(
-                            {"name": skill.name, "path": foreign[0].get("path"), "reason": reason}
+                            {
+                                "name": skill.name,
+                                "path": foreign[0].get("path"),
+                                "reason": reason,
+                            }
                         )
                         logger.warning(
                             "skill '%s': this host's copy is stored from %s, which still exists (another "
                             "profile, a dir no longer configured, or a default skill dir while this run "
                             "found the skill in a --dirs dir outside the default dirs); not replacing it",
-                            skill.name, foreign[0].get("path"),
+                            skill.name,
+                            foreign[0].get("path"),
                         )
                         continue
                     if foreign:
                         logger.warning(
                             "skill '%s': replacing this host's copy stored from %s (replace_foreign)",
-                            skill.name, foreign[0].get("path"),
+                            skill.name,
+                            foreign[0].get("path"),
                         )
 
                     def _full_ok(c: dict[str, Any]) -> bool:
@@ -1199,13 +1296,21 @@ def sync_skills_library(
                     # copy of its own is always replaced.
                     if own:
                         is_current = any(
-                            copy_is_current(c.get("hash"), c.get("path"), skill_hash, skill.path, owner_roots)
+                            copy_is_current(
+                                c.get("hash"),
+                                c.get("path"),
+                                skill_hash,
+                                skill.path,
+                                owner_roots,
+                            )
                             and _full_ok(c)
                             for c in own
                         )
                     else:
                         is_current = bool(skill_hash) and any(
-                            c.get("hash") == skill_hash and _full_ok(c) for c in copies if not c.get("host")
+                            c.get("hash") == skill_hash and _full_ok(c)
+                            for c in copies
+                            if not c.get("host")
                         )
                     if not force and is_current:
                         stats["skipped"] += 1
@@ -1216,10 +1321,12 @@ def sync_skills_library(
                         stats["indexed"] += 1
                     to_upsert.append(skill)
 
-                use_provider_insert = hasattr(target_provider_or_conn, "_insert_many") and callable(
-                    getattr(target_provider_or_conn, "_insert_many")
+                use_provider_insert = hasattr(
+                    target_provider_or_conn, "_insert_many"
+                ) and callable(getattr(target_provider_or_conn, "_insert_many"))
+                del_sql = (
+                    f"DELETE /*+ NO_PARALLEL */ FROM {table} WHERE {OWN_SKILL_ROWS_SQL}"
                 )
-                del_sql = f"DELETE /*+ NO_PARALLEL */ FROM {table} WHERE {OWN_SKILL_ROWS_SQL}"
                 insert_sql = f"""
                     INSERT INTO {table}
                         (memory_id, session_id, agent_id, role, content,
@@ -1231,7 +1338,9 @@ def sync_skills_library(
                 # as an error and a "partial" sync). It must answer exactly
                 # True to get another attempt; a direct connection has no
                 # ladder and keeps its single attempt.
-                retry_hook = getattr(target_provider_or_conn, "_transient_write_retry", None)
+                retry_hook = getattr(
+                    target_provider_or_conn, "_transient_write_retry", None
+                )
                 for skill in to_upsert:
                     rows = format_skill_payload(skill, mode=mode, host=effective_host)
                     stats["upserted"] += 1
@@ -1247,9 +1356,17 @@ def sync_skills_library(
                     while True:
                         attempt += 1
                         try:
-                            cur.execute(del_sql, own_skill_rows_binds(effective_host, skill.name))
+                            cur.execute(
+                                del_sql,
+                                own_skill_rows_binds(effective_host, skill.name),
+                            )
                             if use_provider_insert:
-                                backfill = target_provider_or_conn._insert_many(rows, tx_conn=conn) or []
+                                backfill = (
+                                    target_provider_or_conn._insert_many(
+                                        rows, tx_conn=conn
+                                    )
+                                    or []
+                                )
                             else:
                                 binds = [
                                     (
@@ -1266,7 +1383,9 @@ def sync_skills_library(
                                     for r in rows
                                 ]
                                 for i in range(0, len(binds), max(1, batch_size)):
-                                    cur.executemany(insert_sql, binds[i : i + max(1, batch_size)])
+                                    cur.executemany(
+                                        insert_sql, binds[i : i + max(1, batch_size)]
+                                    )
                             conn.commit()
                             break
                         except Exception as e:
@@ -1277,11 +1396,18 @@ def sync_skills_library(
                             except Exception:
                                 pass
                             what = f"sync of '{skill.name}' (host {effective_host})"
-                            if callable(retry_hook) and retry_hook(e, attempt, what) is True:
+                            if (
+                                callable(retry_hook)
+                                and retry_hook(e, attempt, what) is True
+                            ):
                                 continue
                             logger.warning(
                                 "skill '%s' of host '%s' not written after %d attempt(s), its previous "
-                                "rows stay: %s", skill.name, effective_host, attempt, e,
+                                "rows stay: %s",
+                                skill.name,
+                                effective_host,
+                                attempt,
+                                e,
                             )
                             stats["errors"].append(f"{skill.name}: {e}")
                             stats["upserted"] -= 1
@@ -1298,7 +1424,9 @@ def sync_skills_library(
                     if failed:
                         continue
                     stats["total_rows_inserted"] += len(rows)
-                    queue = getattr(target_provider_or_conn, "_queue_embed_backfill", None)
+                    queue = getattr(
+                        target_provider_or_conn, "_queue_embed_backfill", None
+                    )
                     if callable(queue):
                         for mid, cnt in backfill if isinstance(backfill, list) else []:
                             queue(mid, cnt)
@@ -1308,24 +1436,36 @@ def sync_skills_library(
                 if prune_roots:
                     alive = {s.name for s in skills}
                     root_binds = {
-                        f"r{i}": like_escape(r.rstrip("/\\") + os.sep) + "%" for i, r in enumerate(prune_roots)
+                        f"r{i}": like_escape(r.rstrip("/\\") + os.sep) + "%"
+                        for i, r in enumerate(prune_roots)
                     }
                     root_sql = " OR ".join(
-                        f"json_value(metadata, '$.path') LIKE :r{i} ESCAPE '\\'" for i in range(len(prune_roots))
+                        f"json_value(metadata, '$.path') LIKE :r{i} ESCAPE '\\'"
+                        for i in range(len(prune_roots))
                     )
                     stale_sql = f"""
                         SELECT DISTINCT json_value(metadata, '$.skill_name')
                         FROM {table}
                         WHERE role = 'skill' AND memory_id LIKE :own ESCAPE '\\' AND ({root_sql})
                     """
-                    cur.execute(stale_sql, {"own": like_escape(own_prefix) + "%", **root_binds})
-                    stale = sorted({r[0] for r in cur.fetchall() if r and r[0] and r[0] not in alive})
+                    cur.execute(
+                        stale_sql, {"own": like_escape(own_prefix) + "%", **root_binds}
+                    )
+                    stale = sorted(
+                        {
+                            r[0]
+                            for r in cur.fetchall()
+                            if r and r[0] and r[0] not in alive
+                        }
+                    )
                     stats["prune_candidates"] = len(stale)
                     for name in stale[: max(0, prune_limit)]:
                         stats["pruned_skills"].append(name)
                         stats["pruned"] += 1
                         if not dry_run:
-                            cur.execute(del_sql, own_skill_rows_binds(effective_host, name))
+                            cur.execute(
+                                del_sql, own_skill_rows_binds(effective_host, name)
+                            )
                     if not dry_run and stats["pruned"]:
                         conn.commit()
 
@@ -1370,7 +1510,11 @@ def list_local_skills(dirs: list[str | Path] | None = None) -> dict[str, Any]:
     return {
         "host": get_host_id(),
         "skills": [
-            {"name": s.name, "path": str(s.path), "real_path": str(Path(s.path).resolve())}
+            {
+                "name": s.name,
+                "path": str(s.path),
+                "real_path": str(Path(s.path).resolve()),
+            }
             for s in discover_skills(dirs=dirs)
         ],
     }
@@ -1402,7 +1546,9 @@ def migrate_host_identity(
             # Legacy rows recorded the resolved path; listings carry both.
             for key in ("path", "real_path"):
                 if s.get(key):
-                    owners.setdefault((str(s.get("name") or ""), str(s[key])), set()).add(host)
+                    owners.setdefault(
+                        (str(s.get("name") or ""), str(s[key])), set()
+                    ).add(host)
 
     report: dict[str, Any] = {
         "dry_run": dry_run,
@@ -1421,7 +1567,9 @@ def migrate_host_identity(
         )
         legacy: dict[tuple[str, str], list[tuple[str, Any]]] = {}
         for mid, conv_ref, name, path in cur.fetchall():
-            legacy.setdefault((str(name or ""), str(path or "")), []).append((str(mid), conv_ref))
+            legacy.setdefault((str(name or ""), str(path or "")), []).append(
+                (str(mid), conv_ref)
+            )
         cur.execute(
             f"SELECT memory_id FROM {table} WHERE role = 'skill' AND regexp_like(memory_id, '^skill:[^:]+:[^:]+:c[0-9]+$')"  # nosec B608
         )
@@ -1447,22 +1595,34 @@ def migrate_host_identity(
             new_ids = []
             for mid, _ in rows:
                 m = _LEGACY_ID_RE.match(mid)
-                new_ids.append(f"skill:{host}:{name}:c{m.group(2) or 0}" if m and m.group(1) == name else None)
+                new_ids.append(
+                    f"skill:{host}:{name}:c{m.group(2) or 0}"
+                    if m and m.group(1) == name
+                    else None
+                )
             if None in new_ids or len(set(new_ids)) != len(new_ids):
-                report["skipped"].append({"skill": name, "reason": "unexpected or colliding ids"})
+                report["skipped"].append(
+                    {"skill": name, "reason": "unexpected or colliding ids"}
+                )
                 continue
             for (mid, conv_ref), new_id in zip(rows, new_ids):
-                plan.append({
-                    "new_id": new_id,
-                    "new_ref": f"skill:{host}:{name}",
-                    "host": host,
-                    "old_id": mid,
-                    "old_ref": conv_ref,
-                })
+                plan.append(
+                    {
+                        "new_id": new_id,
+                        "new_ref": f"skill:{host}:{name}",
+                        "host": host,
+                        "old_id": mid,
+                        "old_ref": conv_ref,
+                    }
+                )
             report["relabelled_skills"].setdefault(host, []).append(name)
             report["relabelled_rows"] += len(rows)
-        report["left_shared_skills"] = len(legacy) - sum(len(v) for v in report["relabelled_skills"].values())
-        report["relabelled_skill_counts"] = {h: len(v) for h, v in report["relabelled_skills"].items()}
+        report["left_shared_skills"] = len(legacy) - sum(
+            len(v) for v in report["relabelled_skills"].values()
+        )
+        report["relabelled_skill_counts"] = {
+            h: len(v) for h, v in report["relabelled_skills"].items()
+        }
 
         if dry_run or not plan:
             return report
@@ -1478,7 +1638,9 @@ def migrate_host_identity(
         try:
             cur.executemany(sql, plan)
             if (cur.rowcount or 0) != len(plan):
-                raise RuntimeError(f"migrate_host_identity: updated {cur.rowcount} rows, planned {len(plan)}; rolled back")
+                raise RuntimeError(
+                    f"migrate_host_identity: updated {cur.rowcount} rows, planned {len(plan)}; rolled back"
+                )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1487,7 +1649,9 @@ def migrate_host_identity(
     return report
 
 
-def reverse_host_identity(conn: Any, table: str, dry_run: bool = True) -> dict[str, Any]:
+def reverse_host_identity(
+    conn: Any, table: str, dry_run: bool = True
+) -> dict[str, Any]:
     """Undo migrate_host_identity(): every row carrying metadata.legacy_id gets
     its legacy id and conv_ref back and loses host/legacy_* metadata. Rows that
     a later sync replaced no longer carry legacy_id and are not restored (keep
@@ -1524,7 +1688,9 @@ def reverse_host_identity(conn: Any, table: str, dry_run: bool = True) -> dict[s
         try:
             cur.executemany(sql, plan)
             if (cur.rowcount or 0) != len(plan):
-                raise RuntimeError(f"reverse_host_identity: updated {cur.rowcount} rows, planned {len(plan)}; rolled back")
+                raise RuntimeError(
+                    f"reverse_host_identity: updated {cur.rowcount} rows, planned {len(plan)}; rolled back"
+                )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1658,7 +1824,9 @@ def relabel_profile_rows(
     is checked against the plan and a mismatch rolls everything back
     (RelabelCountError)."""
     for p in plans:
-        if not _HOST_RE.match(str(p.get("old_host") or "")) or not _HOST_RE.match(str(p.get("new_host") or "")):
+        if not _HOST_RE.match(str(p.get("old_host") or "")) or not _HOST_RE.match(
+            str(p.get("new_host") or "")
+        ):
             raise ValueError(f"invalid host in plan: {p!r}")
     report: dict[str, Any] = {
         "dry_run": dry_run,
@@ -1690,7 +1858,9 @@ def relabel_profile_rows(
                     taken.add(str(r[0]))
                     tm = _RELABEL_HOSTED_ID_RE.match(str(r[0]))
                     if tm:
-                        targets.setdefault(str(r[0])[: str(r[0]).rindex(":c")], {})[int(tm.group(2))] = r[1]
+                        targets.setdefault(str(r[0])[: str(r[0]).rindex(":c")], {})[
+                            int(tm.group(2))
+                        ] = r[1]
                 continue
             cur.execute(
                 f"SELECT memory_id FROM {table} WHERE role = 'skill' AND memory_id LIKE :pfx ESCAPE '\\'",  # nosec B608
@@ -1714,7 +1884,9 @@ def relabel_profile_rows(
         verdicts: dict[tuple[str, str], str] = {}
         if drop_superseded:
             in_skill: dict[str, int] = {}  # bare-id rows per "skill:<old host>:<name>"
-            selected: dict[tuple[str, str], list[int]] = {}  # chunk indexes this relabel selected
+            selected: dict[tuple[str, str], list[int]] = (
+                {}
+            )  # chunk indexes this relabel selected
             new_hosts = {str(p["profile"]): str(p["new_host"]) for p in plans}
             for mid, _ref, path in rows:
                 m = _RELABEL_HOSTED_ID_RE.match(mid)
@@ -1722,9 +1894,15 @@ def relabel_profile_rows(
                     continue
                 bare_skill = mid[: mid.rindex(":c")]
                 in_skill[bare_skill] = in_skill.get(bare_skill, 0) + 1
-                claims = [p for p in plans if path and any(_lexically_under(path, r) for r in p["roots"])]
+                claims = [
+                    p
+                    for p in plans
+                    if path and any(_lexically_under(path, r) for r in p["roots"])
+                ]
                 if len(claims) == 1:
-                    selected.setdefault((str(claims[0]["profile"]), bare_skill), []).append(int(m.group(2)))
+                    selected.setdefault(
+                        (str(claims[0]["profile"]), bare_skill), []
+                    ).append(int(m.group(2)))
             for key, indexes in selected.items():
                 name = key[1].rsplit(":", 1)[1]
                 target = targets.get(f"skill:{new_hosts[key[0]]}:{name}")
@@ -1736,15 +1914,34 @@ def relabel_profile_rows(
                 elif form == "full" or (form == "meta" and indexes == [0]):
                     verdicts[key] = "drop"
                 else:
-                    verdicts[key] = "target_meta_only" if form == "meta" else "target_incomplete"
-            report.update({"drop_superseded": True, "dropped_rows": 0, "dropped": [], "dropped_skills": {},
-                           "not_dropped": [
-                               {"profile": k[0], "skill": k[1].rsplit(":", 1)[1], "reason": v,
-                                "rows": len(selected[k])}
-                               for k, v in sorted(verdicts.items()) if v != "drop"]})
+                    verdicts[key] = (
+                        "target_meta_only" if form == "meta" else "target_incomplete"
+                    )
+            report.update(
+                {
+                    "drop_superseded": True,
+                    "dropped_rows": 0,
+                    "dropped": [],
+                    "dropped_skills": {},
+                    "not_dropped": [
+                        {
+                            "profile": k[0],
+                            "skill": k[1].rsplit(":", 1)[1],
+                            "reason": v,
+                            "rows": len(selected[k]),
+                        }
+                        for k, v in sorted(verdicts.items())
+                        if v != "drop"
+                    ],
+                }
+            )
         for mid, conv_ref, path in rows:
             m = _RELABEL_HOSTED_ID_RE.match(mid)
-            claims = [p for p in plans if path and any(_lexically_under(path, r) for r in p["roots"])]
+            claims = [
+                p
+                for p in plans
+                if path and any(_lexically_under(path, r) for r in p["roots"])
+            ]
             if len(claims) == 1 and m:
                 p = claims[0]
                 new_id = f"skill:{p['new_host']}:{m.group(1)}:c{m.group(2)}"
@@ -1753,11 +1950,13 @@ def relabel_profile_rows(
                     # The path bound here is the one read from the row; the
                     # DELETE compares it again, so a row another writer has
                     # replaced since is not deleted (and the count check fails).
-                    drop_rows.append({
-                        "old_id": mid,
-                        "path": str(path),
-                        "target": f"skill:{p['new_host']}:{m.group(1)}:c0",
-                    })
+                    drop_rows.append(
+                        {
+                            "old_id": mid,
+                            "path": str(path),
+                            "target": f"skill:{p['new_host']}:{m.group(1)}:c0",
+                        }
+                    )
                     dropped_names.setdefault(str(p["profile"]), set()).add(m.group(1))
                     continue
                 if new_id in taken:
@@ -1768,16 +1967,23 @@ def relabel_profile_rows(
                 taken.add(new_id)
                 # Exactly the binds the UPDATE names: the driver refuses a
                 # value without a placeholder (DPY-4008).
-                plan_rows.append({
-                    "old_id": mid,
-                    "new_id": new_id,
-                    "new_ref": f"skill:{p['new_host']}:{m.group(1)}",
-                    "host": p["new_host"],
-                })
+                plan_rows.append(
+                    {
+                        "old_id": mid,
+                        "new_id": new_id,
+                        "new_ref": f"skill:{p['new_host']}:{m.group(1)}",
+                        "host": p["new_host"],
+                    }
+                )
                 moved_names.setdefault(str(p["profile"]), set()).add(m.group(1))
                 continue
             if len(claims) > 1:
-                report["ambiguous"].append({"memory_id": mid, "profiles": sorted(str(p["profile"]) for p in claims)})
+                report["ambiguous"].append(
+                    {
+                        "memory_id": mid,
+                        "profiles": sorted(str(p["profile"]) for p in claims),
+                    }
+                )
                 continue
             if not path:
                 reason = "no_path"
@@ -1785,9 +1991,13 @@ def relabel_profile_rows(
                 reason = "shared_root"
             else:
                 reason = "outside_roots"
-            report["left_by_reason"][reason] = report["left_by_reason"].get(reason, 0) + 1
+            report["left_by_reason"][reason] = (
+                report["left_by_reason"].get(reason, 0) + 1
+            )
             if len(report["left_examples"]) < _RELABEL_MAX_EXAMPLES:
-                report["left_examples"].append({"memory_id": mid, "path": str(path or ""), "reason": reason})
+                report["left_examples"].append(
+                    {"memory_id": mid, "path": str(path or ""), "reason": reason}
+                )
         report["moved_rows"] = len(plan_rows)
         report["moved_skills"] = {k: sorted(v) for k, v in sorted(moved_names.items())}
         report["left_rows"] = len(rows) - len(plan_rows) - len(drop_rows)
@@ -1795,7 +2005,9 @@ def relabel_profile_rows(
         if drop_superseded:
             report["dropped_rows"] = len(drop_rows)
             report["dropped"] = [r["old_id"] for r in drop_rows]
-            report["dropped_skills"] = {k: sorted(v) for k, v in sorted(dropped_names.items())}
+            report["dropped_skills"] = {
+                k: sorted(v) for k, v in sorted(dropped_names.items())
+            }
             if dry_run and drop_rows:
                 hints.append(_RELABEL_DROP_DRY_RUN_HINT)
             if report["not_dropped"]:
@@ -1841,7 +2053,9 @@ def relabel_profile_rows(
             raise
     logger.info("relabel_profile_rows: moved %d rows", report["moved_rows"])
     if drop_rows:
-        logger.info("relabel_profile_rows: deleted %d superseded bare-id rows", len(drop_rows))
+        logger.info(
+            "relabel_profile_rows: deleted %d superseded bare-id rows", len(drop_rows)
+        )
     return report
 
 
@@ -1864,46 +2078,125 @@ def build_relabel_plans(profiles: Sequence[str]) -> list[dict[str, Any]]:
         new = _host_id_with_profile(old, name)
         if new == old:
             raise RuntimeError(f"profile name {name!r} yields an empty host suffix")
-        plans.append({"profile": name, "old_host": old, "new_host": new, "roots": profile_own_roots(name)})
+        plans.append(
+            {
+                "profile": name,
+                "old_host": old,
+                "new_host": new,
+                "roots": profile_own_roots(name),
+            }
+        )
     return plans
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sync skills library into Oracle 26ai vector memory.")
-    parser.add_argument("--mode", choices=["meta", "full"], default="meta", help="Ingestion mode: meta or full (default: meta)")
-    parser.add_argument("--dirs", nargs="*", default=None, help="Custom directories to scan for skills")
-    parser.add_argument("--force", action="store_true", help="Force re-indexing even if already up to date")
-    parser.add_argument("--dry-run", action="store_true", help="Report what would change without modifying the database")
-    parser.add_argument("--batch-size", type=int, default=50, help="Batch size for database inserts (default: 50)")
-    parser.add_argument("--table", default=None, help="Oracle memory table name override")
-    parser.add_argument("--prune", action="store_true", help="Delete this host's skills that are no longer under the scanned roots")
-    parser.add_argument("--prune-host", default=None, help="Prune this host's skills whose SKILL.md path starts with this prefix")
-    parser.add_argument("--prune-limit", type=int, default=500, help="Maximum number of stale skills to prune in one run (default: 500)")
-    parser.add_argument("--replace-foreign", action="store_true",
-                        help="Replace this host's copies stored from SKILL.md files outside this profile's skill roots")
-    parser.add_argument("--list-local", action="store_true", help="Print this host's id and live skills as JSON (no database)")
-    parser.add_argument("--migrate-host-identity", action="store_true",
-                        help="Relabel legacy (host-less) skill rows whose SKILL.md is live on a host; see --listing")
-    parser.add_argument("--listing", action="append", default=[],
-                        help="--list-local output file of a host (repeatable; default: this host)")
-    parser.add_argument("--reverse-host-identity", action="store_true", help="Undo --migrate-host-identity")
-    parser.add_argument("--relabel-profile", action="append", default=[], metavar="NAME",
-                        help="Move this named profile's skill rows off the bare host id onto <host>-<profile> "
-                             "(repeatable; dry run unless --apply)")
-    parser.add_argument("--drop-superseded", action="store_true",
-                        help="With --relabel-profile: also delete the bare-id copy of a skill the profile "
-                             "already stores whole under its own id (dry run unless --apply)")
-    parser.add_argument("--apply", action="store_true",
-                        help="Write the --migrate-host-identity / --reverse-host-identity / --relabel-profile "
-                             "changes (default: dry run)")
-    parser.add_argument("--env-file", default=None,
-                        help="Load KEY=VALUE settings (OCI_DB_*) from this file; by default only the environment is read")
+    parser = argparse.ArgumentParser(
+        description="Sync skills library into Oracle 26ai vector memory."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["meta", "full"],
+        default="meta",
+        help="Ingestion mode: meta or full (default: meta)",
+    )
+    parser.add_argument(
+        "--dirs", nargs="*", default=None, help="Custom directories to scan for skills"
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-indexing even if already up to date",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report what would change without modifying the database",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=50,
+        help="Batch size for database inserts (default: 50)",
+    )
+    parser.add_argument(
+        "--table", default=None, help="Oracle memory table name override"
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="Delete this host's skills that are no longer under the scanned roots",
+    )
+    parser.add_argument(
+        "--prune-host",
+        default=None,
+        help="Prune this host's skills whose SKILL.md path starts with this prefix",
+    )
+    parser.add_argument(
+        "--prune-limit",
+        type=int,
+        default=500,
+        help="Maximum number of stale skills to prune in one run (default: 500)",
+    )
+    parser.add_argument(
+        "--replace-foreign",
+        action="store_true",
+        help="Replace this host's copies stored from SKILL.md files outside this profile's skill roots",
+    )
+    parser.add_argument(
+        "--list-local",
+        action="store_true",
+        help="Print this host's id and live skills as JSON (no database)",
+    )
+    parser.add_argument(
+        "--migrate-host-identity",
+        action="store_true",
+        help="Relabel legacy (host-less) skill rows whose SKILL.md is live on a host; see --listing",
+    )
+    parser.add_argument(
+        "--listing",
+        action="append",
+        default=[],
+        help="--list-local output file of a host (repeatable; default: this host)",
+    )
+    parser.add_argument(
+        "--reverse-host-identity",
+        action="store_true",
+        help="Undo --migrate-host-identity",
+    )
+    parser.add_argument(
+        "--relabel-profile",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Move this named profile's skill rows off the bare host id onto <host>-<profile> "
+        "(repeatable; dry run unless --apply)",
+    )
+    parser.add_argument(
+        "--drop-superseded",
+        action="store_true",
+        help="With --relabel-profile: also delete the bare-id copy of a skill the profile "
+        "already stores whole under its own id (dry run unless --apply)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the --migrate-host-identity / --reverse-host-identity / --relabel-profile "
+        "changes (default: dry run)",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Load KEY=VALUE settings (OCI_DB_*) from this file; by default only the environment is read",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     args = parser.parse_args()
     if args.drop_superseded and not args.relabel_profile:
         parser.error("--drop-superseded is valid only together with --relabel-profile")
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
 
     if args.list_local:
         print(json.dumps(list_local_skills(dirs=args.dirs), indent=2))
@@ -1913,7 +2206,9 @@ def main() -> None:
 
     # The identity migrations run against the table directly; they are dry runs
     # unless --apply is given and never print the discovery list.
-    is_migration = bool(args.migrate_host_identity or args.reverse_host_identity or args.relabel_profile)
+    is_migration = bool(
+        args.migrate_host_identity or args.reverse_host_identity or args.relabel_profile
+    )
 
     if args.dry_run and not is_migration:
         skills = discover_skills(dirs=args.dirs)
@@ -1934,7 +2229,10 @@ def main() -> None:
     if not provider.is_available():
         if args.dry_run and not is_migration:
             sys.exit(0)
-        print(f"Error: Oracle memory provider unavailable: {provider.unavailable_reason()}", file=sys.stderr)
+        print(
+            f"Error: Oracle memory provider unavailable: {provider.unavailable_reason()}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     try:
@@ -1953,16 +2251,23 @@ def main() -> None:
                 dry = args.dry_run or not args.apply
                 if args.relabel_profile:
                     try:
-                        rep = relabel_profile_rows(conn, table_name, plans or [], dry_run=dry,
-                                                   drop_superseded=args.drop_superseded)
+                        rep = relabel_profile_rows(
+                            conn,
+                            table_name,
+                            plans or [],
+                            dry_run=dry,
+                            drop_superseded=args.drop_superseded,
+                        )
                     except RelabelCountError as e:
                         print(f"Error: {e}", file=sys.stderr)
                         sys.exit(1)
                 elif args.reverse_host_identity:
                     rep = reverse_host_identity(conn, table_name, dry_run=dry)
                 else:
-                    listings = [json.loads(Path(f).read_text(encoding="utf-8")) for f in args.listing] \
-                        or [list_local_skills(dirs=args.dirs)]
+                    listings = [
+                        json.loads(Path(f).read_text(encoding="utf-8"))
+                        for f in args.listing
+                    ] or [list_local_skills(dirs=args.dirs)]
                     rep = migrate_host_identity(conn, table_name, listings, dry_run=dry)
             print(json.dumps(rep, indent=2))
             if rep.get("hint"):

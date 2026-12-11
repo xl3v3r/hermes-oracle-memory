@@ -43,7 +43,10 @@ def _provider(scope=None, key="", rowcount=1):
 
 
 def _statements(cur):
-    return [(c[0][0], c[0][1] if len(c[0]) > 1 else None) for c in cur.execute.call_args_list]
+    return [
+        (c[0][0], c[0][1] if len(c[0]) > 1 else None)
+        for c in cur.execute.call_args_list
+    ]
 
 
 def _derive(mode, **kwargs):
@@ -57,12 +60,18 @@ class TestDerivation(unittest.TestCase):
         self.assertEqual(d.error, "")
 
     def test_session_key_wins(self):
-        d = _derive("auto", gateway_session_key="owui:alice", platform="api_server", user_id="7")
+        d = _derive(
+            "auto", gateway_session_key="owui:alice", platform="api_server", user_id="7"
+        )
         self.assertEqual((d.scope, d.key, d.error), (ALICE, "owui:alice", ""))
 
     def test_platform_and_user_id(self):
-        self.assertEqual(_derive("auto", platform="telegram", user_id="42").scope, "u:telegram:42")
-        self.assertEqual(_derive("auto", platform="telegram", user_id=42).scope, "u:telegram:42")
+        self.assertEqual(
+            _derive("auto", platform="telegram", user_id="42").scope, "u:telegram:42"
+        )
+        self.assertEqual(
+            _derive("auto", platform="telegram", user_id=42).scope, "u:telegram:42"
+        )
 
     def test_nothing_is_global_in_auto(self):
         self.assertEqual(_derive("auto", platform="cli").scope, "global")
@@ -84,7 +93,9 @@ class TestDerivation(unittest.TestCase):
             scope = _derive("auto", gateway_session_key=key).scope
             self.assertNotEqual(scope, "global")
             self.assertTrue(scope.startswith("u:"), scope)
-        self.assertNotEqual(_derive("auto", platform="glo", user_id="bal").scope, "global")
+        self.assertNotEqual(
+            _derive("auto", platform="glo", user_id="bal").scope, "global"
+        )
 
     def test_long_key_is_hashed(self):
         a = _derive("auto", gateway_session_key="k" * 400).scope
@@ -94,7 +105,9 @@ class TestDerivation(unittest.TestCase):
         self.assertNotEqual(a, b)
         self.assertEqual(a, _derive("auto", gateway_session_key="k" * 400).scope)
         # exactly at the limit is kept verbatim
-        self.assertEqual(_derive("auto", gateway_session_key="k" * 298).scope, "u:" + "k" * 298)
+        self.assertEqual(
+            _derive("auto", gateway_session_key="k" * 298).scope, "u:" + "k" * 298
+        )
 
     def test_required_fails_closed_without_identity(self):
         for platform in ("api_server", "telegram", "webui", "", None):
@@ -108,7 +121,12 @@ class TestDerivation(unittest.TestCase):
             self.assertEqual((d.scope, d.error), ("global", ""), platform)
 
     def test_required_with_key(self):
-        self.assertEqual(_derive("required", gateway_session_key="owui:bob", platform="api_server").scope, BOB)
+        self.assertEqual(
+            _derive(
+                "required", gateway_session_key="owui:bob", platform="api_server"
+            ).scope,
+            BOB,
+        )
 
     def test_unknown_mode_fails_closed(self):
         d = _derive("on", gateway_session_key="owui:alice")
@@ -116,46 +134,77 @@ class TestDerivation(unittest.TestCase):
         self.assertIn("HERMES_ORACLE_SCOPE_MODE", d.error)
 
     def test_mode_is_case_insensitive_and_defaults_to_off(self):
-        self.assertEqual(_derive(" AUTO ", gateway_session_key="owui:alice").scope, ALICE)
+        self.assertEqual(
+            _derive(" AUTO ", gateway_session_key="owui:alice").scope, ALICE
+        )
         self.assertIsNone(_derive("", gateway_session_key="owui:alice").scope)
         self.assertEqual(_derive("", gateway_session_key="owui:alice").error, "")
 
     def test_fork_inherits_live_parent(self):
         parent, _, _ = _provider(ALICE, "owui:alice")
         d = oracle_plugin._derive_scope(
-            "auto", {"platform": "subagent", "agent_context": "subagent", "parent_session_id": "p1"}, parent=parent)
+            "auto",
+            {
+                "platform": "subagent",
+                "agent_context": "subagent",
+                "parent_session_id": "p1",
+            },
+            parent=parent,
+        )
         self.assertEqual((d.scope, d.key, d.inherited), (ALICE, "owui:alice", True))
 
     def test_fork_without_live_parent_fails_closed(self):
         for mode in ("auto", "required"):
             d = oracle_plugin._derive_scope(
-                mode, {"platform": "subagent", "parent_session_id": "p1", "gateway_session_key": "owui:alice"})
+                mode,
+                {
+                    "platform": "subagent",
+                    "parent_session_id": "p1",
+                    "gateway_session_key": "owui:alice",
+                },
+            )
             self.assertIsNone(d.scope)
             self.assertIn("parent", d.error)
 
     def test_fork_in_off_mode_is_unscoped(self):
-        d = oracle_plugin._derive_scope("off", {"platform": "subagent", "parent_session_id": "p1"})
+        d = oracle_plugin._derive_scope(
+            "off", {"platform": "subagent", "parent_session_id": "p1"}
+        )
         self.assertEqual((d.scope, d.error), (None, ""))
 
 
 class TestInitialize(unittest.TestCase):
     def _init(self, mode, **kwargs):
-        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM"}
+        secrets = {
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+            "OCI_DB_USER": "MEM",
+        }
         if mode is not None:
             secrets["HERMES_ORACLE_SCOPE_MODE"] = mode
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked") as pool:
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: secrets.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked") as pool,
+        ):
             p.initialize("sess-9", **kwargs)
         return p, pool
 
     def test_default_is_off(self):
-        p, pool = self._init(None, gateway_session_key="owui:alice", platform="api_server")
+        p, pool = self._init(
+            None, gateway_session_key="owui:alice", platform="api_server"
+        )
         self.assertIsNone(p._scope_id)
         pool.assert_called_once()
 
     def test_auto_binds_scope(self):
-        p, pool = self._init("auto", gateway_session_key="owui:alice", platform="api_server")
+        p, pool = self._init(
+            "auto", gateway_session_key="owui:alice", platform="api_server"
+        )
         self.assertEqual(p._scope_id, ALICE)
         pool.assert_called_once()
 
@@ -178,9 +227,19 @@ class TestInitialize(unittest.TestCase):
         p = oracle_plugin.OracleMemoryProvider()
         old = MagicMock()
         p._pool, p._initialized = old, True
-        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "HERMES_ORACLE_SCOPE_MODE": "required"}
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked") as pool:
+        secrets = {
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+            "HERMES_ORACLE_SCOPE_MODE": "required",
+        }
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: secrets.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked") as pool,
+        ):
             p.initialize("sess-9", platform="api_server")
         pool.assert_not_called()
         self.assertIsNone(p._pool)
@@ -189,8 +248,14 @@ class TestInitialize(unittest.TestCase):
     def test_reinitialize_rebinds_scope(self):
         p, _ = self._init("auto", gateway_session_key="owui:alice")
         secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low"}
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked"):
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: secrets.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked"),
+        ):
             p.initialize("sess-9", gateway_session_key="owui:alice")
         self.assertIsNone(p._scope_id)
 
@@ -203,9 +268,11 @@ class TestOffModeSql(unittest.TestCase):
         p, _, cur = _provider(None)
         p._onnx_in_cooldown = MagicMock(return_value=False)
         sqls = [
-            p._insert_sql(embed=True, row_columns=True), p._insert_sql(embed=False, row_columns=False),
+            p._insert_sql(embed=True, row_columns=True),
+            p._insert_sql(embed=False, row_columns=False),
             p._row_filters("any")[0],
-            p._build_text_search_sql("{a}", 5)[0], p._build_vector_search_sql("a", 5)[0],
+            p._build_text_search_sql("{a}", 5)[0],
+            p._build_vector_search_sql("a", 5)[0],
             p._build_hybrid_search_sql("a", "{a}", 5)[0],
         ]
         p._update_row("m1", "text")
@@ -222,7 +289,9 @@ class TestOffModeSql(unittest.TestCase):
     def test_binds_have_no_scope(self):
         p, _, _ = _provider(None)
         row = {"memory_id": "m", "role": "fact", "content": "c", "target": "memory"}
-        self.assertEqual(len(p._insert_binds(row, embed_chars=100, row_columns=False)), 10)
+        self.assertEqual(
+            len(p._insert_binds(row, embed_chars=100, row_columns=False)), 10
+        )
         self.assertNotIn("scope", p._row_filters("any")[1])
 
     def test_ids_are_not_namespaced(self):
@@ -241,8 +310,12 @@ class TestOffModeSql(unittest.TestCase):
 def _insert_map(p, row, *, embed, row_columns):
     """column name -> bound value, following the placeholders of the INSERT."""
     sql = p._insert_sql(embed=embed, row_columns=row_columns)
-    binds = p._insert_binds(row, embed_chars=100 if embed else None, row_columns=row_columns)
-    cols = [c.strip() for c in re.search(r"\((.*?)\) VALUES", sql, re.S).group(1).split(",")]
+    binds = p._insert_binds(
+        row, embed_chars=100 if embed else None, row_columns=row_columns
+    )
+    cols = [
+        c.strip() for c in re.search(r"\((.*?)\) VALUES", sql, re.S).group(1).split(",")
+    ]
     values = re.search(r"VALUES \((.*)\)$", sql, re.S).group(1)
     exprs = re.split(r",\s*(?![^()]*\))", values)
     assert len(cols) == len(exprs), (cols, exprs)
@@ -256,8 +329,18 @@ def _insert_map(p, row, *, embed, row_columns):
 
 
 class TestScopedInsert(unittest.TestCase):
-    ROW = {"memory_id": "m1", "session_id": "s1", "role": "fact", "content": "body", "target": "user",
-           "metadata": {"kind": "tool"}, "turn_index": 3, "chunk_index": 4, "turn_id": "t", "conv_ref": "r"}
+    ROW = {
+        "memory_id": "m1",
+        "session_id": "s1",
+        "role": "fact",
+        "content": "body",
+        "target": "user",
+        "metadata": {"kind": "tool"},
+        "turn_index": 3,
+        "chunk_index": 4,
+        "turn_id": "t",
+        "conv_ref": "r",
+    }
 
     def test_every_shape_binds_scope_and_role_to_their_own_columns(self):
         for scope in (ALICE, "global"):
@@ -280,7 +363,9 @@ class TestScopedInsert(unittest.TestCase):
         p, _, _ = _provider(None)
         got = _insert_map(p, self.ROW, embed=True, row_columns=True)
         self.assertNotIn("scope_id", got)
-        self.assertEqual((got["role"], got["content"], got["conv_ref"]), ("fact", "body", "r"))
+        self.assertEqual(
+            (got["role"], got["content"], got["conv_ref"]), ("fact", "body", "r")
+        )
 
 
 class TestScopedReads(unittest.TestCase):
@@ -293,7 +378,8 @@ class TestScopedReads(unittest.TestCase):
     def test_the_three_search_builders(self):
         p, _, _ = _provider(ALICE)
         built = [
-            p._build_text_search_sql("{a}", 5), p._build_vector_search_sql("a", 5),
+            p._build_text_search_sql("{a}", 5),
+            p._build_vector_search_sql("a", 5),
             p._build_hybrid_search_sql("a", "{a}", 5),
         ]
         for sql, binds in built:
@@ -316,10 +402,18 @@ class TestScopedReads(unittest.TestCase):
 
     def test_scope_never_comes_from_tool_arguments(self):
         p, _, cur = _provider(ALICE)
-        p.handle_tool_call("oracle_get", {"memory_id": "m1", "scope_id": BOB, "scope": BOB})
+        p.handle_tool_call(
+            "oracle_get", {"memory_id": "m1", "scope_id": BOB, "scope": BOB}
+        )
         p.handle_tool_call("oracle_delete", {"memory_id": "m1", "scope_id": BOB})
-        p.handle_tool_call("oracle_update", {"memory_id": "m1", "tags": ["a"], "scope_id": BOB})
-        scopes = [b["scope"] for _, b in _statements(cur) if isinstance(b, dict) and "scope" in b]
+        p.handle_tool_call(
+            "oracle_update", {"memory_id": "m1", "tags": ["a"], "scope_id": BOB}
+        )
+        scopes = [
+            b["scope"]
+            for _, b in _statements(cur)
+            if isinstance(b, dict) and "scope" in b
+        ]
         self.assertGreaterEqual(len(scopes), 3)
         self.assertEqual(set(scopes), {ALICE})
         self.assertNotIn(BOB, json.dumps([b for _, b in _statements(cur)], default=str))
@@ -327,7 +421,9 @@ class TestScopedReads(unittest.TestCase):
 
 class TestScopedWrites(unittest.TestCase):
     def _assert_all_scoped(self, cur, verb, n):
-        hits = [(s, b) for s, b in _statements(cur) if re.match(rf"\s*{verb}\b", s, re.I)]
+        hits = [
+            (s, b) for s, b in _statements(cur) if re.match(rf"\s*{verb}\b", s, re.I)
+        ]
         self.assertEqual(len(hits), n, [s for s, _ in _statements(cur)])
         for sql, binds in hits:
             self.assertIn(WRITE, sql)
@@ -356,7 +452,11 @@ class TestScopedWrites(unittest.TestCase):
         p, _, cur = _provider(ALICE)
         p._onnx_in_cooldown = MagicMock(return_value=False)
         p._queue_embed_backfill = MagicMock()
-        cur.execute.side_effect = [Exception("ORA-54401: too long"), Exception("ORA-54401: too long"), None]
+        cur.execute.side_effect = [
+            Exception("ORA-54401: too long"),
+            Exception("ORA-54401: too long"),
+            None,
+        ]
         p._update_row("m1", "text")
         self._assert_all_scoped(cur, "UPDATE", 3)
 
@@ -395,7 +495,9 @@ class TestMemoryIdNamespace(unittest.TestCase):
         self.assertNotEqual(ia, ib)
         self.assertTrue(ia.endswith(":handoff:x"))
         self.assertNotEqual(ia, "handoff:x")
-        self.assertLessEqual(len(a._store_id("x" * oracle_plugin._scoped_id_max())), 128)
+        self.assertLessEqual(
+            len(a._store_id("x" * oracle_plugin._scoped_id_max())), 128
+        )
         self.assertEqual(a._show_id(ia), "handoff:x")
         self.assertEqual(a._show_id(ib), ib)  # never strips someone else's prefix
 
@@ -407,9 +509,17 @@ class TestMemoryIdNamespace(unittest.TestCase):
         p, _, cur = _provider(ALICE, rowcount=0)
         p._queue_embed_backfill = MagicMock()
         p._onnx_in_cooldown = MagicMock(return_value=False)
-        out = json.loads(p.handle_tool_call("oracle_add", {"content": "state", "memory_id": "handoff:x"}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_add", {"content": "state", "memory_id": "handoff:x"}
+            )
+        )
         self.assertEqual(out["memory_id"], "handoff:x")
-        inserts = [(s, b) for s, b in _statements(cur) if s.lstrip().upper().startswith("INSERT")]
+        inserts = [
+            (s, b)
+            for s, b in _statements(cur)
+            if s.lstrip().upper().startswith("INSERT")
+        ]
         self.assertEqual(len(inserts), 1)
         self.assertEqual(inserts[0][1][0], p._store_id("handoff:x"))
 
@@ -424,25 +534,37 @@ class TestMemoryIdNamespace(unittest.TestCase):
         p, _, cur = _provider(ALICE)
         p._get_rows(memory_ids=["handoff:x"])
         _, binds = _statements(cur)[-1]
-        self.assertEqual({v for k, v in binds.items() if k.startswith("m")},
-                         {"handoff:x", p._store_id("handoff:x")})
+        self.assertEqual(
+            {v for k, v in binds.items() if k.startswith("m")},
+            {"handoff:x", p._store_id("handoff:x")},
+        )
         p._update_row("handoff:x", None, tags=["a"])
         sql, binds = _statements(cur)[-1]
         self.assertIn("memory_id IN (:id, :nsid)", sql)
-        self.assertEqual((binds["id"], binds["nsid"]), ("handoff:x", p._store_id("handoff:x")))
+        self.assertEqual(
+            (binds["id"], binds["nsid"]), ("handoff:x", p._store_id("handoff:x"))
+        )
 
     def test_results_show_plain_ids(self):
         p, _, cur = _provider(ALICE)
         stored = p._store_id("handoff:x")
-        cur.fetchall.return_value = [(stored, "s", "a", "fact", "memory", "body", "{}", None, None)]
-        with patch.object(oracle_plugin, "_execute_lobs_as_str", lambda c, s, b: c.execute(s, b)):
-            out = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "handoff:x"}))
+        cur.fetchall.return_value = [
+            (stored, "s", "a", "fact", "memory", "body", "{}", None, None)
+        ]
+        with patch.object(
+            oracle_plugin, "_execute_lobs_as_str", lambda c, s, b: c.execute(s, b)
+        ):
+            out = json.loads(
+                p.handle_tool_call("oracle_get", {"memory_id": "handoff:x"})
+            )
         self.assertEqual(out["results"][0]["memory_id"], "handoff:x")
         self.assertNotIn("missing", out)
 
     def test_search_payload_shows_plain_ids(self):
         p, _, _ = _provider(ALICE)
-        p._search = MagicMock(return_value=[{"memory_id": p._store_id("n1"), "content": "c"}])
+        p._search = MagicMock(
+            return_value=[{"memory_id": p._store_id("n1"), "content": "c"}]
+        )
         out = json.loads(p.handle_tool_call("oracle_search", {"query": "c"}))
         self.assertEqual(out["results"][0]["memory_id"], "n1")
 
@@ -451,7 +573,9 @@ class TestCallerKey(unittest.TestCase):
     def test_matching_caller_passes(self):
         p, _, _ = _provider(ALICE, "owui:alice")
         p._search = MagicMock(return_value=[])
-        out = p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:alice")
+        out = p.handle_tool_call(
+            "oracle_search", {"query": "x"}, caller_gsk="owui:alice"
+        )
         self.assertIn("No relevant", out)
 
     def test_other_caller_is_refused(self):
@@ -467,25 +591,39 @@ class TestCallerKey(unittest.TestCase):
     def test_keyed_caller_on_a_global_provider_is_refused(self):
         p, _, _ = _provider("global", "")
         p._search = MagicMock(return_value=[])
-        self.assertIn("scope", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"))
+        self.assertIn(
+            "scope",
+            p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"),
+        )
         p._search.assert_not_called()
 
     def test_inherited_scope_accepts_a_keyless_fork(self):
         p, _, _ = _provider(ALICE, "owui:alice")
         p._scope_inherited = True
         p._search = MagicMock(return_value=[])
-        self.assertIn("No relevant", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk=""))
-        self.assertIn("scope", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"))
+        self.assertIn(
+            "No relevant",
+            p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk=""),
+        )
+        self.assertIn(
+            "scope",
+            p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"),
+        )
 
     def test_off_mode_ignores_the_caller_key(self):
         p, _, _ = _provider(None)
         p._search = MagicMock(return_value=[])
-        self.assertIn("No relevant", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"))
+        self.assertIn(
+            "No relevant",
+            p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk="owui:bob"),
+        )
 
     def test_without_the_keyword_the_call_proceeds(self):
         p, _, _ = _provider(ALICE, "owui:alice")
         p._search = MagicMock(return_value=[])
-        self.assertIn("No relevant", p.handle_tool_call("oracle_search", {"query": "x"}))
+        self.assertIn(
+            "No relevant", p.handle_tool_call("oracle_search", {"query": "x"})
+        )
 
 
 class TestScopedSessionSurface(unittest.TestCase):
@@ -493,7 +631,9 @@ class TestScopedSessionSurface(unittest.TestCase):
         p, _, _ = _provider(ALICE)
         schemas = {s["name"]: s for s in p.get_tool_schemas()}
         self.assertNotIn("oracle_sync_skills", schemas)
-        self.assertNotIn("file_path", schemas["oracle_chunk"]["parameters"]["properties"])
+        self.assertNotIn(
+            "file_path", schemas["oracle_chunk"]["parameters"]["properties"]
+        )
         self.assertNotIn("file_path", json.dumps(schemas["oracle_chunk"]))
         # the shared list is not edited in place
         full = {s["name"]: s for s in oracle_plugin.TOOL_SCHEMAS}
@@ -504,7 +644,9 @@ class TestScopedSessionSurface(unittest.TestCase):
             p, _, _ = _provider(scope)
             schemas = {s["name"]: s for s in p.get_tool_schemas()}
             self.assertIn("oracle_sync_skills", schemas)
-            self.assertIn("file_path", schemas["oracle_chunk"]["parameters"]["properties"])
+            self.assertIn(
+                "file_path", schemas["oracle_chunk"]["parameters"]["properties"]
+            )
 
     def test_sync_skills_refused(self):
         p, _, _ = _provider(ALICE)
@@ -524,13 +666,17 @@ class TestScopedSessionSurface(unittest.TestCase):
     def test_chunk_content_still_works(self):
         p, _, _ = _provider(ALICE)
         p._chunk_and_store = MagicMock(return_value=["a"])
-        self.assertIn("chunked", p.handle_tool_call("oracle_chunk", {"content": "some text"}))
+        self.assertIn(
+            "chunked", p.handle_tool_call("oracle_chunk", {"content": "some text"})
+        )
 
     def test_turn_capture_is_skipped(self):
         p, _, _ = _provider(ALICE)
         p._queue_background_insert = MagicMock()
         p.sync_turn("what is the plan for tomorrow morning", "the plan is ...")
-        p.on_session_end([{"role": "user", "content": "a long enough message to be kept as notes"}])
+        p.on_session_end(
+            [{"role": "user", "content": "a long enough message to be kept as notes"}]
+        )
         p._queue_background_insert.assert_not_called()
 
     def test_operator_turn_capture_is_kept(self):
@@ -578,9 +724,19 @@ class TestScopedSchema(unittest.TestCase):
         p._ensure_schema()
         ddl = [s for s, _ in _statements(cur)]
         column = [s for s in ddl if "ADD (scope_id" in s]
-        self.assertEqual(column, ["ALTER TABLE HERMES_AGENT_MEMORY ADD (scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL)"])
+        self.assertEqual(
+            column,
+            [
+                "ALTER TABLE HERMES_AGENT_MEMORY ADD (scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL)"
+            ],
+        )
         index = [s for s in ddl if s.startswith("CREATE INDEX")]
-        self.assertEqual(index, ["CREATE INDEX HERMES_AGENT_MEMORY_SCOPE_IDX ON HERMES_AGENT_MEMORY (scope_id)"])
+        self.assertEqual(
+            index,
+            [
+                "CREATE INDEX HERMES_AGENT_MEMORY_SCOPE_IDX ON HERMES_AGENT_MEMORY (scope_id)"
+            ],
+        )
         self.assertLess(ddl.index(column[0]), ddl.index(index[0]))
         # every statement is executable SQL, never a bare column definition
         for s in ddl:
@@ -593,11 +749,15 @@ class TestScopedSchema(unittest.TestCase):
         def execute(sql, *a, **k):
             if "scope_id" in sql:
                 raise Exception('ORA-00904: "SCOPE_ID": invalid identifier')
+
         cur.execute.side_effect = execute
         with self.assertRaises(RuntimeError) as ctx:
             p._verify_schema()
         msg = str(ctx.exception)
-        self.assertIn("ALTER TABLE HERMES_AGENT_MEMORY ADD (scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL)", msg)
+        self.assertIn(
+            "ALTER TABLE HERMES_AGENT_MEMORY ADD (scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL)",
+            msg,
+        )
         self.assertIn("HERMES_ORACLE_SCOPE_MODE", msg)
 
     def test_off_mode_does_not_probe_the_column(self):
@@ -629,7 +789,9 @@ class TestApiServerPerUserScope(unittest.TestCase):
     def route(session_id, agent="main"):
         return f"agent:{agent}:api_server:dm:{session_id}"
 
-    def derive(self, mode, session_id, api_session, platform="api_server", gsk=None, **extra):
+    def derive(
+        self, mode, session_id, api_session, platform="api_server", gsk=None, **extra
+    ):
         kwargs = {
             "platform": platform,
             "gateway_session_key": self.route(session_id) if gsk is None else gsk,
@@ -667,8 +829,13 @@ class TestApiServerPerUserScope(unittest.TestCase):
         self.assertEqual(d.scope, f"u:owui:{self.UUID_A}")
 
     def test_owui_no_match_is_refused_in_required(self):
-        for sid in (f"owui-{self.UUID_A}x", "owui-", "api-0123456789abcdef",
-                    "owui-not-a-uuid-x", f"owui-{self.UUID_A[:-2]}-chat"):
+        for sid in (
+            f"owui-{self.UUID_A}x",
+            "owui-",
+            "api-0123456789abcdef",
+            "owui-not-a-uuid-x",
+            f"owui-{self.UUID_A[:-2]}-chat",
+        ):
             d = self.derive("required", sid, "owui")
             self.assertIsNone(d.scope, sid)
             self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", d.error)
@@ -677,12 +844,18 @@ class TestApiServerPerUserScope(unittest.TestCase):
     def test_owui_no_match_falls_through_in_auto(self):
         sid = "api-0123456789abcdef"
         d = self.derive("auto", sid, "owui")
-        self.assertEqual((d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), ""))
+        self.assertEqual(
+            (d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), "")
+        )
 
     # -- a custom pattern ----------------------------------------------------
     def test_custom_pattern_named_group(self):
-        d = self.derive("required", "portal-alice-771", "re:^portal-(?P<user>[a-z0-9]+)-")
-        self.assertEqual((d.scope, d.key), ("u:api:alice", self.route("portal-alice-771")))
+        d = self.derive(
+            "required", "portal-alice-771", "re:^portal-(?P<user>[a-z0-9]+)-"
+        )
+        self.assertEqual(
+            (d.scope, d.key), ("u:api:alice", self.route("portal-alice-771"))
+        )
 
     def test_custom_pattern_first_group_when_unnamed(self):
         d = self.derive("required", "portal-alice-771", "re:^portal-([a-z0-9]+)-")
@@ -706,9 +879,13 @@ class TestApiServerPerUserScope(unittest.TestCase):
         # a named profile / agent segment with a tilde still parses
         d = oracle_plugin._derive_scope(
             "required",
-            {"platform": "api_server", "user_id": "api",
-             "gateway_session_key": f"agent:asst~1:api_server:dm:owui-{self.UUID_A}-c-chat"},
-            api_session="owui")
+            {
+                "platform": "api_server",
+                "user_id": "api",
+                "gateway_session_key": f"agent:asst~1:api_server:dm:owui-{self.UUID_A}-c-chat",
+            },
+            api_session="owui",
+        )
         self.assertEqual(d.scope, f"u:owui:{self.UUID_A}")
 
     # -- an invalid setting fails closed ------------------------------------
@@ -734,7 +911,9 @@ class TestApiServerPerUserScope(unittest.TestCase):
     def test_setting_unset_keeps_per_chat_in_auto_and_is_refused_in_required(self):
         sid = f"owui-{self.UUID_A}-chat1-chat"
         d = self.derive("auto", sid, "")  # the setting is unset
-        self.assertEqual((d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), ""))
+        self.assertEqual(
+            (d.scope, d.key, d.error), (f"u:{self.route(sid)}", self.route(sid), "")
+        )
         # #74: required mode no longer hands out a scope per chat
         d = self.derive("required", sid, "")
         self.assertEqual((d.scope, d.key), (None, ""))
@@ -751,7 +930,9 @@ class TestApiServerPerUserScope(unittest.TestCase):
         self.assertEqual(d.key, non_route)
 
     def test_setting_ignored_on_other_platforms(self):
-        d = oracle_plugin._derive_scope("required", {"platform": "telegram", "user_id": "42"}, api_session="owui")
+        d = oracle_plugin._derive_scope(
+            "required", {"platform": "telegram", "user_id": "42"}, api_session="owui"
+        )
         self.assertEqual(d.scope, "u:telegram:42")
 
     # -- the parser itself ---------------------------------------------------
@@ -781,16 +962,31 @@ class TestApiServerInitialize(unittest.TestCase):
         return f"agent:main:api_server:dm:{session_id}"
 
     def _init(self, mode, api_session, session_id):
-        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM"}
+        secrets = {
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+            "OCI_DB_USER": "MEM",
+        }
         if mode is not None:
             secrets["HERMES_ORACLE_SCOPE_MODE"] = mode
         if api_session is not None:
             secrets["HERMES_ORACLE_SCOPE_API_SESSION"] = api_session
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked") as pool:
-            p.initialize("sess-9", platform="api_server", user_id="api",
-                         gateway_session_key=self.route(session_id), chat_id=session_id)
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: secrets.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked") as pool,
+        ):
+            p.initialize(
+                "sess-9",
+                platform="api_server",
+                user_id="api",
+                gateway_session_key=self.route(session_id),
+                chat_id=session_id,
+            )
         return p, pool
 
     def test_binds_per_user_scope_and_route_key(self):
@@ -805,14 +1001,18 @@ class TestApiServerInitialize(unittest.TestCase):
         p2, _ = self._init("required", "owui", f"owui-{self.UUID_A}-chat2-chat")
         self.assertEqual(p1._scope_id, p2._scope_id)
         self.assertEqual(p1._id_prefix(), p2._id_prefix())
-        self.assertNotEqual(p1._scope_key, p2._scope_key)  # different chats, different keys
+        self.assertNotEqual(
+            p1._scope_key, p2._scope_key
+        )  # different chats, different keys
 
     def test_required_no_user_never_opens_a_pool(self):
         p, pool = self._init("required", "owui", "api-0123456789abcdef")
         pool.assert_not_called()
         self.assertIsNone(p._pool)
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", p._init_error)
-        self.assertIn("not initialized", p.handle_tool_call("oracle_search", {"query": "x"}))
+        self.assertIn(
+            "not initialized", p.handle_tool_call("oracle_search", {"query": "x"})
+        )
         self.assertEqual(p.prefetch("anything"), "")
 
     def test_auto_no_user_keeps_per_chat_scope(self):
@@ -823,15 +1023,28 @@ class TestApiServerInitialize(unittest.TestCase):
         pool.assert_called_once()
 
     def test_profile_value_wins_over_environment(self):
-        secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low",
-                   "HERMES_ORACLE_SCOPE_MODE": "required",
-                   "HERMES_ORACLE_SCOPE_API_SESSION": "owui"}
+        secrets = {
+            "OCI_DB_PASSWORD": "pw",
+            "OCI_DB_DSN": "db_low",
+            "HERMES_ORACLE_SCOPE_MODE": "required",
+            "HERMES_ORACLE_SCOPE_API_SESSION": "owui",
+        }
         p = oracle_plugin.OracleMemoryProvider()
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-                patch.object(p, "_initialize_pool_locked"), \
-                patch.dict(os.environ, {"HERMES_ORACLE_SCOPE_API_SESSION": "nosuchpreset"}):
-            p.initialize("sess-9", platform="api_server", user_id="api",
-                         gateway_session_key=self.route(f"owui-{self.UUID_A}-c-chat"))
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda n, d=None: secrets.get(n, d),
+            ),
+            patch.object(p, "_initialize_pool_locked"),
+            patch.dict(os.environ, {"HERMES_ORACLE_SCOPE_API_SESSION": "nosuchpreset"}),
+        ):
+            p.initialize(
+                "sess-9",
+                platform="api_server",
+                user_id="api",
+                gateway_session_key=self.route(f"owui-{self.UUID_A}-c-chat"),
+            )
         self.assertEqual(p._scope_id, f"u:owui:{self.UUID_A}")
 
 
@@ -850,24 +1063,39 @@ class TestApiServerCallerKey(unittest.TestCase):
         sid = f"owui-{self.UUID_A}-chat1-chat"
         p, _, _ = _provider(f"u:owui:{self.UUID_A}", self.route(sid))
         p._search = MagicMock(return_value=[])
-        self.assertIn("No relevant", p.handle_tool_call("oracle_search", {"query": "x"}, caller_gsk=self.route(sid)))
-        self.assertIn("error", p.handle_tool_call(
-            "oracle_search", {"query": "x"}, caller_gsk=self.route(f"owui-{self.UUID_B}-c-chat")))
+        self.assertIn(
+            "No relevant",
+            p.handle_tool_call(
+                "oracle_search", {"query": "x"}, caller_gsk=self.route(sid)
+            ),
+        )
+        self.assertIn(
+            "error",
+            p.handle_tool_call(
+                "oracle_search",
+                {"query": "x"},
+                caller_gsk=self.route(f"owui-{self.UUID_B}-c-chat"),
+            ),
+        )
         # the user value instead of the route is the trap from the issue
-        self.assertIn("error", p.handle_tool_call(
-            "oracle_search", {"query": "x"}, caller_gsk=f"owui:{self.UUID_A}"))
+        self.assertIn(
+            "error",
+            p.handle_tool_call(
+                "oracle_search", {"query": "x"}, caller_gsk=f"owui:{self.UUID_A}"
+            ),
+        )
 
 
 # -- #74: an API-server session without a key, and required mode without the setting --
 
 UUID_A = "11111111-1111-4111-8111-111111111111"
-SID_USER = f"owui-{UUID_A}-chat1-chat"     # names a user for both settings below
-SID_NOBODY = "api-0123abcd"                # names none
-HEADER_KEY = "owui:alice"                  # an X-Hermes-Session-Key value, not a route
+SID_USER = f"owui-{UUID_A}-chat1-chat"  # names a user for both settings below
+SID_NOBODY = "api-0123abcd"  # names none
+HEADER_KEY = "owui:alice"  # an X-Hermes-Session-Key value, not a route
 CUSTOM = "re:^owui-(?P<user>[0-9a-f-]{36})(?:-|$)"
 INVALID = "nosuchpreset"
 SETTINGS = {"unset": "", "owui": "owui", "custom": CUSTOM, "invalid": INVALID}
-USER_IDS = ("api", "u-7731-zed", None)     # the constant Hermes sends, another value, none
+USER_IDS = ("api", "u-7731-zed", None)  # the constant Hermes sends, another value, none
 
 
 def _route(session_id, agent="main"):
@@ -886,35 +1114,91 @@ KEYS = {
 # message must carry (REFUSALS below).
 PER_CHAT_USER, PER_CHAT_NOBODY = "u:" + _route(SID_USER), "u:" + _route(SID_NOBODY)
 BY_KEY = "u:" + HEADER_KEY
-NO_KEY, NO_SETTING, NO_USER, BAD_SETTING = "no key", "no setting", "no user", "bad setting"
+NO_KEY, NO_SETTING, NO_USER, BAD_SETTING = (
+    "no key",
+    "no setting",
+    "no user",
+    "bad setting",
+)
 REFUSALS = {
     # (outcome, mode) -> words of the message
-    (NO_KEY, "auto"): ("HERMES_ORACLE_SCOPE_MODE=auto", "without a session route or key", "no memory"),
-    (NO_KEY, "required"): ("HERMES_ORACLE_SCOPE_MODE=required", "without a session route or key"),
+    (NO_KEY, "auto"): (
+        "HERMES_ORACLE_SCOPE_MODE=auto",
+        "without a session route or key",
+        "no memory",
+    ),
+    (NO_KEY, "required"): (
+        "HERMES_ORACLE_SCOPE_MODE=required",
+        "without a session route or key",
+    ),
     (NO_SETTING, "required"): (
-        "HERMES_ORACLE_SCOPE_MODE=required", "HERMES_ORACLE_SCOPE_API_SESSION is not set",
-        "HERMES_ORACLE_SCOPE_API_SESSION=owui", "Open WebUI", "re:<pattern>"),
+        "HERMES_ORACLE_SCOPE_MODE=required",
+        "HERMES_ORACLE_SCOPE_API_SESSION is not set",
+        "HERMES_ORACLE_SCOPE_API_SESSION=owui",
+        "Open WebUI",
+        "re:<pattern>",
+    ),
     (NO_USER, "required"): ("HERMES_ORACLE_SCOPE_MODE=required", "names no user"),
-    (BAD_SETTING, "auto"): ("HERMES_ORACLE_SCOPE_API_SESSION", "neither a known preset"),
-    (BAD_SETTING, "required"): ("HERMES_ORACLE_SCOPE_API_SESSION", "neither a known preset"),
+    (BAD_SETTING, "auto"): (
+        "HERMES_ORACLE_SCOPE_API_SESSION",
+        "neither a known preset",
+    ),
+    (BAD_SETTING, "required"): (
+        "HERMES_ORACLE_SCOPE_API_SESSION",
+        "neither a known preset",
+    ),
 }
 # (mode, setting) -> the outcome for each key of KEYS, in its order:
 #   none, empty, empty user part, not a route, route + user, route + no user
 CASES = {
     ("auto", "unset"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, PER_CHAT_USER, PER_CHAT_NOBODY),
-    ("auto", "owui"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, f"u:owui:{UUID_A}", PER_CHAT_NOBODY),
-    ("auto", "custom"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, f"u:api:{UUID_A}", PER_CHAT_NOBODY),
+    ("auto", "owui"): (
+        NO_KEY,
+        NO_KEY,
+        NO_KEY,
+        BY_KEY,
+        f"u:owui:{UUID_A}",
+        PER_CHAT_NOBODY,
+    ),
+    ("auto", "custom"): (
+        NO_KEY,
+        NO_KEY,
+        NO_KEY,
+        BY_KEY,
+        f"u:api:{UUID_A}",
+        PER_CHAT_NOBODY,
+    ),
     ("auto", "invalid"): (BAD_SETTING,) * 6,
     ("required", "unset"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, NO_SETTING, NO_SETTING),
     ("required", "owui"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, f"u:owui:{UUID_A}", NO_USER),
-    ("required", "custom"): (NO_KEY, NO_KEY, NO_KEY, BY_KEY, f"u:api:{UUID_A}", NO_USER),
+    ("required", "custom"): (
+        NO_KEY,
+        NO_KEY,
+        NO_KEY,
+        BY_KEY,
+        f"u:api:{UUID_A}",
+        NO_USER,
+    ),
     ("required", "invalid"): (BAD_SETTING,) * 6,
 }
 # What a refusal must never carry: the session ids, the routes, the keys and
 # the user ids of this table ("api" is checked as written: the messages say
 # "API-server").
-PRIVATE = (SID_USER, SID_NOBODY, UUID_A, _route(SID_USER), _route(SID_NOBODY), "agent:main", ":dm:",
-           HEADER_KEY, "alice", "owui:", "api", "u-7731-zed", "sess-9")
+PRIVATE = (
+    SID_USER,
+    SID_NOBODY,
+    UUID_A,
+    _route(SID_USER),
+    _route(SID_NOBODY),
+    "agent:main",
+    ":dm:",
+    HEADER_KEY,
+    "alice",
+    "owui:",
+    "api",
+    "u-7731-zed",
+    "sess-9",
+)
 
 
 def _api_kwargs(key, user_id, platform="api_server"):
@@ -940,15 +1224,22 @@ class TestApiServerCaseTable(unittest.TestCase):
     def test_every_case(self):
         seen = 0
         for mode, setting, key_name, key, user_id, outcome in _all_cases():
-            with self.subTest(mode=mode, setting=setting, key=key_name, user_id=user_id):
-                d = oracle_plugin._derive_scope(mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting])
+            with self.subTest(
+                mode=mode, setting=setting, key=key_name, user_id=user_id
+            ):
+                d = oracle_plugin._derive_scope(
+                    mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting]
+                )
                 seen += 1
                 if (outcome, mode) in REFUSALS:
                     self.assertEqual((d.scope, d.key, d.inherited), (None, "", False))
                     for words in REFUSALS[(outcome, mode)]:
                         self.assertIn(words, d.error)
                 else:
-                    self.assertEqual((d.scope, d.key, d.error, d.inherited), (outcome, key, "", False))
+                    self.assertEqual(
+                        (d.scope, d.key, d.error, d.inherited),
+                        (outcome, key, "", False),
+                    )
         self.assertEqual(seen, 2 * 4 * 6 * 3)
 
     def test_the_table_names_a_refusal_only_where_one_is_defined(self):
@@ -960,8 +1251,12 @@ class TestApiServerCaseTable(unittest.TestCase):
     def test_off_is_unchanged_for_every_case(self):
         for _mode, setting, key_name, key, user_id, _outcome in _all_cases():
             for mode in ("off", "", " OFF "):
-                with self.subTest(mode=mode, setting=setting, key=key_name, user_id=user_id):
-                    d = oracle_plugin._derive_scope(mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting])
+                with self.subTest(
+                    mode=mode, setting=setting, key=key_name, user_id=user_id
+                ):
+                    d = oracle_plugin._derive_scope(
+                        mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting]
+                    )
                     self.assertEqual(tuple(d[:4]), (None, "", "", False))
                     self.assertEqual(d.warning, "")
 
@@ -970,7 +1265,9 @@ class TestApiServerCaseTable(unittest.TestCase):
         for mode, setting, key_name, key, user_id, outcome in _all_cases():
             if (outcome, mode) not in REFUSALS or outcome == BAD_SETTING:
                 continue
-            d = oracle_plugin._derive_scope(mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting])
+            d = oracle_plugin._derive_scope(
+                mode, _api_kwargs(key, user_id), api_session=SETTINGS[setting]
+            )
             refused += 1
             for private in PRIVATE:
                 self.assertNotIn(private, d.error, (mode, setting, key_name, user_id))
@@ -978,22 +1275,28 @@ class TestApiServerCaseTable(unittest.TestCase):
         # an invalid setting is echoed (it is the operator's own value), nothing of the session is
         for mode, setting, key_name, key, user_id, outcome in _all_cases():
             if outcome == BAD_SETTING:
-                d = oracle_plugin._derive_scope(mode, _api_kwargs(key, user_id), api_session=INVALID)
+                d = oracle_plugin._derive_scope(
+                    mode, _api_kwargs(key, user_id), api_session=INVALID
+                )
                 for private in PRIVATE:
                     self.assertNotIn(private, d.error, (mode, key_name, user_id))
 
     def test_the_two_snippets_of_the_issue(self):
         # 1. no route, the setting set, required: was u:api_server:api
         d = oracle_plugin._derive_scope(
-            "required", {"platform": "api_server", "user_id": "api"}, api_session="owui")
+            "required", {"platform": "api_server", "user_id": "api"}, api_session="owui"
+        )
         self.assertIsNone(d.scope)
         self.assertIn("HERMES_ORACLE_SCOPE_MODE=required", d.error)
         self.assertIn("without a session route or key", d.error)
         # 2. the setting unset, required: was a scope per chat
         d = oracle_plugin._derive_scope(
             "required",
-            {"platform": "api_server", "user_id": "api",
-             "gateway_session_key": "agent:main:api_server:dm:api-0123abcd"},
+            {
+                "platform": "api_server",
+                "user_id": "api",
+                "gateway_session_key": "agent:main:api_server:dm:api-0123abcd",
+            },
             api_session="",
         )
         self.assertIsNone(d.scope)
@@ -1005,7 +1308,10 @@ class TestApiServerCaseTable(unittest.TestCase):
             for user_id in ("api", "7", 7, "alice", "api_server"):
                 for setting in ("", "owui"):
                     d = oracle_plugin._derive_scope(
-                        mode, {"platform": "api_server", "user_id": user_id}, api_session=setting)
+                        mode,
+                        {"platform": "api_server", "user_id": user_id},
+                        api_session=setting,
+                    )
                     self.assertIsNone(d.scope, (mode, user_id, setting))
                     self.assertNotEqual(d.error, "")
             # no session gets the operator's rows either
@@ -1013,15 +1319,27 @@ class TestApiServerCaseTable(unittest.TestCase):
             self.assertIsNone(d.scope)
 
     def test_platform_is_matched_as_hermes_sends_it(self):
-        d = oracle_plugin._derive_scope("auto", {"platform": " api_server ", "user_id": "api"})
+        d = oracle_plugin._derive_scope(
+            "auto", {"platform": " api_server ", "user_id": "api"}
+        )
         self.assertIsNone(d.scope)
 
     def test_fork_is_decided_before_the_api_server_rules(self):
         parent, _, _ = _provider(ALICE, _route(SID_USER))
-        fork = {"platform": "api_server", "agent_context": "subagent", "parent_session_id": "p1", "user_id": "api"}
+        fork = {
+            "platform": "api_server",
+            "agent_context": "subagent",
+            "parent_session_id": "p1",
+            "user_id": "api",
+        }
         for mode in ("auto", "required"):
-            d = oracle_plugin._derive_scope(mode, fork, parent=parent)  # no key, the setting unset
-            self.assertEqual((d.scope, d.key, d.error, d.inherited), (ALICE, _route(SID_USER), "", True))
+            d = oracle_plugin._derive_scope(
+                mode, fork, parent=parent
+            )  # no key, the setting unset
+            self.assertEqual(
+                (d.scope, d.key, d.error, d.inherited),
+                (ALICE, _route(SID_USER), "", True),
+            )
             d = oracle_plugin._derive_scope(mode, fork)
             self.assertIsNone(d.scope)
             self.assertIn("parent", d.error)
@@ -1037,13 +1355,38 @@ class TestOtherPlatformsUnchanged(unittest.TestCase):
     # (mode, kwargs) -> scope, or the words of the refusal
     TABLE = (
         # a gateway platform with a session key
-        ("auto", {"platform": "telegram", "gateway_session_key": TELEGRAM_KEY, "user_id": "42"}, "u:" + TELEGRAM_KEY),
-        ("required", {"platform": "telegram", "gateway_session_key": TELEGRAM_KEY, "user_id": "42"},
-         "u:" + TELEGRAM_KEY),
-        ("required", {"platform": "discord", "gateway_session_key": "agent:main:discord:group:9"},
-         "u:agent:main:discord:group:9"),
+        (
+            "auto",
+            {
+                "platform": "telegram",
+                "gateway_session_key": TELEGRAM_KEY,
+                "user_id": "42",
+            },
+            "u:" + TELEGRAM_KEY,
+        ),
+        (
+            "required",
+            {
+                "platform": "telegram",
+                "gateway_session_key": TELEGRAM_KEY,
+                "user_id": "42",
+            },
+            "u:" + TELEGRAM_KEY,
+        ),
+        (
+            "required",
+            {
+                "platform": "discord",
+                "gateway_session_key": "agent:main:discord:group:9",
+            },
+            "u:agent:main:discord:group:9",
+        ),
         # a key shaped like an API-server route on another platform is a key like any other
-        ("required", {"platform": "telegram", "gateway_session_key": _route(SID_USER)}, "u:" + _route(SID_USER)),
+        (
+            "required",
+            {"platform": "telegram", "gateway_session_key": _route(SID_USER)},
+            "u:" + _route(SID_USER),
+        ),
         ("auto", {"gateway_session_key": HEADER_KEY}, BY_KEY),
         # platform + user id
         ("auto", {"platform": "telegram", "user_id": "42"}, "u:telegram:42"),
@@ -1062,44 +1405,81 @@ class TestOtherPlatformsUnchanged(unittest.TestCase):
         ("auto", {"platform": "telegram"}, "global"),
         ("auto", {"platform": "webui", "gateway_session_key": "owui:"}, "global"),
         ("auto", {}, "global"),
-        ("required", {"platform": "telegram"}, "no session key or user id on platform 'telegram'"),
-        ("required", {"platform": "webui", "gateway_session_key": ""}, "no session key or user id on platform 'webui'"),
+        (
+            "required",
+            {"platform": "telegram"},
+            "no session key or user id on platform 'telegram'",
+        ),
+        (
+            "required",
+            {"platform": "webui", "gateway_session_key": ""},
+            "no session key or user id on platform 'webui'",
+        ),
         ("required", {}, "no session key or user id on platform 'unknown'"),
-        ("required", {"platform": "telegram", "user_id": True}, "no session key or user id on platform 'telegram'"),
+        (
+            "required",
+            {"platform": "telegram", "user_id": True},
+            "no session key or user id on platform 'telegram'",
+        ),
     )
 
     def test_outcomes(self):
         for mode, kwargs, expected in self.TABLE:
             for setting in SETTINGS.values():
                 with self.subTest(mode=mode, kwargs=kwargs, setting=setting):
-                    d = oracle_plugin._derive_scope(mode, dict(kwargs), api_session=setting)
+                    d = oracle_plugin._derive_scope(
+                        mode, dict(kwargs), api_session=setting
+                    )
                     self.assertEqual(getattr(d, "warning", ""), "")
                     if expected == "global" or expected.startswith("u:"):
-                        key = oracle_plugin._scope_key(kwargs.get("gateway_session_key"))
-                        self.assertEqual((d.scope, d.key, d.error, d.inherited), (expected, key, "", False))
+                        key = oracle_plugin._scope_key(
+                            kwargs.get("gateway_session_key")
+                        )
+                        self.assertEqual(
+                            (d.scope, d.key, d.error, d.inherited),
+                            (expected, key, "", False),
+                        )
                     else:
                         self.assertEqual((d.scope, d.key), (None, ""))
                         self.assertEqual(
-                            d.error, f"HERMES_ORACLE_SCOPE_MODE=required: {expected}, so no memory scope can be bound")
+                            d.error,
+                            f"HERMES_ORACLE_SCOPE_MODE=required: {expected}, so no memory scope can be bound",
+                        )
 
     def test_fork_on_another_platform(self):
         parent, _, _ = _provider(ALICE, "owui:alice")
-        fork = {"platform": "subagent", "agent_context": "subagent", "parent_session_id": "p1"}
+        fork = {
+            "platform": "subagent",
+            "agent_context": "subagent",
+            "parent_session_id": "p1",
+        }
         for setting in SETTINGS.values():
-            d = oracle_plugin._derive_scope("required", fork, parent=parent, api_session=setting)
-            self.assertEqual((d.scope, d.key, d.error, d.inherited), (ALICE, "owui:alice", "", True))
+            d = oracle_plugin._derive_scope(
+                "required", fork, parent=parent, api_session=setting
+            )
+            self.assertEqual(
+                (d.scope, d.key, d.error, d.inherited), (ALICE, "owui:alice", "", True)
+            )
 
 
 def _initialize(mode, api_session, session_id="sess-9", provider=None, **kwargs):
     """initialize() with a mocked pool; returns (provider, the pool mock)."""
-    secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM",
-               "HERMES_ORACLE_SCOPE_MODE": mode}
+    secrets = {
+        "OCI_DB_PASSWORD": "pw",
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        "HERMES_ORACLE_SCOPE_MODE": mode,
+    }
     if api_session:
         secrets["HERMES_ORACLE_SCOPE_API_SESSION"] = api_session
     p = provider or oracle_plugin.OracleMemoryProvider()
-    with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-            patch.dict(os.environ, {}, clear=False), \
-            patch.object(p, "_initialize_pool_locked") as pool:
+    with (
+        patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+        ),
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(p, "_initialize_pool_locked") as pool,
+    ):
         os.environ.pop("HERMES_ORACLE_SCOPE_API_SESSION", None)
         os.environ.pop("HERMES_ORACLE_SCOPE_MODE", None)
         p.initialize(session_id, **kwargs)
@@ -1114,16 +1494,52 @@ class TestApiServerRefusedSession(unittest.TestCase):
 
     REFUSED = (
         # mode, setting, kwargs, words of the reason
-        ("auto", "", {"platform": "api_server", "user_id": "api"},
-         ("HERMES_ORACLE_SCOPE_MODE=auto", "without a session route or key", "no memory")),
-        ("auto", "owui", {"platform": "api_server", "user_id": "api", "gateway_session_key": ""},
-         ("HERMES_ORACLE_SCOPE_MODE=auto", "without a session route or key", "no memory")),
-        ("required", "", {"platform": "api_server", "user_id": "api"},
-         ("HERMES_ORACLE_SCOPE_MODE=required", "without a session route or key")),
-        ("required", "owui", {"platform": "api_server", "user_id": "api"},
-         ("HERMES_ORACLE_SCOPE_MODE=required", "without a session route or key")),
-        ("required", "", {"platform": "api_server", "user_id": "api", "gateway_session_key": _route(SID_USER)},
-         ("HERMES_ORACLE_SCOPE_MODE=required", "HERMES_ORACLE_SCOPE_API_SESSION=owui", "re:<pattern>")),
+        (
+            "auto",
+            "",
+            {"platform": "api_server", "user_id": "api"},
+            (
+                "HERMES_ORACLE_SCOPE_MODE=auto",
+                "without a session route or key",
+                "no memory",
+            ),
+        ),
+        (
+            "auto",
+            "owui",
+            {"platform": "api_server", "user_id": "api", "gateway_session_key": ""},
+            (
+                "HERMES_ORACLE_SCOPE_MODE=auto",
+                "without a session route or key",
+                "no memory",
+            ),
+        ),
+        (
+            "required",
+            "",
+            {"platform": "api_server", "user_id": "api"},
+            ("HERMES_ORACLE_SCOPE_MODE=required", "without a session route or key"),
+        ),
+        (
+            "required",
+            "owui",
+            {"platform": "api_server", "user_id": "api"},
+            ("HERMES_ORACLE_SCOPE_MODE=required", "without a session route or key"),
+        ),
+        (
+            "required",
+            "",
+            {
+                "platform": "api_server",
+                "user_id": "api",
+                "gateway_session_key": _route(SID_USER),
+            },
+            (
+                "HERMES_ORACLE_SCOPE_MODE=required",
+                "HERMES_ORACLE_SCOPE_API_SESSION=owui",
+                "re:<pattern>",
+            ),
+        ),
     )
 
     def test_no_pool_no_registry_entry_and_the_reason_everywhere(self):
@@ -1138,12 +1554,22 @@ class TestApiServerRefusedSession(unittest.TestCase):
                 with oracle_plugin._LIVE_PROVIDERS_LOCK:
                     self.assertNotIn(p, oracle_plugin._LIVE_PROVIDERS)
                 self.assertIsNone(oracle_plugin._live_provider_of_session("sess-9"))
-                errors = [r.getMessage() for r in logs.records if r.levelname == "ERROR"]
+                errors = [
+                    r.getMessage() for r in logs.records if r.levelname == "ERROR"
+                ]
                 self.assertEqual(len(errors), 1)
                 block = p.system_prompt_block()
-                self.assertTrue(block.startswith("# Oracle 26ai Memory\nUnavailable ("), block)
-                replies = [p.handle_tool_call(tool, {"query": "x", "content": "x", "memory_id": "m"})
-                           for tool in sorted(oracle_plugin.OracleMemoryProvider._TOOL_HANDLERS)]
+                self.assertTrue(
+                    block.startswith("# Oracle 26ai Memory\nUnavailable ("), block
+                )
+                replies = [
+                    p.handle_tool_call(
+                        tool, {"query": "x", "content": "x", "memory_id": "m"}
+                    )
+                    for tool in sorted(
+                        oracle_plugin.OracleMemoryProvider._TOOL_HANDLERS
+                    )
+                ]
                 self.assertEqual(len(replies), 8)
                 for text in [errors[0], block, p.health()["init_error"]] + replies:
                     for part in words:
@@ -1152,7 +1578,11 @@ class TestApiServerRefusedSession(unittest.TestCase):
                         self.assertNotIn(private, text)
                 for reply in replies:
                     self.assertEqual(list(json.loads(reply)), ["error"])
-                    self.assertTrue(json.loads(reply)["error"].startswith("Oracle memory not initialized: "))
+                    self.assertTrue(
+                        json.loads(reply)["error"].startswith(
+                            "Oracle memory not initialized: "
+                        )
+                    )
 
     def test_nothing_is_read_or_written_and_the_hooks_return(self):
         for mode, setting, kwargs, _words in self.REFUSED:
@@ -1160,15 +1590,31 @@ class TestApiServerRefusedSession(unittest.TestCase):
                 with self.assertLogs(oracle_plugin.logger, level="ERROR"):
                     p, pool = _initialize(mode, setting, **kwargs)
                 # Nothing is reported either: the refusal was the report (#103).
-                with patch.object(oracle_plugin, "_acquire_shared_pool") as create_pool, \
-                        patch.object(p, "_search") as search, patch.object(p, "_insert") as insert, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    patch.object(oracle_plugin, "_acquire_shared_pool") as create_pool,
+                    patch.object(p, "_search") as search,
+                    patch.object(p, "_insert") as insert,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     p.on_turn_start(1, "what did we decide about the launch date")
                     p.queue_prefetch("what did we decide about the launch date")
-                    self.assertEqual(p.prefetch("what did we decide about the launch date"), "")
-                    p.sync_turn("what did we decide about the launch date", "the tenth", session_id="sess-9")
+                    self.assertEqual(
+                        p.prefetch("what did we decide about the launch date"), ""
+                    )
+                    p.sync_turn(
+                        "what did we decide about the launch date",
+                        "the tenth",
+                        session_id="sess-9",
+                    )
                     p.on_memory_write("add", "memory", "the launch date is the tenth")
-                    p.on_session_end([{"role": "user", "content": "what did we decide about the launch date"}])
+                    p.on_session_end(
+                        [
+                            {
+                                "role": "user",
+                                "content": "what did we decide about the launch date",
+                            }
+                        ]
+                    )
                 create_pool.assert_not_called()
                 search.assert_not_called()
                 insert.assert_not_called()
@@ -1183,7 +1629,9 @@ class TestApiServerRefusedSession(unittest.TestCase):
             p._pool, p._initialized = MagicMock(), True
             oracle_plugin._register_live_provider(p)
             with self.assertLogs(oracle_plugin.logger, level="ERROR"):
-                _, pool = _initialize(mode, "", provider=p, platform="api_server", user_id="api")
+                _, pool = _initialize(
+                    mode, "", provider=p, platform="api_server", user_id="api"
+                )
             pool.assert_not_called()
             self.assertIsNone(p._pool, mode)
             self.assertFalse(p._initialized, mode)
@@ -1194,23 +1642,37 @@ class TestApiServerRefusedSession(unittest.TestCase):
         for mode, setting, kwargs, _words in self.REFUSED:
             with self.subTest(mode=mode, setting=setting, kwargs=kwargs):
                 with self.assertLogs(oracle_plugin.logger, level="ERROR"):
-                    parent, _ = _initialize(mode, setting, session_id="parent-1", **kwargs)
+                    parent, _ = _initialize(
+                        mode, setting, session_id="parent-1", **kwargs
+                    )
                     fork, pool = _initialize(
-                        mode, setting, session_id="fork-1", platform="subagent", agent_context="subagent",
-                        parent_session_id="parent-1", gateway_session_key=kwargs.get("gateway_session_key"))
+                        mode,
+                        setting,
+                        session_id="fork-1",
+                        platform="subagent",
+                        agent_context="subagent",
+                        parent_session_id="parent-1",
+                        gateway_session_key=kwargs.get("gateway_session_key"),
+                    )
                 pool.assert_not_called()
                 self.assertIsNone(fork._pool)
                 self.assertIsNone(fork._scope_id)
                 self.assertIn(f"HERMES_ORACLE_SCOPE_MODE={mode}", fork._init_error)
-                self.assertIn("parent session has no live memory provider", fork._init_error)
+                self.assertIn(
+                    "parent session has no live memory provider", fork._init_error
+                )
                 self.assertIs(parent._pool, None)
 
     def test_header_keyed_session_still_starts(self):
         # Hermes versions that pass the X-Hermes-Session-Key value as the key
         for mode in ("auto", "required"):
             for setting in ("", "owui"):
-                p, pool = _initialize(mode, setting, platform="api_server", gateway_session_key=HEADER_KEY)
-                self.assertEqual((p._scope_id, p._scope_key, p._init_error), (BY_KEY, HEADER_KEY, ""))
+                p, pool = _initialize(
+                    mode, setting, platform="api_server", gateway_session_key=HEADER_KEY
+                )
+                self.assertEqual(
+                    (p._scope_id, p._scope_key, p._init_error), (BY_KEY, HEADER_KEY, "")
+                )
                 pool.assert_called_once()
 
 
@@ -1228,18 +1690,30 @@ class TestApiServerPerChatWarning(unittest.TestCase):
         with self.assertLogs(oracle_plugin.logger, level="DEBUG") as logs:
             oracle_plugin.logger.debug("so that assertLogs has a record")
             p, _ = _initialize(mode, setting, **kwargs)
-        self.assertEqual([r.levelname for r in logs.records].count("ERROR"), 1 if refused else 0)
+        self.assertEqual(
+            [r.levelname for r in logs.records].count("ERROR"), 1 if refused else 0
+        )
         self.assertEqual(bool(p._init_error), refused)
         return [r.getMessage() for r in logs.records if r.levelname == "WARNING"]
 
     def _chat(self, n, platform="api_server"):
-        return {"platform": platform, "user_id": "api", "gateway_session_key": _route(f"chat-{n}")}
+        return {
+            "platform": platform,
+            "user_id": "api",
+            "gateway_session_key": _route(f"chat-{n}"),
+        }
 
     def test_once_for_many_sessions_and_again_after_a_reset(self):
         first = self._warnings("auto", "", **self._chat(1))
         self.assertEqual(len(first), 1)
-        for words in ("HERMES_ORACLE_SCOPE_MODE=auto", "HERMES_ORACLE_SCOPE_API_SESSION", "a memory scope of its own",
-                      "owui", "re:<pattern>", "once per process"):
+        for words in (
+            "HERMES_ORACLE_SCOPE_MODE=auto",
+            "HERMES_ORACLE_SCOPE_API_SESSION",
+            "a memory scope of its own",
+            "owui",
+            "re:<pattern>",
+            "once per process",
+        ):
             self.assertIn(words, first[0])
         for private in PRIVATE + ("chat-1",):
             self.assertNotIn(private, first[0])
@@ -1251,37 +1725,80 @@ class TestApiServerPerChatWarning(unittest.TestCase):
 
     def test_the_session_still_gets_its_per_chat_scope(self):
         p, pool = _initialize("auto", "", **self._chat(1))
-        self.assertEqual((p._scope_id, p._scope_key, p._init_error), ("u:" + _route("chat-1"), _route("chat-1"), ""))
+        self.assertEqual(
+            (p._scope_id, p._scope_key, p._init_error),
+            ("u:" + _route("chat-1"), _route("chat-1"), ""),
+        )
         pool.assert_called_once()
 
     def test_not_in_required(self):
-        self.assertEqual(self._warnings("required", "", refused=True, **self._chat(1)), [])
-        self.assertEqual(len(self._warnings("auto", "", **self._chat(2))), 1)  # it was not used up
+        self.assertEqual(
+            self._warnings("required", "", refused=True, **self._chat(1)), []
+        )
+        self.assertEqual(
+            len(self._warnings("auto", "", **self._chat(2))), 1
+        )  # it was not used up
 
     def test_not_with_the_setting_set(self):
-        self.assertEqual(self._warnings("auto", "owui", **self._chat(1)), [])  # names no user: per chat, by choice
-        self.assertEqual(self._warnings("auto", "owui", platform="api_server", user_id="api",
-                                        gateway_session_key=_route(SID_USER)), [])
+        self.assertEqual(
+            self._warnings("auto", "owui", **self._chat(1)), []
+        )  # names no user: per chat, by choice
+        self.assertEqual(
+            self._warnings(
+                "auto",
+                "owui",
+                platform="api_server",
+                user_id="api",
+                gateway_session_key=_route(SID_USER),
+            ),
+            [],
+        )
         self.assertEqual(self._warnings("auto", CUSTOM, **self._chat(2)), [])
-        self.assertEqual(self._warnings("auto", INVALID, refused=True, **self._chat(3)), [])
+        self.assertEqual(
+            self._warnings("auto", INVALID, refused=True, **self._chat(3)), []
+        )
         self.assertEqual(len(self._warnings("auto", "", **self._chat(4))), 1)
 
     def test_not_without_a_route_and_not_in_off(self):
-        self.assertEqual(self._warnings("auto", "", platform="api_server", gateway_session_key=HEADER_KEY), [])
-        self.assertEqual(self._warnings("auto", "", refused=True, platform="api_server", user_id="api"), [])
+        self.assertEqual(
+            self._warnings(
+                "auto", "", platform="api_server", gateway_session_key=HEADER_KEY
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._warnings(
+                "auto", "", refused=True, platform="api_server", user_id="api"
+            ),
+            [],
+        )
         self.assertEqual(self._warnings("off", "", **self._chat(1)), [])
         self.assertEqual(len(self._warnings("auto", "", **self._chat(2))), 1)
 
     def test_not_on_other_platforms(self):
         for platform in ("telegram", "webui", "cli", "discord"):
-            self.assertEqual(self._warnings("auto", "", **self._chat(1, platform=platform)), [])
-            self.assertEqual(self._warnings("auto", "", platform=platform, user_id="42"), [])
+            self.assertEqual(
+                self._warnings("auto", "", **self._chat(1, platform=platform)), []
+            )
+            self.assertEqual(
+                self._warnings("auto", "", platform=platform, user_id="42"), []
+            )
         self.assertEqual(len(self._warnings("auto", "", **self._chat(2))), 1)
 
     def test_not_for_a_fork(self):
-        self.assertEqual(self._warnings(
-            "auto", "", refused=True, platform="api_server", agent_context="subagent", parent_session_id="nobody",
-            user_id="api", gateway_session_key=_route("chat-1")), [])
+        self.assertEqual(
+            self._warnings(
+                "auto",
+                "",
+                refused=True,
+                platform="api_server",
+                agent_context="subagent",
+                parent_session_id="nobody",
+                user_id="api",
+                gateway_session_key=_route("chat-1"),
+            ),
+            [],
+        )
         self.assertEqual(len(self._warnings("auto", "", **self._chat(2))), 1)
 
     def test_one_warning_when_many_threads_start_at_once(self):

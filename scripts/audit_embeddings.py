@@ -16,6 +16,7 @@ to run from cron: silence means healthy.
 
 Exit codes: 0 = clean, 1 = problems found, 2 = could not audit.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -53,15 +54,15 @@ def model_distribution(cur: Any, table: str) -> tuple[list[tuple[str, int]], int
     """(model, rows) for every row that should carry an embedding, and the
     number of rows that have none on purpose. One scan, no inference."""
     by_design = common.unembedded_by_design_sql()
-    cur.execute(
-        f"""SELECT /*+ NO_PARALLEL */ model, COUNT(*) FROM (
+    cur.execute(f"""SELECT /*+ NO_PARALLEL */ model, COUNT(*) FROM (
                 SELECT /*+ NO_PARALLEL */
                        CASE WHEN {by_design} THEN '{_BY_DESIGN}' ELSE NVL(embedding_model, '(NULL)') END AS model
                 FROM {table})
-            GROUP BY model"""
-    )  # nosec B608
+            GROUP BY model""")  # nosec B608
     rows = [(str(m), int(n)) for m, n in cur.fetchall()]
-    return [(m, n) for m, n in rows if m != _BY_DESIGN], sum(n for m, n in rows if m == _BY_DESIGN)
+    return [(m, n) for m, n in rows if m != _BY_DESIGN], sum(
+        n for m, n in rows if m == _BY_DESIGN
+    )
 
 
 def recent_unstamped(cur: Any, table: str) -> int:
@@ -100,11 +101,16 @@ def run(args: argparse.Namespace) -> int:
     # ---- check 1: provenance distribution (no inference) --------------------
     dist, by_design = model_distribution(cur, table)
     total = sum(n for _m, n in dist)
-    logger.info("audit: %s rows, models: %s", f"{total:,}",
-                ", ".join(f"{m}={n:,}" for m, n in dist))
+    logger.info(
+        "audit: %s rows, models: %s",
+        f"{total:,}",
+        ", ".join(f"{m}={n:,}" for m, n in dist),
+    )
     if by_design:
-        logger.info("audit: %s rows without an embedding by design (turn, session and skill-use rows)",
-                    f"{by_design:,}")
+        logger.info(
+            "audit: %s rows without an embedding by design (turn, session and skill-use rows)",
+            f"{by_design:,}",
+        )
     if total == 0 and by_design == 0:
         logger.warning("AUDIT FAIL: table is empty")
         return 2
@@ -124,13 +130,11 @@ def run(args: argparse.Namespace) -> int:
         )
 
     # ---- check 2: random recompute sample ------------------------------------
-    cur.execute(
-        f"""SELECT /*+ NO_PARALLEL */ memory_id FROM (
+    cur.execute(f"""SELECT /*+ NO_PARALLEL */ memory_id FROM (
                 SELECT /*+ NO_PARALLEL */ memory_id FROM {table}
                 WHERE embedding IS NOT NULL AND content IS NOT NULL
                 ORDER BY DBMS_RANDOM.VALUE)
-            WHERE ROWNUM <= {int(args.sample)}"""
-    )  # nosec B608
+            WHERE ROWNUM <= {int(args.sample)}""")  # nosec B608
     ids = [r[0] for r in cur.fetchall()]
     mismatches = []
     for mid in ids:
@@ -147,7 +151,9 @@ def run(args: argparse.Namespace) -> int:
     logger.info("audit: recomputed %d rows, %d mismatched", len(ids), len(mismatches))
     if mismatches:
         for mid, d in mismatches[:10]:
-            problems.append(f"row {mid}: stored vector does not match {args.expected_model} (distance {d})")
+            problems.append(
+                f"row {mid}: stored vector does not match {args.expected_model} (distance {d})"
+            )
 
     conn.close()
 
@@ -156,7 +162,9 @@ def run(args: argparse.Namespace) -> int:
         for p in problems:
             logger.error("  - %s", p)
         return 1
-    logger.info("AUDIT OK: all %s rows consistent on %s", f"{total:,}", args.expected_model)
+    logger.info(
+        "AUDIT OK: all %s rows consistent on %s", f"{total:,}", args.expected_model
+    )
     return 0
 
 
@@ -164,15 +172,35 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Audit Oracle 26ai memory embeddings against the expected in-database model."
     )
-    p.add_argument("--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE))
-    p.add_argument("--expected-model", default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL))
-    p.add_argument("--sample", type=int, default=_DEFAULT_SAMPLE,
-                   help="random rows to recompute (default 50)")
-    p.add_argument("--tolerance", type=float, default=_DEFAULT_TOL,
-                   help="cosine distance above which a row counts as stale")
-    p.add_argument("--quiet", action="store_true",
-                   help="print only problems (cron-friendly silence when healthy)")
-    p.add_argument("--env-file", default=None, help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)")
+    p.add_argument(
+        "--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE)
+    )
+    p.add_argument(
+        "--expected-model",
+        default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL),
+    )
+    p.add_argument(
+        "--sample",
+        type=int,
+        default=_DEFAULT_SAMPLE,
+        help="random rows to recompute (default 50)",
+    )
+    p.add_argument(
+        "--tolerance",
+        type=float,
+        default=_DEFAULT_TOL,
+        help="cosine distance above which a row counts as stale",
+    )
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="print only problems (cron-friendly silence when healthy)",
+    )
+    p.add_argument(
+        "--env-file",
+        default=None,
+        help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)",
+    )
     args = p.parse_args()
     if args.quiet:
         logging.getLogger().setLevel(logging.ERROR)

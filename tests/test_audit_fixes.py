@@ -35,8 +35,15 @@ class TestChunkSecretGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / ".ssh").mkdir()
-            paths = [root / ".env", root / ".env.local", root / "auth.json", root / "id_ed25519",
-                     root / "server.pem", root / "cwallet.sso", root / ".ssh" / "config"]
+            paths = [
+                root / ".env",
+                root / ".env.local",
+                root / "auth.json",
+                root / "id_ed25519",
+                root / "server.pem",
+                root / "cwallet.sso",
+                root / ".ssh" / "config",
+            ]
             for f in paths:
                 f.write_text("SECRET=1\n")
             for f in paths:
@@ -54,22 +61,38 @@ class TestChunkSecretGuard(unittest.TestCase):
             (root / ".aws" / "credentials").write_text("k=v\n")
             p, _ = _provider()
             sneaky = str(root / "docs" / ".." / ".aws" / "credentials")
-            self.assertIn("Refusing to read", p.handle_tool_call("oracle_chunk", {"file_path": sneaky}))
+            self.assertIn(
+                "Refusing to read",
+                p.handle_tool_call("oracle_chunk", {"file_path": sneaky}),
+            )
 
     def test_refuses_system_paths(self):
         for f in ("/etc/hostname", "/proc/version", "/sys/kernel"):
             p, _ = _provider()
-            self.assertIn("Refusing to read", p.handle_tool_call("oracle_chunk", {"file_path": f}))
+            self.assertIn(
+                "Refusing to read", p.handle_tool_call("oracle_chunk", {"file_path": f})
+            )
 
     def test_macos_private_roots_refused(self):
-        for f in ("/private/etc/ssh/sshd_config", "/private/var/db/x", "/private/var/root/notes"):
-            self.assertEqual(oracle_plugin._sensitive_path_reason(Path(f)), "system path", f)
+        for f in (
+            "/private/etc/ssh/sshd_config",
+            "/private/var/db/x",
+            "/private/var/root/notes",
+        ):
+            self.assertEqual(
+                oracle_plugin._sensitive_path_reason(Path(f)), "system path", f
+            )
 
     def test_macos_data_volume_spelling_of_system_paths_refused(self):
         # #21: /System/Volumes/Data/private/etc is /private/etc on APFS.
         with patch.object(oracle_plugin, "_IS_DARWIN", True, create=True):
-            for f in ("/System/Volumes/Data/private/etc/hosts", "/System/Volumes/Data/private/var/db/x"):
-                self.assertEqual(oracle_plugin._sensitive_path_reason(Path(f)), "system path", f)
+            for f in (
+                "/System/Volumes/Data/private/etc/hosts",
+                "/System/Volumes/Data/private/var/db/x",
+            ):
+                self.assertEqual(
+                    oracle_plugin._sensitive_path_reason(Path(f)), "system path", f
+                )
                 p, cur = _provider()
                 out = p.handle_tool_call("oracle_chunk", {"file_path": f})
                 self.assertIn("Refusing to read", out, f)
@@ -77,51 +100,82 @@ class TestChunkSecretGuard(unittest.TestCase):
 
     def test_macos_home_exemption_matches_either_spelling(self):
         # A home under a system root stays exempt whichever way it is spelled.
-        with patch.object(oracle_plugin, "_IS_DARWIN", True, create=True), \
-                patch.object(oracle_plugin.Path, "home", return_value=Path("/private/var/root")), \
-                patch.dict(os.environ, {"HERMES_HOME": ""}):
+        with (
+            patch.object(oracle_plugin, "_IS_DARWIN", True, create=True),
+            patch.object(
+                oracle_plugin.Path, "home", return_value=Path("/private/var/root")
+            ),
+            patch.dict(os.environ, {"HERMES_HOME": ""}),
+        ):
             r = oracle_plugin._sensitive_path_reason
             self.assertEqual(r(Path("/private/var/root/notes.md")), "")
-            self.assertEqual(r(Path("/System/Volumes/Data/private/var/root/notes.md")), "")
-            self.assertEqual(r(Path("/System/Volumes/Data/private/var/db/x")), "system path")
+            self.assertEqual(
+                r(Path("/System/Volumes/Data/private/var/root/notes.md")), ""
+            )
+            self.assertEqual(
+                r(Path("/System/Volumes/Data/private/var/db/x")), "system path"
+            )
 
     def test_home_and_hermes_home_exempt_from_system_roots_only(self):
         hh = Path("/var/lib/hermes").resolve()  # /private/var/lib/hermes on macOS
-        with patch.object(oracle_plugin.Path, "home", return_value=Path("/root")), \
-                patch.dict(os.environ, {"HERMES_HOME": str(hh)}):
+        with (
+            patch.object(oracle_plugin.Path, "home", return_value=Path("/root")),
+            patch.dict(os.environ, {"HERMES_HOME": str(hh)}),
+        ):
             r = oracle_plugin._sensitive_path_reason
             self.assertEqual(r(Path("/root/docs/notes.md")), "")
             self.assertEqual(r(hh / "skills" / "x" / "SKILL.md"), "")
             self.assertNotEqual(r(Path("/root") / ".ssh" / "config"), "")
             self.assertNotEqual(r(hh / ".env"), "")
-            self.assertEqual(r(Path("/var/lib/postgresql/data").resolve()), "system path")
+            self.assertEqual(
+                r(Path("/var/lib/postgresql/data").resolve()), "system path"
+            )
             self.assertEqual(r(Path("/etc/hostname")), "system path")
 
     def test_misconfigured_home_does_not_exempt_system_roots(self):
         r = oracle_plugin._sensitive_path_reason
-        for home, probe in (("/etc", "/etc/ssh/ssh_host_ed25519_key"), ("/var", "/var/lib/x"),
-                            ("/var/lib", "/var/lib/x")):
-            with patch.object(oracle_plugin.Path, "home", return_value=Path(home)), \
-                    patch.dict(os.environ, {"HERMES_HOME": home}):
+        for home, probe in (
+            ("/etc", "/etc/ssh/ssh_host_ed25519_key"),
+            ("/var", "/var/lib/x"),
+            ("/var/lib", "/var/lib/x"),
+        ):
+            with (
+                patch.object(oracle_plugin.Path, "home", return_value=Path(home)),
+                patch.dict(os.environ, {"HERMES_HOME": home}),
+            ):
                 # resolve() the probe like real callers (macOS: /etc -> /private/etc)
                 self.assertEqual(r(Path(probe).resolve()), "system path", home)
 
     def test_home_lookup_failure_fails_closed(self):
-        with patch.object(oracle_plugin.Path, "home", side_effect=RuntimeError("no home")), \
-                patch.dict(os.environ, {"HERMES_HOME": ""}):
-            self.assertEqual(oracle_plugin._sensitive_path_reason(Path("/root/x")), "system path")
+        with (
+            patch.object(
+                oracle_plugin.Path, "home", side_effect=RuntimeError("no home")
+            ),
+            patch.dict(os.environ, {"HERMES_HOME": ""}),
+        ):
+            self.assertEqual(
+                oracle_plugin._sensitive_path_reason(Path("/root/x")), "system path"
+            )
 
     def test_tool_token_stores_refused(self):
         r = oracle_plugin._sensitive_path_reason
-        for f in ("/home/u/.config/gcloud/application_default_credentials.json",
-                  "/home/u/.config/gh/hosts.yml", "/home/u/.cargo/credentials.toml",
-                  "/home/u/proj/.envrc", "/home/u/.bash_history"):
+        for f in (
+            "/home/u/.config/gcloud/application_default_credentials.json",
+            "/home/u/.config/gh/hosts.yml",
+            "/home/u/.cargo/credentials.toml",
+            "/home/u/proj/.envrc",
+            "/home/u/.bash_history",
+        ):
             self.assertNotEqual(r(Path(f)), "", f)
         self.assertEqual(r(Path("/home/u/.config/myapp/settings.json")), "")
 
     def test_plain_document_is_allowed(self):
         for name in ("notes.md", "export.json", "env-setup.txt"):
-            self.assertEqual(oracle_plugin._sensitive_path_reason(Path("/home/u/docs") / name), "", name)
+            self.assertEqual(
+                oracle_plugin._sensitive_path_reason(Path("/home/u/docs") / name),
+                "",
+                name,
+            )
 
 
 class TestInsertManyInCallerTransaction(unittest.TestCase):
@@ -129,20 +183,28 @@ class TestInsertManyInCallerTransaction(unittest.TestCase):
 
     def test_uses_caller_connection_and_never_commits(self):
         p, _ = _provider()
-        p._pool = None  # shutdown() may have cleared it; the caller's connection is enough
+        p._pool = (
+            None  # shutdown() may have cleared it; the caller's connection is enough
+        )
         conn, cur = MagicMock(), MagicMock()
         conn.cursor.return_value.__enter__.return_value = cur
         self.assertEqual(p._insert_many(self.ROWS, tx_conn=conn), [])
         cur.executemany.assert_called_once()
         conn.commit.assert_not_called()
-        self.assertEqual(cur.execute.call_args_list[0].args[0], "SAVEPOINT hermes_insert_many")
+        self.assertEqual(
+            cur.execute.call_args_list[0].args[0], "SAVEPOINT hermes_insert_many"
+        )
 
     def test_failed_attempts_roll_back_to_savepoint_and_backfill_is_deferred(self):
         p, _ = _provider()
         conn, cur = MagicMock(), MagicMock()
         conn.cursor.return_value.__enter__.return_value = cur
         shape = Exception("ORA-54401: embedding input too long")
-        cur.executemany.side_effect = [shape, shape, None]  # full -> conservative -> NULL embedding
+        cur.executemany.side_effect = [
+            shape,
+            shape,
+            None,
+        ]  # full -> conservative -> NULL embedding
         with patch.object(p, "_queue_embed_backfill") as q:
             out = p._insert_many(self.ROWS, tx_conn=conn)
         self.assertEqual(out, [("skill:h:x:c0", "body")])
@@ -163,14 +225,18 @@ class TestDeleteGuard(unittest.TestCase):
 
     def test_both_ids_refused(self):
         p, cur = _provider()
-        out = p.handle_tool_call("oracle_delete", {"session_id": "s1", "memory_id": "fact_1"})
+        out = p.handle_tool_call(
+            "oracle_delete", {"session_id": "s1", "memory_id": "fact_1"}
+        )
         self.assertIn("not both", out)
         cur.execute.assert_not_called()
 
     def test_session_purge_spares_skill_rows(self):
         p, cur = _provider(rowcount=3)
         cur.fetchone.return_value = (3,)
-        out = json.loads(p.handle_tool_call("oracle_delete", {"session_id": "thread-1"}))
+        out = json.loads(
+            p.handle_tool_call("oracle_delete", {"session_id": "thread-1"})
+        )
         self.assertEqual(out["deleted_count"], 3)
         for call in cur.execute.call_args_list:
             sql, binds = call[0]
@@ -186,13 +252,18 @@ class TestSessionPurgeLimits(unittest.TestCase):
         p, cur = _provider(rowcount=count if rowcount is None else rowcount)
         cur.fetchone.return_value = (count,)
         conn = p._pool.acquire.return_value
-        out = p.handle_tool_call("oracle_delete", dict({"session_id": "thread-1"}, **args))
+        out = p.handle_tool_call(
+            "oracle_delete", dict({"session_id": "thread-1"}, **args)
+        )
         stmts = [c[0][0].split()[0].upper() for c in cur.execute.call_args_list]
         return out, stmts, conn
 
     def test_dry_run_counts_and_deletes_nothing(self):
         out, stmts, conn = self._purge(42, {"dry_run": True})
-        self.assertEqual(json.loads(out), {"result": "dry_run", "session_id": "thread-1", "would_delete": 42})
+        self.assertEqual(
+            json.loads(out),
+            {"result": "dry_run", "session_id": "thread-1", "would_delete": 42},
+        )
         self.assertEqual(stmts, ["SELECT"])
         conn.commit.assert_not_called()
 
@@ -205,7 +276,14 @@ class TestSessionPurgeLimits(unittest.TestCase):
 
     def test_small_session_is_deleted_in_one_call(self):
         out, stmts, conn = self._purge(200, {})
-        self.assertEqual(json.loads(out), {"result": "thread_deleted", "session_id": "thread-1", "deleted_count": 200})
+        self.assertEqual(
+            json.loads(out),
+            {
+                "result": "thread_deleted",
+                "session_id": "thread-1",
+                "deleted_count": 200,
+            },
+        )
         self.assertEqual(stmts, ["SELECT", "DELETE"])
         conn.commit.assert_called_once()
 
@@ -257,16 +335,24 @@ class TestSessionPurgeLimits(unittest.TestCase):
 
     def test_limits_do_not_apply_to_a_single_memory_id(self):
         p, cur = _provider(rowcount=1)
-        out = json.loads(p.handle_tool_call("oracle_delete", {"memory_id": "fact_1", "dry_run": True}))
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_delete", {"memory_id": "fact_1", "dry_run": True}
+            )
+        )
         # dry_run is a session-purge option; one row by id is deleted as before.
         self.assertEqual(out, {"result": "deleted", "memory_id": "fact_1"})
 
     def test_schema_documents_the_options(self):
-        schema = next(s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_delete")
+        schema = next(
+            s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_delete"
+        )
         props = schema["parameters"]["properties"]
         self.assertEqual(props["dry_run"]["type"], "boolean")
         self.assertEqual(props["max_rows"]["type"], "integer")
-        self.assertIn(str(oracle_plugin._PURGE_DEFAULT_MAX_ROWS), props["max_rows"]["description"])
+        self.assertIn(
+            str(oracle_plugin._PURGE_DEFAULT_MAX_ROWS), props["max_rows"]["description"]
+        )
 
 
 class TestSyncSkillsArgs(unittest.TestCase):
@@ -289,7 +375,9 @@ class TestSyncSkillsArgs(unittest.TestCase):
             p.sync_skills.assert_not_called()
 
     def test_deep_home_ancestors_refused(self):
-        with patch.object(oracle_plugin.Path, "home", return_value=Path("/srv/users/u")):
+        with patch.object(
+            oracle_plugin.Path, "home", return_value=Path("/srv/users/u")
+        ):
             for bad in ("/srv/users", "/srv/users/u"):
                 p, out = self._call({"dirs": [bad]})
                 self.assertIn("refusing to scan", out, bad)
@@ -302,13 +390,18 @@ class TestSyncSkillsArgs(unittest.TestCase):
     def test_alias_of_home_or_its_ancestors_refused_by_identity(self):
         # /alias/data/users/u is the home directory under a second path that
         # resolve() does not normalise.
-        same = {("/alias/data/users/u", "/srv/users/u"), ("/alias/data/users", "/srv/users")}
+        same = {
+            ("/alias/data/users/u", "/srv/users/u"),
+            ("/alias/data/users", "/srv/users"),
+        }
 
         def samefile(a, b):
             return (str(a), str(b)) in same or str(a) == str(b)
 
-        with patch.object(oracle_plugin.Path, "home", return_value=Path("/srv/users/u")), \
-                patch.object(oracle_plugin.os.path, "samefile", side_effect=samefile):
+        with (
+            patch.object(oracle_plugin.Path, "home", return_value=Path("/srv/users/u")),
+            patch.object(oracle_plugin.os.path, "samefile", side_effect=samefile),
+        ):
             for bad in ("/alias/data/users/u", "/alias/data/users"):
                 p, out = self._call({"dirs": [bad]})
                 self.assertIn("refusing to scan", out, bad)
@@ -327,36 +420,49 @@ class TestSyncSkillsArgs(unittest.TestCase):
     def test_macos_data_volume_paths_refused(self):
         # /System/Volumes/Data is the APFS data volume, firmlinked into "/".
         bad = (
-            "/System/Volumes/Data",                # the whole data volume
-            "/System/Volumes",                     # an ancestor of it
-            "/System/Volumes/Data/home",           # /home
-            "/System/Volumes/Data/Users",          # a parent of the home dir
-            "/System/Volumes/Data/Users/u",        # the home dir
-            "/System/Volumes/Data/Users/u/.ssh",   # credentials dir
-            "/System/Volumes/Data/private/etc",    # /etc
-            "/System/Volumes/Data/private/var",    # holds /private/var/db
+            "/System/Volumes/Data",  # the whole data volume
+            "/System/Volumes",  # an ancestor of it
+            "/System/Volumes/Data/home",  # /home
+            "/System/Volumes/Data/Users",  # a parent of the home dir
+            "/System/Volumes/Data/Users/u",  # the home dir
+            "/System/Volumes/Data/Users/u/.ssh",  # credentials dir
+            "/System/Volumes/Data/private/etc",  # /etc
+            "/System/Volumes/Data/private/var",  # holds /private/var/db
         )
-        with patch.object(oracle_plugin, "_IS_DARWIN", True, create=True), \
-                patch.object(oracle_plugin.Path, "home", return_value=Path("/Users/u")):
+        with (
+            patch.object(oracle_plugin, "_IS_DARWIN", True, create=True),
+            patch.object(oracle_plugin.Path, "home", return_value=Path("/Users/u")),
+        ):
             for d in bad:
                 p, out = self._call({"dirs": [d]})
                 self.assertIn("refusing to scan", out, d)
                 p.sync_skills.assert_not_called()
-            for ok in ("/System/Volumes/Data/Users/u/.hermes/skills", "/Users/u/.hermes/skills"):
+            for ok in (
+                "/System/Volumes/Data/Users/u/.hermes/skills",
+                "/Users/u/.hermes/skills",
+            ):
                 p, out = self._call({"dirs": [ok]})
                 self.assertNotIn("refusing to scan", out, ok)
 
     def test_macos_home_given_under_the_data_volume(self):
         # HOME itself may be spelled with the data-volume prefix.
-        with patch.object(oracle_plugin, "_IS_DARWIN", True, create=True), \
-                patch.object(oracle_plugin.Path, "home", return_value=Path("/System/Volumes/Data/Users/u")):
+        with (
+            patch.object(oracle_plugin, "_IS_DARWIN", True, create=True),
+            patch.object(
+                oracle_plugin.Path,
+                "home",
+                return_value=Path("/System/Volumes/Data/Users/u"),
+            ),
+        ):
             for d in ("/Users/u", "/Users", "/System/Volumes/Data/Users/u"):
                 p, out = self._call({"dirs": [d]})
                 self.assertIn("refusing to scan", out, d)
 
     def test_data_volume_prefix_means_nothing_off_macos(self):
-        with patch.object(oracle_plugin, "_IS_DARWIN", False, create=True), \
-                patch.object(oracle_plugin.Path, "home", return_value=Path("/home/u")):
+        with (
+            patch.object(oracle_plugin, "_IS_DARWIN", False, create=True),
+            patch.object(oracle_plugin.Path, "home", return_value=Path("/home/u")),
+        ):
             p, out = self._call({"dirs": ["/System/Volumes/Data/home/u/skills"]})
             self.assertNotIn("refusing to scan", out)
 
@@ -373,15 +479,26 @@ class TestSyncSkillsArgs(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "real APFS paths")
     def test_real_macos_alias_paths_refused(self):
         home = Path.home().resolve()
-        cases = ["/home", "/var", "/System/Volumes/Data", "/System/Volumes/Data/Users",
-                 "/System/Volumes/Data" + str(home)]
+        cases = [
+            "/home",
+            "/var",
+            "/System/Volumes/Data",
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data" + str(home),
+        ]
         for bad in cases:
             p, out = self._call({"dirs": [bad]})
             self.assertIn("refusing to scan", out, bad)
             p.sync_skills.assert_not_called()
 
     def test_force_text_false_is_false(self):
-        for raw, want in (("false", False), ("0", False), ("true", True), (True, True), (None, False)):
+        for raw, want in (
+            ("false", False),
+            ("0", False),
+            ("true", True),
+            (True, True),
+            (None, False),
+        ):
             p, _ = self._call({"force": raw})
             self.assertIs(p.sync_skills.call_args[1]["force"], want, raw)
 
@@ -393,15 +510,23 @@ class TestSyncSkillsArgs(unittest.TestCase):
 
 class TestSyncModuleLoading(unittest.TestCase):
     def test_loads_by_path_despite_foreign_scripts_package(self):
-        saved = {k: sys.modules.pop(k) for k in ("scripts", oracle_plugin._SYNC_MOD_NAME) if k in sys.modules}
+        saved = {
+            k: sys.modules.pop(k)
+            for k in ("scripts", oracle_plugin._SYNC_MOD_NAME)
+            if k in sys.modules
+        }
         sys.modules["scripts"] = types.ModuleType("scripts")  # the host's own `scripts`
         env_before, path_before = dict(os.environ), list(sys.path)
         try:
             mod = oracle_plugin._sync_skills_module()
-            self.assertTrue(mod.__file__.endswith(os.path.join("scripts", "sync_skills.py")))
+            self.assertTrue(
+                mod.__file__.endswith(os.path.join("scripts", "sync_skills.py"))
+            )
             self.assertTrue(callable(mod.parse_skill_file))
             self.assertIs(oracle_plugin._sync_skills_module(), mod)  # cached
-            self.assertEqual(dict(os.environ), env_before)  # no .env side effects in-process
+            self.assertEqual(
+                dict(os.environ), env_before
+            )  # no .env side effects in-process
             self.assertEqual(sys.path, path_before)
         finally:
             sys.modules.pop("scripts", None)
@@ -410,8 +535,14 @@ class TestSyncModuleLoading(unittest.TestCase):
 
     def test_ingest_timeout_parsing_is_clamped(self):
         mod = oracle_plugin._sync_skills_module()
-        for raw, want in (("", 600000), ("abc", 600000), ("0", 600000), ("10", 30000),
-                          ("600.5", 600500), ("99999", 7200000)):
+        for raw, want in (
+            ("", 600000),
+            ("abc", 600000),
+            ("0", 600000),
+            ("10", 30000),
+            ("600.5", 600500),
+            ("99999", 7200000),
+        ):
             with patch.dict(os.environ, {"HERMES_ORACLE_INGEST_TIMEOUT": raw}):
                 self.assertEqual(mod._ingest_timeout_ms(), want, raw)
 
@@ -425,7 +556,10 @@ class TestArchivedSkillLookup(unittest.TestCase):
             self.assertEqual(oracle_plugin._skill_md_matches(root, "foo"), [])
             (root / "cat" / "foo").mkdir(parents=True)
             (root / "cat" / "foo" / "SKILL.md").write_text("x")
-            self.assertEqual(oracle_plugin._skill_md_matches(root, "foo"), [root / "cat" / "foo" / "SKILL.md"])
+            self.assertEqual(
+                oracle_plugin._skill_md_matches(root, "foo"),
+                [root / "cat" / "foo" / "SKILL.md"],
+            )
 
 
 class TestPrefetchStartRace(unittest.TestCase):
@@ -452,11 +586,15 @@ class TestPrefetchStartRace(unittest.TestCase):
 class TestFailedInitCleanup(unittest.TestCase):
     def test_schema_failure_closes_new_pool_and_unregisters(self):
         secrets = {"OCI_DB_USER": "U", "OCI_DB_PASSWORD": "PW", "OCI_DB_DSN": "db_low"}
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)):
+        with patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda k, d=None: secrets.get(k, d)
+        ):
             with patch("oracledb.SessionPool") as sp:
                 raw_pool = sp.return_value
                 p = oracle_plugin.OracleMemoryProvider()
-                p._ensure_schema = MagicMock(side_effect=Exception("ORA-01031: insufficient privileges"))
+                p._ensure_schema = MagicMock(
+                    side_effect=Exception("ORA-01031: insufficient privileges")
+                )
                 p.initialize("s1")
         self.assertIsNone(p._pool)
         self.assertFalse(p._initialized)

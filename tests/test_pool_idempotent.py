@@ -7,7 +7,7 @@ root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 
@@ -24,9 +24,13 @@ class TestPoolIdempotent(unittest.TestCase):
         }
 
         mock_pool = MagicMock()
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)), \
-             patch("oracledb.SessionPool", return_value=mock_pool) as mock_session_pool, \
-             patch.object(provider, "_ensure_schema"):
+        with (
+            patch.object(
+                oracle_plugin, "get_secret", side_effect=lambda k, *args: secrets.get(k)
+            ),
+            patch("oracledb.SessionPool", return_value=mock_pool) as mock_session_pool,
+            patch.object(provider, "_ensure_schema"),
+        ):
 
             # First initialize
             provider.initialize("session-1")
@@ -60,7 +64,9 @@ class TestPoolIdempotent(unittest.TestCase):
                     metadata={"kind": "turn"},
                 )
         except Exception as e:
-            self.fail(f"_queue_background_insert raised an exception when uninitialized: {e}")
+            self.fail(
+                f"_queue_background_insert raised an exception when uninitialized: {e}"
+            )
 
         # Provider background threads or pending queues must remain clean
         self.assertEqual(len(provider._sync_threads), 0)

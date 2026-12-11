@@ -5,6 +5,7 @@ reference-counted: the first one builds it, the last one to release it closes
 it. The schema bootstrap and the startup backfill scan run once per process
 and configuration, also when several providers initialize at the same moment.
 Mock-based like the other pool tests; no database needed."""
+
 import gc
 import os
 import sys
@@ -18,15 +19,21 @@ root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 Provider = oracle_plugin.OracleMemoryProvider
 POOL_VARS = (
-    "HERMES_ORACLE_POOL_MIN", "HERMES_ORACLE_POOL_MAX", "HERMES_ORACLE_POOL_INCREMENT",
-    "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS", "HERMES_ORACLE_POOL_IDLE_TIMEOUT",
-    "HERMES_ORACLE_SEARCH_TIMEOUT_MS", "HERMES_ORACLE_SEARCH_TIMEOUT", "HERMES_ORACLE_INGEST_TIMEOUT",
-    "HERMES_ORACLE_SCHEMA_POLICY", "HERMES_ORACLE_SCOPE_MODE",
+    "HERMES_ORACLE_POOL_MIN",
+    "HERMES_ORACLE_POOL_MAX",
+    "HERMES_ORACLE_POOL_INCREMENT",
+    "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS",
+    "HERMES_ORACLE_POOL_IDLE_TIMEOUT",
+    "HERMES_ORACLE_SEARCH_TIMEOUT_MS",
+    "HERMES_ORACLE_SEARCH_TIMEOUT",
+    "HERMES_ORACLE_INGEST_TIMEOUT",
+    "HERMES_ORACLE_SCHEMA_POLICY",
+    "HERMES_ORACLE_SCOPE_MODE",
 )
 
 
@@ -50,12 +57,20 @@ def _registry():
 
 class SharedPoolCase(unittest.TestCase):
     def setUp(self):
-        self.secrets = {"OCI_DB_USER": "ADMIN", "OCI_DB_PASSWORD": "first-secret", "OCI_DB_DSN": "dsn_shared"}
+        self.secrets = {
+            "OCI_DB_USER": "ADMIN",
+            "OCI_DB_PASSWORD": "first-secret",
+            "OCI_DB_DSN": "dsn_shared",
+        }
         clean = {k: v for k, v in os.environ.items() if k not in POOL_VARS}
         env = patch.dict(os.environ, clean, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        get_secret = patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: self.secrets.get(k, d))
+        get_secret = patch.object(
+            oracle_plugin,
+            "get_secret",
+            side_effect=lambda k, d=None: self.secrets.get(k, d),
+        )
         get_secret.start()
         self.addCleanup(get_secret.stop)
         oracle_plugin._reset_pool_registry()
@@ -75,12 +90,15 @@ class SharedPoolCase(unittest.TestCase):
         record=False the bootstrap is a plain no-op instead of a mock, which
         would keep every provider it was called on alive."""
         bootstrap = (
-            patch.object(Provider, "_ensure_schema", autospec=True, side_effect=ensure) if record
+            patch.object(Provider, "_ensure_schema", autospec=True, side_effect=ensure)
+            if record
             else patch.object(Provider, "_ensure_schema", lambda self: None)
         )
-        with patch("oracledb.SessionPool", side_effect=list(pools)) as session_pool, \
-             bootstrap as ensure_schema, \
-             patch.object(Provider, "_start_backfill_scan", lambda self: None):
+        with (
+            patch("oracledb.SessionPool", side_effect=list(pools)) as session_pool,
+            bootstrap as ensure_schema,
+            patch.object(Provider, "_start_backfill_scan", lambda self: None),
+        ):
             yield session_pool, ensure_schema
 
     def started(self, session="s"):
@@ -95,7 +113,9 @@ class TestReferenceCounting(SharedPoolCase):
         with self.driver(raw) as (session_pool, _):
             providers = [self.started(f"s{i}") for i in range(3)]
         self.assertEqual(session_pool.call_count, 1)
-        self.assertTrue(all(p._initialized and p._pool is providers[0]._pool for p in providers))
+        self.assertTrue(
+            all(p._initialized and p._pool is providers[0]._pool for p in providers)
+        )
         self.assertEqual(len(_registry()), 1)
         self.assertEqual([p.health()["pool_holders"] for p in providers], [3, 3, 3])
 
@@ -119,7 +139,9 @@ class TestReferenceCounting(SharedPoolCase):
         self.assertEqual(b.health()["pool_holders"], 1)
         raw.close.assert_not_called()
 
-    def test_initialize_again_with_the_same_configuration_takes_no_second_reference(self):
+    def test_initialize_again_with_the_same_configuration_takes_no_second_reference(
+        self,
+    ):
         raw = _raw_pool()
         with self.driver(raw) as (session_pool, _):
             a = self.started("a")
@@ -149,7 +171,9 @@ class TestReferenceCounting(SharedPoolCase):
             a.initialize("a2")
             old.close.assert_not_called()  # b still holds it
             self.assertIs(a._pool._p, new)
-            self.assertEqual((a.health()["pool_holders"], b.health()["pool_holders"]), (1, 1))
+            self.assertEqual(
+                (a.health()["pool_holders"], b.health()["pool_holders"]), (1, 1)
+            )
             b.shutdown()
         old.close.assert_called_once_with()
         new.close.assert_not_called()
@@ -185,7 +209,9 @@ class TestReferenceCounting(SharedPoolCase):
         with patch.object(writer, "join", side_effect=join):
             a.shutdown()
         raw.close.assert_not_called()
-        self.assertEqual(len(_registry()), 1)  # still handed out: a later provider joins it
+        self.assertEqual(
+            len(_registry()), 1
+        )  # still handed out: a later provider joins it
         release.set()
         for t in threading.enumerate():
             if t.name == "oracle-shutdown-finish":
@@ -208,7 +234,10 @@ class TestFingerprintSeparation(SharedPoolCase):
         small, large = _raw_pool("small"), _raw_pool("large")
         with self.driver(small, large) as (session_pool, _):
             a = self.started("a")
-            with patch.dict(os.environ, {"HERMES_ORACLE_POOL_MIN": "0", "HERMES_ORACLE_POOL_MAX": "3"}):
+            with patch.dict(
+                os.environ,
+                {"HERMES_ORACLE_POOL_MIN": "0", "HERMES_ORACLE_POOL_MAX": "3"},
+            ):
                 b = self.started("b")
         self.assertEqual(session_pool.call_count, 2)
         self.assertEqual([c.kwargs["min"] for c in session_pool.call_args_list], [2, 0])
@@ -222,11 +251,17 @@ class TestFingerprintSeparation(SharedPoolCase):
 
     def test_every_sizing_and_timeout_knob_separates(self):
         knobs = {
-            "HERMES_ORACLE_POOL_MIN": "1", "HERMES_ORACLE_POOL_MAX": "9", "HERMES_ORACLE_POOL_INCREMENT": "2",
-            "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS": "5000", "HERMES_ORACLE_POOL_IDLE_TIMEOUT": "60",
+            "HERMES_ORACLE_POOL_MIN": "1",
+            "HERMES_ORACLE_POOL_MAX": "9",
+            "HERMES_ORACLE_POOL_INCREMENT": "2",
+            "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS": "5000",
+            "HERMES_ORACLE_POOL_IDLE_TIMEOUT": "60",
             "HERMES_ORACLE_INGEST_TIMEOUT": "900",
         }
-        with self.driver(*[_raw_pool(f"p{i}") for i in range(len(knobs) + 1)]) as (session_pool, _):
+        with self.driver(*[_raw_pool(f"p{i}") for i in range(len(knobs) + 1)]) as (
+            session_pool,
+            _,
+        ):
             self.started("default")
             for name, value in knobs.items():
                 with patch.dict(os.environ, {name: value}):
@@ -237,8 +272,11 @@ class TestFingerprintSeparation(SharedPoolCase):
     def test_table_user_and_dsn_separate(self):
         with self.driver(*[_raw_pool(f"p{i}") for i in range(4)]) as (session_pool, _):
             self.started("base")
-            for key, value in (("HERMES_ORACLE_TABLE", "other_table"), ("OCI_DB_USER", "OTHER"),
-                               ("OCI_DB_DSN", "dsn_elsewhere")):
+            for key, value in (
+                ("HERMES_ORACLE_TABLE", "other_table"),
+                ("OCI_DB_USER", "OTHER"),
+                ("OCI_DB_DSN", "dsn_elsewhere"),
+            ):
                 saved = self.secrets.get(key)
                 self.secrets[key] = value
                 self.started(key)
@@ -261,12 +299,24 @@ class TestFingerprintSeparation(SharedPoolCase):
         self.assertIsNot(a._pool, b._pool)
 
     def test_registry_key_does_not_carry_the_credentials(self):
-        key = oracle_plugin._pool_registry_key("U@dsn:t", "first-secret", "/wallet", "wallet-secret")
+        key = oracle_plugin._pool_registry_key(
+            "U@dsn:t", "first-secret", "/wallet", "wallet-secret"
+        )
         self.assertTrue(key.startswith("U@dsn:t#"))
         self.assertNotIn("secret", key)
         self.assertNotIn("/wallet", key)
-        self.assertEqual(key, oracle_plugin._pool_registry_key("U@dsn:t", "first-secret", "/wallet", "wallet-secret"))
-        self.assertNotEqual(key, oracle_plugin._pool_registry_key("U@dsn:t", "other", "/wallet", "wallet-secret"))
+        self.assertEqual(
+            key,
+            oracle_plugin._pool_registry_key(
+                "U@dsn:t", "first-secret", "/wallet", "wallet-secret"
+            ),
+        )
+        self.assertNotEqual(
+            key,
+            oracle_plugin._pool_registry_key(
+                "U@dsn:t", "other", "/wallet", "wallet-secret"
+            ),
+        )
 
 
 class TestSchemaBootstrapOnce(SharedPoolCase):
@@ -307,9 +357,11 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
             gate.wait(5)
             p.initialize("race")
 
-        with patch("oracledb.SessionPool", side_effect=slow_pool) as session_pool, \
-             patch.object(Provider, "_ensure_schema", autospec=True, side_effect=ensure), \
-             patch.object(Provider, "_start_backfill_scan"):
+        with (
+            patch("oracledb.SessionPool", side_effect=slow_pool) as session_pool,
+            patch.object(Provider, "_ensure_schema", autospec=True, side_effect=ensure),
+            patch.object(Provider, "_start_backfill_scan"),
+        ):
             threads = [threading.Thread(target=start, args=(p,)) for p in providers]
             for t in threads:
                 t.start()
@@ -347,9 +399,13 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
                 raise RuntimeError("ORA-01031: insufficient privileges")
 
         providers = [Provider() for _ in range(4)]
-        with patch.object(oracle_plugin, "_SchemaBootstrap", _Bootstrap), \
-             self.driver(raw, raw_retry, ensure=ensure) as (session_pool, _):
-            threads = [threading.Thread(target=p.initialize, args=("race",)) for p in providers]
+        with (
+            patch.object(oracle_plugin, "_SchemaBootstrap", _Bootstrap),
+            self.driver(raw, raw_retry, ensure=ensure) as (session_pool, _),
+        ):
+            threads = [
+                threading.Thread(target=p.initialize, args=("race",)) for p in providers
+            ]
             for t in threads:
                 t.start()
             deadline = time.monotonic() + 5
@@ -374,19 +430,25 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
         self.assertTrue(again._initialized)
         self.assertIs(again._pool._p, raw_retry)
 
-    def test_bootstrap_is_not_repeated_for_a_rebuilt_pool_but_the_database_is_checked(self):
+    def test_bootstrap_is_not_repeated_for_a_rebuilt_pool_but_the_database_is_checked(
+        self,
+    ):
         first, second = _raw_pool("first"), _raw_pool("second")
         with self.driver(first, second) as (session_pool, ensure_schema):
             self.started("a").shutdown()
             b = self.started("b")
         self.assertEqual(session_pool.call_count, 2)
-        self.assertEqual(ensure_schema.call_count, 1)  # once per process and configuration
+        self.assertEqual(
+            ensure_schema.call_count, 1
+        )  # once per process and configuration
         self.assertTrue(b._initialized)
         self.assertEqual(_statements(second), ["SELECT 1 FROM DUAL"])
 
     def test_rebuilt_pool_that_cannot_connect_fails_closed(self):
         first, second = _raw_pool("first"), _raw_pool("second")
-        second.acquire.side_effect = RuntimeError("ORA-12541: Cannot connect. No listener")
+        second.acquire.side_effect = RuntimeError(
+            "ORA-12541: Cannot connect. No listener"
+        )
         with self.driver(first, second):
             self.started("a").shutdown()
             b = self.started("b")
@@ -402,7 +464,9 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
         raw = _raw_pool()
         with self.driver(raw) as (session_pool, ensure_schema):
             self.started("auto")
-            with patch.dict(os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}):
+            with patch.dict(
+                os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}
+            ):
                 self.started("verify-only")
                 self.started("verify-only-2")
             scoped = Provider()
@@ -423,9 +487,13 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
             gate.wait(5)
             p.initialize("race")
 
-        with patch("oracledb.SessionPool", return_value=raw), \
-             patch.object(Provider, "_ensure_schema", autospec=True), \
-             patch.object(Provider, "_requeue_null_embeddings", autospec=True, return_value=0) as scan:
+        with (
+            patch("oracledb.SessionPool", return_value=raw),
+            patch.object(Provider, "_ensure_schema", autospec=True),
+            patch.object(
+                Provider, "_requeue_null_embeddings", autospec=True, return_value=0
+            ) as scan,
+        ):
             threads = [threading.Thread(target=start, args=(p,)) for p in providers]
             for t in threads:
                 t.start()
@@ -435,20 +503,26 @@ class TestSchemaBootstrapOnce(SharedPoolCase):
                 if p._backfill_scan_thread is not None:
                     p._backfill_scan_thread.join(5)
         self.addCleanup(
-            oracle_plugin._BACKFILL_SCANNED.discard, (providers[0]._pool_fingerprint, oracle_plugin.get_host_id()))
+            oracle_plugin._BACKFILL_SCANNED.discard,
+            (providers[0]._pool_fingerprint, oracle_plugin.get_host_id()),
+        )
         self.assertTrue(all(p._initialized for p in providers))
         self.assertEqual(scan.call_count, 1)
 
 
 class TestRevive(SharedPoolCase):
-    def test_revive_after_the_last_release_builds_one_pool_and_holds_one_reference(self):
+    def test_revive_after_the_last_release_builds_one_pool_and_holds_one_reference(
+        self,
+    ):
         first, second = _raw_pool("first"), _raw_pool("second")
         with self.driver(first, second) as (session_pool, ensure_schema):
             a = self.started("a")
             a.shutdown()
             first.close.assert_called_once_with()
             self.assertTrue(a._revive_with_last_config())
-            self.assertTrue(a._revive_with_last_config())  # already live: nothing more to take
+            self.assertTrue(
+                a._revive_with_last_config()
+            )  # already live: nothing more to take
         self.assertEqual(session_pool.call_count, 2)
         self.assertEqual(ensure_schema.call_count, 1)
         self.assertIs(a._pool._p, second)
@@ -477,14 +551,22 @@ class TestRevive(SharedPoolCase):
         raw.close.assert_called_once_with()
 
     def test_revive_keeps_the_sizing_of_the_environment(self):
-        with patch.dict(os.environ, {"HERMES_ORACLE_POOL_MIN": "0", "HERMES_ORACLE_POOL_MAX": "3"}), \
-             self.driver(_raw_pool("first"), _raw_pool("second")) as (session_pool, _):
+        with (
+            patch.dict(
+                os.environ,
+                {"HERMES_ORACLE_POOL_MIN": "0", "HERMES_ORACLE_POOL_MAX": "3"},
+            ),
+            self.driver(_raw_pool("first"), _raw_pool("second")) as (session_pool, _),
+        ):
             a = self.started("a")
             fingerprint = a._pool_fingerprint
             a.shutdown()
             self.assertTrue(a._revive_with_last_config())
             self.assertEqual(a._pool_fingerprint, fingerprint)
-        self.assertEqual([(c.kwargs["min"], c.kwargs["max"]) for c in session_pool.call_args_list], [(0, 3), (0, 3)])
+        self.assertEqual(
+            [(c.kwargs["min"], c.kwargs["max"]) for c in session_pool.call_args_list],
+            [(0, 3), (0, 3)],
+        )
 
     def test_revive_during_a_busy_shutdown_re_arms_without_a_second_reference(self):
         raw = _raw_pool()
@@ -496,12 +578,16 @@ class TestRevive(SharedPoolCase):
             self.assertTrue(a._revive_with_last_config())
         self.assertEqual(session_pool.call_count, 1)
         self.assertEqual(a.health()["pool_holders"], 1)
-        a._finish_shutdown_when_idle([], a._pool)  # the deferred teardown finds it re-armed
+        a._finish_shutdown_when_idle(
+            [], a._pool
+        )  # the deferred teardown finds it re-armed
         raw.close.assert_not_called()
         self.assertIsNotNone(a._pool)
 
     def test_failed_revive_leaves_no_reference_behind(self):
-        with self.driver(_raw_pool("first"), RuntimeError("ORA-12541: Cannot connect. No listener")):
+        with self.driver(
+            _raw_pool("first"), RuntimeError("ORA-12541: Cannot connect. No listener")
+        ):
             a = self.started("a")
             a.shutdown()
             self.assertFalse(a._revive_with_last_config())
@@ -513,7 +599,9 @@ class TestRevive(SharedPoolCase):
 class TestFailurePolicy(SharedPoolCase):
     def test_build_error_fails_closed_and_is_not_remembered(self):
         good = _raw_pool("good")
-        with self.driver(RuntimeError("ORA-12541: Cannot connect. No listener"), good) as (session_pool, _):
+        with self.driver(
+            RuntimeError("ORA-12541: Cannot connect. No listener"), good
+        ) as (session_pool, _):
             a = self.started("a")
             self.assertFalse(a._initialized)
             self.assertIn("ORA-12541", a._init_error)
@@ -538,7 +626,9 @@ class TestFailurePolicy(SharedPoolCase):
 
         with self.driver(raw, ensure=ensure):
             a = self.started("a")
-            with patch.dict(os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}):
+            with patch.dict(
+                os.environ, {"HERMES_ORACLE_SCHEMA_POLICY": "REQUIRE_EXISTING"}
+            ):
                 b = self.started("b")
         self.assertFalse(b._initialized)
         self.assertIn("ORA-00942", b._init_error)
@@ -551,7 +641,9 @@ class TestFailurePolicy(SharedPoolCase):
         dead, fresh = _raw_pool("dead"), _raw_pool("fresh")
         with self.driver(dead, fresh) as (session_pool, _):
             a = self.started("a")
-            dead.acquire.side_effect = RuntimeError("DPY-4005: timed out waiting for the connection pool")
+            dead.acquire.side_effect = RuntimeError(
+                "DPY-4005: timed out waiting for the connection pool"
+            )
             with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
                 b = self.started("b")
             c = self.started("c")
@@ -571,7 +663,9 @@ class TestFailurePolicy(SharedPoolCase):
         dead, fresh = _raw_pool("dead"), _raw_pool("fresh")
         with self.driver(dead, fresh) as (session_pool, _):
             a = self.started("a")
-            dead.acquire.side_effect = RuntimeError("DPY-4005: timed out waiting for the connection pool")
+            dead.acquire.side_effect = RuntimeError(
+                "DPY-4005: timed out waiting for the connection pool"
+            )
             b = self.started("b")
             a.initialize("a-next-session")
         self.assertEqual(session_pool.call_count, 2)
@@ -586,8 +680,8 @@ class TestFailurePolicy(SharedPoolCase):
         with self.driver(raw, _raw_pool("unused")) as (session_pool, _):
             a = self.started("a")
             stale, healthy = MagicMock(name="stale"), MagicMock(name="healthy")
-            stale.cursor.return_value.__enter__.return_value.execute.side_effect = RuntimeError(
-                "ORA-03113: end-of-file on communication channel"
+            stale.cursor.return_value.__enter__.return_value.execute.side_effect = (
+                RuntimeError("ORA-03113: end-of-file on communication channel")
             )
             raw.acquire.side_effect = [stale, healthy]
             b = self.started("b")
@@ -601,7 +695,9 @@ class TestFailurePolicy(SharedPoolCase):
         with self.driver(raw, _raw_pool("unused")) as (session_pool, _):
             a = self.started("a")
             raw.busy = 6  # every session borrowed
-            raw.acquire.side_effect = RuntimeError("DPY-4005: timed out waiting for the connection pool")
+            raw.acquire.side_effect = RuntimeError(
+                "DPY-4005: timed out waiting for the connection pool"
+            )
             b = self.started("b")
         self.assertEqual(session_pool.call_count, 1)
         self.assertTrue(b._initialized)
@@ -612,7 +708,9 @@ class TestFailurePolicy(SharedPoolCase):
         with self.driver(dead, also_dead):
             a = self.started("a")
             for raw in (dead, also_dead):
-                raw.acquire.side_effect = RuntimeError("ORA-12541: Cannot connect. No listener")
+                raw.acquire.side_effect = RuntimeError(
+                    "ORA-12541: Cannot connect. No listener"
+                )
             b = self.started("b")
         self.assertFalse(b._initialized)
         self.assertIn("ORA-12541", b._init_error)
@@ -661,16 +759,22 @@ class TestFailurePolicy(SharedPoolCase):
         holder_a, holder_b = Provider(), Provider()
         refs = []
         builder = threading.Thread(
-            target=lambda: refs.append(oracle_plugin._acquire_shared_pool(key, slow_build, 5.0, holder_a))
+            target=lambda: refs.append(
+                oracle_plugin._acquire_shared_pool(key, slow_build, 5.0, holder_a)
+            )
         )
         builder.start()
         self.assertTrue(building.wait(5))
         with self.assertRaises(oracle_plugin._SharedBootstrapFailed):
-            oracle_plugin._acquire_shared_pool(key, lambda: self.fail("second build"), 0.05, holder_b)
+            oracle_plugin._acquire_shared_pool(
+                key, lambda: self.fail("second build"), 0.05, holder_b
+            )
         finish.set()
         builder.join(5)
         self.assertEqual(len(refs), 1)
-        self.assertEqual(len(refs[0].shared.tokens), 1)  # the waiter left nothing behind
+        self.assertEqual(
+            len(refs[0].shared.tokens), 1
+        )  # the waiter left nothing behind
 
 
 class TestDeadPoolEvictionFaultInjection(SharedPoolCase):
@@ -693,12 +797,16 @@ class TestDeadPoolEvictionFaultInjection(SharedPoolCase):
     startup scan off), so the ordering is forced, not waited for.
     """
 
-    def test_connection_error_at_the_driver_boundary_evicts_rebuilds_once_and_moves_holders_over(self):
+    def test_connection_error_at_the_driver_boundary_evicts_rebuilds_once_and_moves_holders_over(
+        self,
+    ):
         dead, fresh = _raw_pool("dead"), _raw_pool("fresh")
         # The spoofed response: a connection error where the driver would
         # answer, carrying the password the way an echoed connect string
         # would, so the WARNING's scrubbing is exercised as well.
-        fault = RuntimeError("ORA-12541: TNS:cannot connect; credential first-secret rejected")
+        fault = RuntimeError(
+            "ORA-12541: TNS:cannot connect; credential first-secret rejected"
+        )
         with self.driver(dead, fresh) as (session_pool, ensure_schema):
             a = self.started("a")  # builds the pool and runs the bootstrap
             c = self.started("c")  # joins it: a second holder
@@ -710,12 +818,18 @@ class TestDeadPoolEvictionFaultInjection(SharedPoolCase):
             dead.acquire.side_effect = fault
 
             with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
-                b = self.started("b")  # joins the dead pool, fails its liveness round trip
+                b = self.started(
+                    "b"
+                )  # joins the dead pool, fails its liveness round trip
 
             # The failed round trip evicted the dead pool and rebuilt once.
             self.assertTrue(b._initialized, b._init_error)
-            self.assertEqual(session_pool.call_count, 2)  # the rebuild happened exactly once
-            self.assertEqual(ensure_schema.call_count, 1)  # ... and repeated no bootstrap
+            self.assertEqual(
+                session_pool.call_count, 2
+            )  # the rebuild happened exactly once
+            self.assertEqual(
+                ensure_schema.call_count, 1
+            )  # ... and repeated no bootstrap
             self.assertIs(b._pool._p, fresh)
             self.assertEqual(len(_registry()), 1)
             self.assertIs(_registry()[0], b._pool_ref.shared)

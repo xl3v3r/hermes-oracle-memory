@@ -3,7 +3,6 @@ insert, search output size and tags, schema gaps, oracle_chunk validation,
 built-in memory mirroring for replace/remove, skill rows read-only, and
 case-insensitive tag matching. Fully mocked; no database."""
 
-import json
 import os
 import sys
 import time
@@ -34,27 +33,36 @@ class TestOracleAdd(unittest.TestCase):
     def test_batch_cap(self):
         p, _, _ = _provider()
         p._insert_many = MagicMock()
-        out = p.handle_tool_call("oracle_add", {"facts": [f"f{i}" for i in range(oracle_plugin._ADD_MAX_FACTS + 1)]})
+        out = p.handle_tool_call(
+            "oracle_add",
+            {"facts": [f"f{i}" for i in range(oracle_plugin._ADD_MAX_FACTS + 1)]},
+        )
         self.assertIn("too many facts", out)
         p._insert_many.assert_not_called()
 
     def test_fact_size_cap(self):
         p, _, _ = _provider()
         p._insert = MagicMock()
-        out = p.handle_tool_call("oracle_add", {"content": "x" * (oracle_plugin._MAX_FACT_CHARS + 1)})
+        out = p.handle_tool_call(
+            "oracle_add", {"content": "x" * (oracle_plugin._MAX_FACT_CHARS + 1)}
+        )
         self.assertIn("oracle_chunk", out)
         p._insert.assert_not_called()
 
     def test_batch_failure_stores_nothing_and_reports(self):
         p, _, _ = _provider()
-        p._insert_many = MagicMock(side_effect=RuntimeError("ORA-12899: value too large"))
+        p._insert_many = MagicMock(
+            side_effect=RuntimeError("ORA-12899: value too large")
+        )
         out = p.handle_tool_call("oracle_add", {"facts": ["a", "b"]})
         self.assertIn("ORA-12899", out)
         self.assertNotIn("memory_ids", out)
 
     def test_skill_prefix_reserved(self):
         p, _, cur = _provider()
-        out = p.handle_tool_call("oracle_add", {"content": "x", "memory_id": "skill:foo:c0"})
+        out = p.handle_tool_call(
+            "oracle_add", {"content": "x", "memory_id": "skill:foo:c0"}
+        )
         self.assertIn("reserved", out)
         cur.execute.assert_not_called()
 
@@ -62,13 +70,23 @@ class TestOracleAdd(unittest.TestCase):
 class TestOracleUpdate(unittest.TestCase):
     def test_skill_id_refused(self):
         p, _, cur = _provider()
-        self.assertIn("SKILL.md", p.handle_tool_call("oracle_update", {"memory_id": "skill:x:c0", "content": "y"}))
+        self.assertIn(
+            "SKILL.md",
+            p.handle_tool_call(
+                "oracle_update", {"memory_id": "skill:x:c0", "content": "y"}
+            ),
+        )
         cur.execute.assert_not_called()
 
     def test_skill_row_with_other_id_refused(self):
         p, _, cur = _provider(rowcount=0)
         cur.fetchone.return_value = (1,)
-        self.assertIn("SKILL.md", p.handle_tool_call("oracle_update", {"memory_id": "legacy-skill", "tags": ["a"]}))
+        self.assertIn(
+            "SKILL.md",
+            p.handle_tool_call(
+                "oracle_update", {"memory_id": "legacy-skill", "tags": ["a"]}
+            ),
+        )
 
     def test_update_sql_excludes_skill_rows(self):
         p, _, cur = _provider()
@@ -81,10 +99,12 @@ class TestOracleUpdate(unittest.TestCase):
 class TestSearchPayload(unittest.TestCase):
     def test_content_cut_and_flagged(self):
         big = "y" * (oracle_plugin._SEARCH_CONTENT_MAX_CHARS + 10)
-        out = oracle_plugin._search_tool_payload([
-            {"memory_id": "a", "content": big, "dist": 0.1, "score": 0.5},
-            {"memory_id": "b", "content": "short", "score": 0.4, "tags": ["t"]},
-        ])
+        out = oracle_plugin._search_tool_payload(
+            [
+                {"memory_id": "a", "content": big, "dist": 0.1, "score": 0.5},
+                {"memory_id": "b", "content": "short", "score": 0.4, "tags": ["t"]},
+            ]
+        )
         a, b = out["results"]
         self.assertEqual(len(a["content"]), oracle_plugin._SEARCH_CONTENT_MAX_CHARS)
         self.assertTrue(a["content_truncated"])
@@ -97,17 +117,32 @@ class TestSearchPayload(unittest.TestCase):
     def test_fetch_rows_maps_tags(self):
         p, _, _ = _provider()
         cur = MagicMock()
-        cur.fetchall.return_value = [("m1", "s", "a", "fact", "text", "memory", 0.0, 0.1, None, '["handoff","x"]'),
-                                     ("m2", "s", "a", "fact", "text", "memory", 0.0, 0.1, None, None)]
+        cur.fetchall.return_value = [
+            (
+                "m1",
+                "s",
+                "a",
+                "fact",
+                "text",
+                "memory",
+                0.0,
+                0.1,
+                None,
+                '["handoff","x"]',
+            ),
+            ("m2", "s", "a", "fact", "text", "memory", 0.0, 0.1, None, None),
+        ]
         rows = p._fetch_rows(cur, "SELECT", {"k": 2})
         self.assertEqual(rows[0]["tags"], ["handoff", "x"])
         self.assertNotIn("tags", rows[1])
 
     def test_search_sql_projects_tags(self):
         p, _, _ = _provider()
-        for sql, _ in (p._build_text_search_sql("{q}", 5, "any"),
-                       p._build_vector_search_sql("q", 5, "any"),
-                       p._build_hybrid_search_sql("q", "{q}", 5, "any")):
+        for sql, _ in (
+            p._build_text_search_sql("{q}", 5, "any"),
+            p._build_vector_search_sql("q", 5, "any"),
+            p._build_hybrid_search_sql("q", "{q}", 5, "any"),
+        ):
             self.assertIn("'$.tags' RETURNING VARCHAR2(4000)", sql)
 
 
@@ -120,7 +155,9 @@ class TestTagsCaseInsensitive(unittest.TestCase):
 
 class TestSchema(unittest.TestCase):
     def test_load_skill_schema_has_path_and_variant(self):
-        schema = next(s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_load_skill")
+        schema = next(
+            s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_load_skill"
+        )
         props = schema["parameters"]["properties"]
         self.assertEqual(props["path"]["type"], "string")
         self.assertEqual(props["variant"]["type"], "integer")
@@ -131,7 +168,15 @@ class TestChunkParams(unittest.TestCase):
         f = oracle_plugin._chunk_params
         self.assertEqual(f(None, None), (80, 10))
         self.assertEqual(f(100, 0), (100, 0))  # 0 is kept, not replaced by the default
-        for mw, ov in ((0, 0), (-5, 0), (9, 0), (1001, 0), (100, 51), (100, -1), ("x", 1)):
+        for mw, ov in (
+            (0, 0),
+            (-5, 0),
+            (9, 0),
+            (1001, 0),
+            (100, 51),
+            (100, -1),
+            ("x", 1),
+        ):
             with self.assertRaises(ValueError, msg=(mw, ov)):
                 f(mw, ov)
 
@@ -178,10 +223,14 @@ class TestMemoryMirror(unittest.TestCase):
         order = []
         self.p._insert.side_effect = lambda **kw: order.append("insert")
         self.cur.execute.side_effect = lambda *a, **k: order.append("delete")
-        self.p.on_memory_write("replace", "memory", "new entry", {"previous_content": "old entry"})
+        self.p.on_memory_write(
+            "replace", "memory", "new entry", {"previous_content": "old entry"}
+        )
         self._written()
         self.assertEqual(order, ["insert", "delete"])
-        self.assertNotIn("previous_content", self.p._insert.call_args.kwargs["metadata"])
+        self.assertNotIn(
+            "previous_content", self.p._insert.call_args.kwargs["metadata"]
+        )
         sql, binds = self.cur.execute.call_args[0]
         self.assertIn("DBMS_LOB.COMPARE(content, TO_CLOB(:c)) = 0", sql)
         self.assertIn("LIKE 'md\\_%' ESCAPE '\\'", sql)
@@ -205,13 +254,19 @@ class TestMemoryMirror(unittest.TestCase):
     def test_failed_insert_keeps_previous_mirror(self):
         self.p._insert.side_effect = RuntimeError("ORA-03113")
         self.cur.fetchone.return_value = None  # the new row is not in the table
-        with patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
-            self.p.on_memory_write("replace", "memory", "new", {"previous_content": "old"})
+        with (
+            patch.object(oracle_plugin, "_BG_INSERT_RETRY_BASE_SECS", 0.01),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
+            self.p.on_memory_write(
+                "replace", "memory", "new", {"previous_content": "old"}
+            )
             self._written()
         self.assertEqual(self.p._insert.call_count, oracle_plugin._BG_INSERT_ATTEMPTS)
         statements = [c[0][0] for c in self.cur.execute.call_args_list]
-        self.assertEqual([s for s in statements if "DELETE" in s], [])  # the previous mirror is kept
+        self.assertEqual(
+            [s for s in statements if "DELETE" in s], []
+        )  # the previous mirror is kept
         self.conn.commit.assert_not_called()
 
 

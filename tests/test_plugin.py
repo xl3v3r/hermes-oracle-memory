@@ -8,7 +8,7 @@ root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import tests.conftest
+import tests.conftest  # noqa: F401
 import __init__ as oracle_plugin
 
 
@@ -27,26 +27,41 @@ class TestOracleMemoryProvider(unittest.TestCase):
         provider = oracle_plugin.OracleMemoryProvider()
         schemas = provider.get_tool_schemas()
 
-        expected_names = {"oracle_search", "oracle_add", "oracle_update", "oracle_delete", "oracle_chunk", "oracle_sync_skills", "oracle_load_skill", "oracle_get"}
+        expected_names = {
+            "oracle_search",
+            "oracle_add",
+            "oracle_update",
+            "oracle_delete",
+            "oracle_chunk",
+            "oracle_sync_skills",
+            "oracle_load_skill",
+            "oracle_get",
+        }
         actual_names = {schema["name"] for schema in schemas}
         self.assertEqual(actual_names, expected_names)
 
     def test_unavailable_reason_no_oracledb(self):
         provider = oracle_plugin.OracleMemoryProvider()
-        with patch.dict('sys.modules', {'oracledb': None}):
-            with patch('builtins.__import__') as mock_import:
+        with patch.dict("sys.modules", {"oracledb": None}):
+            with patch("builtins.__import__") as mock_import:
+
                 def mock_import_func(name, *args, **kwargs):
-                    if name == 'oracledb':
+                    if name == "oracledb":
                         raise ImportError("No module named 'oracledb'")
                     return __import__(name, *args, **kwargs)
+
                 mock_import.side_effect = mock_import_func
 
-                self.assertIn("run `hermes plugins enable oracle` and restart Hermes", provider.unavailable_reason())
+                self.assertIn(
+                    "run `hermes plugins enable oracle` and restart Hermes",
+                    provider.unavailable_reason(),
+                )
 
     def test_unavailable_reason_missing_one_secret(self):
         provider = oracle_plugin.OracleMemoryProvider()
         mock_oracledb = MagicMock()
-        with patch.dict('sys.modules', {'oracledb': mock_oracledb}):
+        with patch.dict("sys.modules", {"oracledb": mock_oracledb}):
+
             def mock_get_secret(key, default=None):
                 secrets = {
                     "OCI_DB_USER": "user",
@@ -54,41 +69,52 @@ class TestOracleMemoryProvider(unittest.TestCase):
                 }
                 return secrets.get(key)
 
-            with patch.object(oracle_plugin, 'get_secret', side_effect=mock_get_secret):
-                self.assertEqual(provider.unavailable_reason(), "missing env: OCI_DB_PASSWORD")
+            with patch.object(oracle_plugin, "get_secret", side_effect=mock_get_secret):
+                self.assertEqual(
+                    provider.unavailable_reason(), "missing env: OCI_DB_PASSWORD"
+                )
 
     def test_unavailable_reason_missing_multiple_secrets(self):
         provider = oracle_plugin.OracleMemoryProvider()
         mock_oracledb = MagicMock()
-        with patch.dict('sys.modules', {'oracledb': mock_oracledb}):
+        with patch.dict("sys.modules", {"oracledb": mock_oracledb}):
+
             def mock_get_secret(key, default=None):
                 secrets = {
                     "OCI_DB_USER": "user",
                 }
                 return secrets.get(key)
 
-            with patch.object(oracle_plugin, 'get_secret', side_effect=mock_get_secret):
-                self.assertEqual(provider.unavailable_reason(), "missing env: OCI_DB_PASSWORD, OCI_DB_DSN")
+            with patch.object(oracle_plugin, "get_secret", side_effect=mock_get_secret):
+                self.assertEqual(
+                    provider.unavailable_reason(),
+                    "missing env: OCI_DB_PASSWORD, OCI_DB_DSN",
+                )
 
     def test_unavailable_reason_missing_all_secrets(self):
         provider = oracle_plugin.OracleMemoryProvider()
         mock_oracledb = MagicMock()
-        with patch.dict('sys.modules', {'oracledb': mock_oracledb}):
-            with patch.object(oracle_plugin, 'get_secret', return_value=None):
-                self.assertEqual(provider.unavailable_reason(), "missing env: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN")
+        with patch.dict("sys.modules", {"oracledb": mock_oracledb}):
+            with patch.object(oracle_plugin, "get_secret", return_value=None):
+                self.assertEqual(
+                    provider.unavailable_reason(),
+                    "missing env: OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN",
+                )
 
     def test_unavailable_reason_all_present(self):
         provider = oracle_plugin.OracleMemoryProvider()
         mock_oracledb = MagicMock()
-        with patch.dict('sys.modules', {'oracledb': mock_oracledb}):
-            with patch.object(oracle_plugin, 'get_secret', return_value="secret_val"):
+        with patch.dict("sys.modules", {"oracledb": mock_oracledb}):
+            with patch.object(oracle_plugin, "get_secret", return_value="secret_val"):
                 self.assertEqual(provider.unavailable_reason(), "")
 
 
 class TestSkillLifecycleHook(unittest.TestCase):
     def setUp(self):
         # The usage row is written only where the profile asks for it (#28).
-        capture = patch.object(oracle_plugin, "_CAPTURE", frozenset({"turn", "session", "skill_usage"}))
+        capture = patch.object(
+            oracle_plugin, "_CAPTURE", frozenset({"turn", "session", "skill_usage"})
+        )
         capture.start()
         self.addCleanup(capture.stop)
 
@@ -121,7 +147,9 @@ class TestSkillLifecycleHook(unittest.TestCase):
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
-            hook_cb(action="used", skill_name="oracle-import", session_id="test-session-123")
+            hook_cb(
+                action="used", skill_name="oracle-import", session_id="test-session-123"
+            )
 
             mock_insert.assert_called_once()
             kwargs = mock_insert.call_args[1]
@@ -178,8 +206,10 @@ class TestSkillLifecycleHook(unittest.TestCase):
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         for ignored in ("created", "archived", "patched", "edited", "unknown"):
-            with patch.object(provider, "_queue_background_insert") as mock_insert, \
-                 patch.object(provider, "_schedule_skill_lifecycle") as mock_schedule:
+            with (
+                patch.object(provider, "_queue_background_insert") as mock_insert,
+                patch.object(provider, "_schedule_skill_lifecycle") as mock_schedule,
+            ):
                 hook_cb(action=ignored, skill_name="test-skill", session_id="s1")
                 mock_insert.assert_not_called()
                 if ignored == "unknown":
@@ -201,7 +231,11 @@ class TestSkillLifecycleHook(unittest.TestCase):
         provider = self._routable_provider(mock_ctx)
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
-        with patch.object(provider, "_queue_background_insert", side_effect=RuntimeError("Insert failed")):
+        with patch.object(
+            provider,
+            "_queue_background_insert",
+            side_effect=RuntimeError("Insert failed"),
+        ):
             # Should not raise
             try:
                 hook_cb(action="used", skill_name="test-skill", session_id="s1")
@@ -215,7 +249,13 @@ class TestSkillLifecycleHook(unittest.TestCase):
         hook_cb = mock_ctx.register_hook.call_args_list[0][0][1]
 
         with patch.object(provider, "_queue_background_insert") as mock_insert:
-            hook_cb({"action": "used", "skill_name": "test-skill", "session_id": "sess-dict"})
+            hook_cb(
+                {
+                    "action": "used",
+                    "skill_name": "test-skill",
+                    "session_id": "sess-dict",
+                }
+            )
             mock_insert.assert_called_once()
             kwargs = mock_insert.call_args[1]
             self.assertEqual(kwargs["session_id"], "sess-dict")
@@ -238,8 +278,8 @@ class TestSkillLifecycleHook(unittest.TestCase):
     def test_load_module_from_path_handles_dataclasses(self):
         import tempfile, textwrap
         from pathlib import Path
-        src = textwrap.dedent(
-            '''
+
+        src = textwrap.dedent("""
             from dataclasses import dataclass
 
             @dataclass
@@ -248,8 +288,7 @@ class TestSkillLifecycleHook(unittest.TestCase):
 
             def ping():
                 return Thing("ok")
-            '''
-        )
+            """)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "probe_mod.py"
             p.write_text(src, encoding="utf-8")
@@ -269,7 +308,10 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
         p._pool = MagicMock()
         p._initialized = True
         p._session_id = sid
-        p._tuning = dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset({"skill_usage"}))
+        p._tuning = dict(
+            oracle_plugin._read_tuning(use_module_values=True),
+            capture=frozenset({"skill_usage"}),
+        )
         with oracle_plugin._LIVE_PROVIDERS_LOCK:
             oracle_plugin._LIVE_PROVIDERS.add(p)
         return p
@@ -280,14 +322,19 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
 
     def test_hook_on_dead_provider_routes_to_live_one(self):
         a = self._live("sess-A")
-        b = self._live("sess-B")          # hook is bound to b (newest)
-        b._write_stop.set(); b._pool = None   # what shutdown() leaves behind
+        b = self._live("sess-B")  # hook is bound to b (newest)
+        b._write_stop.set()
+        b._pool = None  # what shutdown() leaves behind
         with oracle_plugin._LIVE_PROVIDERS_LOCK:
             oracle_plugin._LIVE_PROVIDERS.discard(b)
 
-        with patch.object(a, "_queue_background_insert") as a_ins, \
-             patch.object(b, "_insert") as b_insert:
-            b.on_skill_lifecycle(action="loaded", skill_name="probe", session_id="sess-A")
+        with (
+            patch.object(a, "_queue_background_insert") as a_ins,
+            patch.object(b, "_insert") as b_insert,
+        ):
+            b.on_skill_lifecycle(
+                action="loaded", skill_name="probe", session_id="sess-A"
+            )
             a_ins.assert_called_once()
             self.assertEqual(a_ins.call_args[1]["session_id"], "sess-A")
             b_insert.assert_not_called()
@@ -296,7 +343,9 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
         provs = []
         for i in range(6):
             p = oracle_plugin.OracleMemoryProvider()
-            p._pool = MagicMock(); p._initialized = True; p._session_id = f"s{i}"
+            p._pool = MagicMock()
+            p._initialized = True
+            p._session_id = f"s{i}"
             oracle_plugin._register_live_provider(p)
             provs.append(p)
         dead = oracle_plugin.OracleMemoryProvider()
@@ -305,8 +354,10 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
     def test_shutdown_does_not_wait_on_or_leak_pool_for_prefetch(self):
         p = oracle_plugin.OracleMemoryProvider()
         pool = MagicMock()
-        p._pool = pool; p._initialized = True
-        pf = MagicMock(); pf.is_alive.return_value = True
+        p._pool = pool
+        p._initialized = True
+        pf = MagicMock()
+        pf.is_alive.return_value = True
         p._prefetch_thread = pf
         p.shutdown()
         pf.join.assert_called_once_with(timeout=3.0)
@@ -316,8 +367,11 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
     def test_shutdown_defers_close_while_a_connection_is_out(self):
         p = oracle_plugin.OracleMemoryProvider()
         pool = MagicMock()
-        pool.close.side_effect = Exception("DPY-1005: unable to close pool with busy connections")
-        p._pool = pool; p._initialized = True
+        pool.close.side_effect = Exception(
+            "DPY-1005: unable to close pool with busy connections"
+        )
+        p._pool = pool
+        p._initialized = True
         called = threading.Event()
         closer = MagicMock(side_effect=lambda *a, **k: called.set())
         with patch.object(oracle_plugin, "_close_pool_when_idle", closer):
@@ -330,8 +384,10 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
     def test_shutdown_waits_for_skill_lifecycle_writer(self):
         p = oracle_plugin.OracleMemoryProvider()
         pool = MagicMock()
-        p._pool = pool; p._initialized = True
-        w = MagicMock(); w.is_alive.return_value = True  # DELETE done, INSERT pending
+        p._pool = pool
+        p._initialized = True
+        w = MagicMock()
+        w.is_alive.return_value = True  # DELETE done, INSERT pending
         p._sync_threads = [w]
         p.shutdown()
         # shutdown() joins within its own 30 s budget; the deferred finisher
@@ -342,6 +398,7 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
 
     def test_close_pool_when_idle_waits_then_closes_without_force(self):
         from unittest.mock import call
+
         pool = MagicMock()
         busy = Exception("DPY-1005: unable to close pool with busy connections")
         pool.close.side_effect = [busy, busy, None]
@@ -350,15 +407,18 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
 
     def test_close_pool_when_idle_forces_after_budget(self):
         from unittest.mock import call
+
         pool = MagicMock()
         oracle_plugin._close_pool_when_idle(pool, budget=0.0, poll=0.0)
         self.assertEqual(pool.close.call_args_list, [call(force=True)])
 
     def test_sync_thread_started_under_lock_and_dead_ones_pruned(self):
         p = oracle_plugin.OracleMemoryProvider()
-        dead = MagicMock(); dead.is_alive.return_value = False
+        dead = MagicMock()
+        dead.is_alive.return_value = False
         p._sync_threads = [dead] * 50
-        live = MagicMock(); live.is_alive.return_value = True
+        live = MagicMock()
+        live.is_alive.return_value = True
         live.start.side_effect = lambda: self.assertTrue(p._sync_threads_lock.locked())
         self.assertTrue(p._start_sync_thread(live))
         live.start.assert_called_once()
@@ -384,15 +444,25 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
             self.assertTrue(p._start_sync_thread(second))
             self.assertEqual(p._sync_threads, [first, second])
         finally:
-            gate.set(); first.join(2); second.join(2)
+            gate.set()
+            first.join(2)
+            second.join(2)
 
     def test_queue_on_dead_provider_is_handed_off_not_failed(self):
         a = self._live("sess-A")
         b = oracle_plugin.OracleMemoryProvider()
-        b._initialized = True; b._pool = None; b._write_stop.set()
+        b._initialized = True
+        b._pool = None
+        b._write_stop.set()
         with patch.object(a, "_queue_background_insert") as a_ins:
-            b._queue_background_insert(memory_id="m1", session_id="sess-A", role="fact",
-                                       content="c", target="memory", metadata={})
+            b._queue_background_insert(
+                memory_id="m1",
+                session_id="sess-A",
+                role="fact",
+                content="c",
+                target="memory",
+                metadata={},
+            )
             a_ins.assert_called_once()
         self.assertTrue(b._write_queue.empty())
 
@@ -401,15 +471,25 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
         # reported at WARNING EVERY time with the row's identifiers and counted
         # in health() -- never once-then-DEBUG.
         b = oracle_plugin.OracleMemoryProvider()
-        b._initialized = True; b._pool = None; b._write_stop.set()
+        b._initialized = True
+        b._pool = None
+        b._write_stop.set()
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             for i in range(2):
-                b._queue_background_insert(memory_id=f"m{i}", session_id="s", role="fact",
-                                           content="c", target="memory", metadata={"kind": "turn"})
+                b._queue_background_insert(
+                    memory_id=f"m{i}",
+                    session_id="s",
+                    role="fact",
+                    content="c",
+                    target="memory",
+                    metadata={"kind": "turn"},
+                )
         self.assertTrue(b._write_queue.empty())
         self.assertIsNone(b._write_worker)
         self.assertEqual(len(cm.records), 2)
-        self.assertTrue(all(f"m{i}" in r.getMessage() for i, r in enumerate(cm.records)))
+        self.assertTrue(
+            all(f"m{i}" in r.getMessage() for i, r in enumerate(cm.records))
+        )
         self.assertEqual(b.health()["write_drops"]["background"], 2)
 
     def test_shutdown_unregisters_provider(self):
@@ -419,5 +499,5 @@ class TestHookSurvivesProviderShutdown(unittest.TestCase):
         self.assertNotIn(a, list(oracle_plugin._LIVE_PROVIDERS))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

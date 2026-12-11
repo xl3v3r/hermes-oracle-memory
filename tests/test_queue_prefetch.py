@@ -16,7 +16,13 @@ import __init__ as oracle_plugin  # noqa: E402
 
 ANSWERED = "what is the schedule of the billing export"
 NEXT = "and who owns the invoice backfill job"
-ROW = {"memory_id": "fact_1", "role": "fact", "target": "memory", "score": 0.9, "content": "The export runs nightly"}
+ROW = {
+    "memory_id": "fact_1",
+    "role": "fact",
+    "target": "memory",
+    "score": 0.9,
+    "content": "The export runs nightly",
+}
 
 
 def _provider():
@@ -70,7 +76,13 @@ class TestQueuePrefetch(unittest.TestCase):
         p = _provider()
         p.on_turn_start(1, ANSWERED)
         p._prefetch_thread.join(2)
-        names = ("_prefetch_query", "_prefetch_result", "_prefetch_done", "_prefetch_count", "_prefetch_thread")
+        names = (
+            "_prefetch_query",
+            "_prefetch_result",
+            "_prefetch_done",
+            "_prefetch_count",
+            "_prefetch_thread",
+        )
         before = {n: getattr(p, n) for n in names}
         self.assertEqual(before["_prefetch_query"], ANSWERED)
         self.assertTrue(before["_prefetch_done"])

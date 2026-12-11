@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
+
 # The readers of tests/test_backfill_scan.py: the statement the scan sends, the
 # question "does this statement select this row?", and one host's environment.
 # Reused rather than copied, so a change to the scan moves both tests together
@@ -141,7 +142,11 @@ class _Table:
         sql, binds = self.statements[-1]
         if not isinstance(binds, Mapping):
             return []
-        return [(r["memory_id"], r["content"]) for r in self.rows if _claims(sql, dict(binds), r)]
+        return [
+            (r["memory_id"], r["content"])
+            for r in self.rows
+            if _claims(sql, dict(binds), r)
+        ]
 
 
 def _provider(table=None, **attrs):
@@ -189,8 +194,12 @@ def _stored_fact(cur):
         if not str(call[0][0]).upper().startswith("INSERT"):
             continue
         binds = call[0][1]
-        return {"memory_id": binds[0], "content": binds[4], "metadata": _metadata_of(binds),
-                "embedding": None}
+        return {
+            "memory_id": binds[0],
+            "content": binds[4],
+            "metadata": _metadata_of(binds),
+            "embedding": None,
+        }
     raise AssertionError("the write made no INSERT")
 
 
@@ -269,13 +278,19 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
             reply = _add_fact(p, cur, {"content": TEXT, "tags": ["ops"]})
         mid = reply["memory_id"]
         self.assertRegex(mid, r"\Afact_[0-9a-f]{16}\Z")
-        inserts = [c for c in cur.execute.call_args_list if str(c[0][0]).upper().startswith("INSERT")]
+        inserts = [
+            c
+            for c in cur.execute.call_args_list
+            if str(c[0][0]).upper().startswith("INSERT")
+        ]
         self.assertEqual(len(inserts), 1)
         sql, binds = inserts[0][0]
         self.assertNotIn("VECTOR_EMBEDDING", sql)  # stored without an embedding
         self.assertEqual(binds[0], mid)
         self.assertEqual(binds[4], TEXT)
-        self.assertEqual(_metadata_of(binds), {"kind": "tool", "host": HOST, "tags": ["ops"]})
+        self.assertEqual(
+            _metadata_of(binds), {"kind": "tool", "host": HOST, "tags": ["ops"]}
+        )
         self.assertEqual(list(p._embed_pending), [(mid, TEXT)])  # queued, and only here
 
     def test_a_caller_chosen_id_is_stored_the_same_way(self):
@@ -284,7 +299,9 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
         cur.rowcount = 0  # no row under that id yet: the upsert inserts it
         p._onnx_failed_at = time.monotonic()
         with _identity():
-            reply = _add_fact(p, cur, {"content": TEXT, "memory_id": "handoff:billing:state"})
+            reply = _add_fact(
+                p, cur, {"content": TEXT, "memory_id": "handoff:billing:state"}
+            )
         row = _stored_fact(cur)
         self.assertEqual(reply["memory_id"], "handoff:billing:state")
         self.assertEqual(row["memory_id"], "handoff:billing:state")
@@ -299,7 +316,9 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
             p._upsert_fact("handoff:billing:state", TEXT)
         self.assertEqual(_stored_fact(cur)["metadata"], {"kind": "tool", "host": HOST})
 
-    def test_a_transient_embedding_error_stores_the_row_with_a_null_embedding_and_the_host(self):
+    def test_a_transient_embedding_error_stores_the_row_with_a_null_embedding_and_the_host(
+        self,
+    ):
         p, _, cur = _provider()
         _refuse_every_embedding(cur)
         with _identity():
@@ -313,8 +332,11 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
         p, _, cur = _provider()
         p._onnx_failed_at = time.monotonic()
         with _identity():
-            reply = _add_fact(p, cur, {"facts": ["one fact", "two facts", "three facts"],
-                                       "tags": ["ops"]})
+            reply = _add_fact(
+                p,
+                cur,
+                {"facts": ["one fact", "two facts", "three facts"], "tags": ["ops"]},
+            )
         stored = _stored_batch(cur)
         self.assertEqual([mid for mid, _ in stored], reply["memory_ids"])
         self.assertEqual(len(stored), 3)
@@ -325,8 +347,12 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
         p, _, cur = _provider()
         p._onnx_failed_at = time.monotonic()
         with _identity():
-            reply = _add_fact(p, cur, {"content": " ".join(f"w{i}" for i in range(200)),
-                                       "max_words": 20}, tool="oracle_chunk")
+            reply = _add_fact(
+                p,
+                cur,
+                {"content": " ".join(f"w{i}" for i in range(200)), "max_words": 20},
+                tool="oracle_chunk",
+            )
         stored = _stored_batch(cur)
         self.assertGreater(len(stored), 1)  # really chunked
         self.assertEqual(len(stored), reply["count"])
@@ -353,7 +379,11 @@ class TestEveryWritePathStampsTheHost(unittest.TestCase):
         p, _, cur = _provider()
         with _identity():
             _add_fact(p, cur, {"content": TEXT})
-        insert = next(c for c in cur.execute.call_args_list if str(c[0][0]).upper().startswith("INSERT"))
+        insert = next(
+            c
+            for c in cur.execute.call_args_list
+            if str(c[0][0]).upper().startswith("INSERT")
+        )
         self.assertIn("VECTOR_EMBEDDING", insert[0][0])  # it did embed
         self.assertEqual(_metadata_of(insert[0][1]), {"kind": "tool", "host": HOST})
         self.assertEqual(list(p._embed_pending), [])
@@ -403,8 +433,11 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         # a stamp smuggled onto that clause would not show there. With tags it
         # does: the one operation on that column is the caller's own.
         p, _, cur = _provider()
-        self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT,
-                              "tags": ["ops"]})
+        self._update(
+            p,
+            cur,
+            {"memory_id": "handoff:billing:state", "content": TEXT, "tags": ["ops"]},
+        )
         sql, binds = _updates(cur)[-1]
         self.assertIn("VECTOR_EMBEDDING", sql)
         self.assertIn(
@@ -432,10 +465,18 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         # nothing is stamped -- and nothing is inserted either.
         p, _, cur = _provider()  # cur.rowcount = 1: the row is there
         with _identity():
-            reply = _add_fact(p, cur, {"content": TEXT, "memory_id": "handoff:billing:state"})
+            reply = _add_fact(
+                p, cur, {"content": TEXT, "memory_id": "handoff:billing:state"}
+            )
         self.assertTrue(reply["upserted"])
         self.assertEqual(
-            [c for c in cur.execute.call_args_list if str(c[0][0]).upper().startswith("INSERT")], [])
+            [
+                c
+                for c in cur.execute.call_args_list
+                if str(c[0][0]).upper().startswith("INSERT")
+            ],
+            [],
+        )
         sql, binds = _updates(cur)[-1]
         self.assertIn("VECTOR_EMBEDDING", sql)
         self.assertNotIn("$.host", sql)
@@ -446,7 +487,11 @@ class TestTheUpdatePathStampsOnlyWhenItStoresNoEmbedding(unittest.TestCase):
         # operations go inside one JSON_TRANSFORM.
         p, _, cur = _provider()
         p._onnx_failed_at = time.monotonic()
-        self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT, "tags": ["ops"]})
+        self._update(
+            p,
+            cur,
+            {"memory_id": "handoff:billing:state", "content": TEXT, "tags": ["ops"]},
+        )
         sql, binds = _updates(cur)[-1]
         self.assertEqual(sql.count("metadata ="), 1)
         self.assertIn(
@@ -488,7 +533,9 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
         p, _, cur = _provider()
         p._onnx_failed_at = time.monotonic()
         _refuse_the_stamp(cur)
-        reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+        reply = self._update(
+            p, cur, {"memory_id": "handoff:billing:state", "content": TEXT}
+        )
         sql, binds = self._refused(cur)
         self.assertEqual(reply["result"], "updated")
         self.assertIn("embedding = NULL", sql)
@@ -497,13 +544,17 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
         self.assertEqual(binds["c"], TEXT)
         self.assertEqual(list(p._embed_pending), [("handoff:billing:state", TEXT)])
 
-    def test_a_transient_error_update_stores_the_content_when_the_stamp_is_refused(self):
+    def test_a_transient_error_update_stores_the_content_when_the_stamp_is_refused(
+        self,
+    ):
         # The branch that already wrapped its fallback must not turn a refused
         # stamp into "fallback update failed" and lose the content with it.
         p, _, cur = _provider()
         _refuse_every_embedding(cur)
         _refuse_the_stamp(cur)
-        reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+        reply = self._update(
+            p, cur, {"memory_id": "handoff:billing:state", "content": TEXT}
+        )
         sql, binds = self._refused(cur)
         self.assertEqual(reply["result"], "updated")
         self.assertIn("embedding = NULL", sql)
@@ -523,8 +574,15 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
                 else:
                     _refuse_every_embedding(cur)
                 _refuse_the_stamp(cur)
-                self._update(p, cur, {"memory_id": "handoff:billing:state",
-                                      "content": TEXT, "tags": ["ops"]})
+                self._update(
+                    p,
+                    cur,
+                    {
+                        "memory_id": "handoff:billing:state",
+                        "content": TEXT,
+                        "tags": ["ops"],
+                    },
+                )
                 sql, binds = self._refused(cur)
                 self.assertIn(
                     "metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{}')), "
@@ -548,7 +606,9 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
                 _refuse_every_content_update(cur)
                 with self.assertLogs(oracle_plugin.logger, "ERROR"), _identity():
                     reply = p.handle_tool_call(
-                        "oracle_update", {"memory_id": "handoff:billing:state", "content": TEXT})
+                        "oracle_update",
+                        {"memory_id": "handoff:billing:state", "content": TEXT},
+                    )
                 self.assertTrue(reply.startswith("error:"), reply)
                 self.assertIn(ROW_REFUSED, reply)
                 self.assertEqual(len(_updates(cur)), 2 if cooldown else 3)
@@ -581,19 +641,27 @@ class TestTheStampNeverCostsTheContentUpdate(unittest.TestCase):
                     p._onnx_failed_at = time.monotonic()
                 else:
                     _refuse_every_embedding(cur)
-                _refuse_the_stamp(cur, error=ROW_REFUSED)  # a deadlock, not the metadata
+                _refuse_the_stamp(
+                    cur, error=ROW_REFUSED
+                )  # a deadlock, not the metadata
                 with self.assertLogs(oracle_plugin.logger, "WARNING") as logs:
-                    reply = self._update(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT})
+                    reply = self._update(
+                        p, cur, {"memory_id": "handoff:billing:state", "content": TEXT}
+                    )
                 self.assertEqual(reply["result"], "updated")
                 name = oracle_plugin.logger.name
                 self.assertEqual(
                     [line for line in logs.output if "oracle_update:" in line],
-                    [f"WARNING:{name}:oracle_update: the stamped statement failed ({ROW_REFUSED}); "
-                     f"storing the new content without the host stamp -- {FATE}"],
+                    [
+                        f"WARNING:{name}:oracle_update: the stamped statement failed ({ROW_REFUSED}); "
+                        f"storing the new content without the host stamp -- {FATE}"
+                    ],
                     logs.output,
                 )
                 # Said once, and said nowhere else.
-                self.assertEqual(len([line for line in logs.output if FATE in line]), 1, logs.output)
+                self.assertEqual(
+                    len([line for line in logs.output if FATE in line]), 1, logs.output
+                )
 
 
 class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
@@ -606,9 +674,11 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
         p._embed_pending.append((mid, TEXT))
         p._onnx_failed_at = None  # the cooldown has ended: it is trying for real
         p._write_stop = _NoWait(stopping)
-        with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", attempts), \
-                patch.object(p, "_embed_many_tagged", side_effect=RuntimeError(TRANSIENT)), \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", attempts),
+            patch.object(p, "_embed_many_tagged", side_effect=RuntimeError(TRANSIENT)),
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         return p, mid, logs
 
@@ -626,13 +696,17 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
         p, mid, logs = self._run(stopping=False)
         self.assertEqual(list(p._embed_pending), [])
         self.assertNotIn(mid, p._embed_attempts)
-        self.assertTrue(any("3 attempts" in m and FATE in m for m in logs.output), logs.output)
+        self.assertTrue(
+            any("3 attempts" in m and FATE in m for m in logs.output), logs.output
+        )
 
     def test_the_row_is_left_when_shutdown_begins(self):
         p, mid, logs = self._run(stopping=True)
         self.assertEqual(list(p._embed_pending), [])
         self.assertNotIn(mid, p._embed_attempts)
-        self.assertTrue(any("after shutdown" in m and FATE in m for m in logs.output), logs.output)
+        self.assertTrue(
+            any("after shutdown" in m and FATE in m for m in logs.output), logs.output
+        )
 
     def test_the_two_endings_word_it_the_same_way(self):
         _, _, gave_up = self._run(stopping=False)
@@ -641,46 +715,67 @@ class TestTheWorkerSaysWhatBecomesOfTheRow(unittest.TestCase):
         self.assertEqual(len(said), 1)
         self.assertEqual(
             said[0],
-            "embed backfill: 1 row(s) left with NULL embeddings after 3 attempts; " + FATE,
+            "embed backfill: 1 row(s) left with NULL embeddings after 3 attempts; "
+            + FATE,
         )
-        self.assertTrue(any(FATE in r.getMessage() for r in shut_down.records), shut_down.output)
+        self.assertTrue(
+            any(FATE in r.getMessage() for r in shut_down.records), shut_down.output
+        )
 
     def test_a_cooldown_at_shutdown_says_the_same(self):
         p, _, _ = _provider()
         p._onnx_failed_at = time.monotonic()
         p._embed_pending.append(("fact_0123456789abcdef", TEXT))
         p._write_stop = _NoWait(stopping=True)
-        with patch.object(p, "_embed_many_tagged") as emb, \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(p, "_embed_many_tagged") as emb,
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         emb.assert_not_called()
         self.assertEqual(list(p._embed_pending), [])
         self.assertTrue(
-            any("ONNX cooldown at shutdown" in m and FATE in m for m in logs.output), logs.output)
+            any("ONNX cooldown at shutdown" in m and FATE in m for m in logs.output),
+            logs.output,
+        )
 
     def test_a_row_that_never_matched_its_stored_text_says_the_same(self):
         p, _, cur = _provider()
         p._embed_pending.append(("fact_0123456789abcdef", TEXT))
         p._write_stop = _NoWait(stopping=False)
         cur.rowcount = 0  # the backfill UPDATE guard matched nothing
-        with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 1), \
-                patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]), \
-                patch.object(p, "_backfill_reread", return_value={"fact_0123456789abcdef": TEXT}), \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 1),
+            patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]),
+            patch.object(
+                p, "_backfill_reread", return_value={"fact_0123456789abcdef": TEXT}
+            ),
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         self.assertTrue(
-            any("never matched its stored text" in m and FATE in m for m in logs.output), logs.output)
+            any(
+                "never matched its stored text" in m and FATE in m for m in logs.output
+            ),
+            logs.output,
+        )
 
     def test_rows_not_re_checked_at_shutdown_say_the_same(self):
         p, _, cur = _provider()
         p._embed_pending.append(("fact_0123456789abcdef", TEXT))
         p._write_stop = _NoWait(stopping=True)
         cur.rowcount = 0
-        with patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]), \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(p, "_embed_many_tagged", return_value=[([0.1], "M")]),
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         self.assertTrue(
-            any("not re-checked during shutdown" in m and FATE in m for m in logs.output), logs.output)
+            any(
+                "not re-checked during shutdown" in m and FATE in m for m in logs.output
+            ),
+            logs.output,
+        )
 
     def test_no_file_still_promises_a_re_queue_that_does_not_happen(self):
         # The six places in the code and the statements in the two documents.
@@ -760,9 +855,11 @@ class TestTheNextStartOfTheSameHostClaimsIt(unittest.TestCase):
         table.add(row)  # committed, and still without an embedding
         p._onnx_failed_at = None
         p._write_stop = _NoWait(stopping)
-        with patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 3), \
-                patch.object(p, "_embed_many_tagged", side_effect=RuntimeError(TRANSIENT)), \
-                self.assertLogs(oracle_plugin.logger, "INFO") as logs:
+        with (
+            patch.object(oracle_plugin, "_BACKFILL_MAX_ATTEMPTS", 3),
+            patch.object(p, "_embed_many_tagged", side_effect=RuntimeError(TRANSIENT)),
+            self.assertLogs(oracle_plugin.logger, "INFO") as logs,
+        ):
             p._embed_worker_loop()
         said = [m for m in logs.output if FATE in m]
         self.assertEqual(len(said), 1, logs.output)  # it was told what happens
@@ -795,7 +892,8 @@ class TestTheNextStartOfTheSameHostClaimsIt(unittest.TestCase):
                 reclaimed = (mid, text) in list(nxt._embed_pending)
                 self.assertTrue(
                     reclaimed or "re-queued" not in said,
-                    "the log states a re-queue the next start does not make: %r" % (said,),
+                    "the log states a re-queue the next start does not make: %r"
+                    % (said,),
                 )
 
     def test_another_hosts_next_start_does_not_claim_it(self):
@@ -807,8 +905,11 @@ class TestTheNextStartOfTheSameHostClaimsIt(unittest.TestCase):
     def test_a_row_written_before_the_stamp_is_claimed_by_no_start(self):
         # The owner's choice: rows already written without a host stay
         # unclaimed, and the wording of design D points at the repair script.
-        legacy = {"memory_id": "fact_0123456789abcdef", "content": TEXT,
-                  "metadata": {"kind": "tool"}}
+        legacy = {
+            "memory_id": "fact_0123456789abcdef",
+            "content": TEXT,
+            "metadata": {"kind": "tool"},
+        }
         for scan_as in (HOST, WORK_HOST, "otherbox"):
             with self.subTest(host=scan_as):
                 nxt, _, _ = _provider(_Table([legacy]))
@@ -819,13 +920,18 @@ class TestTheNextStartOfTheSameHostClaimsIt(unittest.TestCase):
         # oracle_update's NULL-embedding route stamps the host, so a host-less
         # row that is updated is claimed by the next start of the host that
         # updated it.
-        legacy = {"memory_id": "handoff:billing:state", "content": "old text",
-                  "metadata": {"kind": "tool"}}
+        legacy = {
+            "memory_id": "handoff:billing:state",
+            "content": "old text",
+            "metadata": {"kind": "tool"},
+        }
         table = _Table([legacy])
         p, _, cur = _provider(table)
         p._onnx_failed_at = time.monotonic()
         with _identity():
-            p.handle_tool_call("oracle_update", {"memory_id": legacy["memory_id"], "content": TEXT})
+            p.handle_tool_call(
+                "oracle_update", {"memory_id": legacy["memory_id"], "content": TEXT}
+            )
         sql, binds = _updates(cur)[-1]
         self.assertIn("SET '$.host' = :host", sql)
         # The row as the statement leaves it.
@@ -843,7 +949,9 @@ class TestTheNewKeyChangesNothingElse(unittest.TestCase):
     def test_the_scan_statement_and_its_binds_are_the_pinned_ones(self):
         p, _, cur = _provider()
         p._requeue_null_embeddings(host_id="testbox", bare_host_id="testbox")
-        sql, binds = " ".join(cur.execute.call_args[0][0].split()), dict(cur.execute.call_args[0][1])
+        sql, binds = " ".join(cur.execute.call_args[0][0].split()), dict(
+            cur.execute.call_args[0][1]
+        )
         self.assertEqual(sql, SCAN_SQL)
         self.assertEqual(sorted(binds), ["bare_host", "host", "n", "skill_pfx"])
 
@@ -860,19 +968,34 @@ class TestTheNewKeyChangesNothingElse(unittest.TestCase):
             add = _add_fact(p, cur, {"content": TEXT, "tags": ["ops"]})
             chunk = _add_fact(p, cur, {"content": TEXT}, tool="oracle_chunk")
             batch = _add_fact(p, cur, {"facts": ["one fact", "two facts"]})
-            upd = _add_fact(p, cur, {"memory_id": "handoff:billing:state", "content": TEXT},
-                            tool="oracle_update")
+            upd = _add_fact(
+                p,
+                cur,
+                {"memory_id": "handoff:billing:state", "content": TEXT},
+                tool="oracle_update",
+            )
         for reply in (add, chunk, batch, upd):
             self.assertNotIn("host", json.dumps(reply))
 
     def test_the_rows_oracle_get_returns_carry_kind_and_tags_only(self):
         p, _, cur = _provider()
         cur.fetchall.side_effect = None
-        cur.fetchall.return_value = [(
-            "fact_0123456789abcdef", "sess-1", "agent-1", "fact", "memory", TEXT,
-            {"kind": "tool", "host": HOST, "tags": ["ops"]}, None, None,
-        )]
-        out = json.loads(p.handle_tool_call("oracle_get", {"memory_id": "fact_0123456789abcdef"}))
+        cur.fetchall.return_value = [
+            (
+                "fact_0123456789abcdef",
+                "sess-1",
+                "agent-1",
+                "fact",
+                "memory",
+                TEXT,
+                {"kind": "tool", "host": HOST, "tags": ["ops"]},
+                None,
+                None,
+            )
+        ]
+        out = json.loads(
+            p.handle_tool_call("oracle_get", {"memory_id": "fact_0123456789abcdef"})
+        )
         self.assertEqual(out["results"][0]["tags"], ["ops"])
         self.assertEqual(out["results"][0]["kind"], "tool")
         self.assertNotIn("host", out["results"][0])
@@ -882,8 +1005,15 @@ class TestTheNewKeyChangesNothingElse(unittest.TestCase):
         # reports, so a new key cannot make a copy look different.
         p, _, _ = _provider()
         p._agent_id = "agent-1"
-        row = {"memory_id": "fact_0123456789abcdef", "role": "fact", "content": TEXT,
-               "target": "memory", "tags": ["ops"], "session_id": "sess-1", "agent_id": "agent-1"}
+        row = {
+            "memory_id": "fact_0123456789abcdef",
+            "role": "fact",
+            "content": TEXT,
+            "target": "memory",
+            "tags": ["ops"],
+            "session_id": "sess-1",
+            "agent_id": "agent-1",
+        }
         self.assertIsNotNone(p._stored_copy([row], TEXT, "memory", ["ops"]))
 
     def test_the_standing_instruction_filter_still_reads_only_the_kind(self):
@@ -898,7 +1028,10 @@ class TestTheNewKeyChangesNothingElse(unittest.TestCase):
     def test_health_reads_no_metadata(self):
         p, table, _ = _provider()
         p.health()
-        self.assertFalse([s for s, _ in table.statements if "metadata" in s.lower()], table.statements)
+        self.assertFalse(
+            [s for s, _ in table.statements if "metadata" in s.lower()],
+            table.statements,
+        )
 
     def test_a_mirror_delete_no_longer_reaches_another_hosts_md_row(self):
         # The one reader whose answer the key changes, pinned on purpose. The
@@ -912,9 +1045,18 @@ class TestTheNewKeyChangesNothingElse(unittest.TestCase):
         p._delete_memory_mirror("memory", TEXT, host="testbox")
         sql = " ".join(cur.execute.call_args[0][0].split())
         binds = dict(cur.execute.call_args[0][1])
-        md_row = {"memory_id": "md_0123456789abcdef", "metadata": {"kind": "builtin", "host": "testbox"}}
-        tool_row = {"memory_id": "md_notes", "metadata": {"kind": "tool", "host": WORK_HOST}}
-        self.assertIn("NVL(JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host'), :host) = :host", sql)
+        md_row = {
+            "memory_id": "md_0123456789abcdef",
+            "metadata": {"kind": "builtin", "host": "testbox"},
+        }
+        tool_row = {
+            "memory_id": "md_notes",
+            "metadata": {"kind": "tool", "host": WORK_HOST},
+        }
+        self.assertIn(
+            "NVL(JSON_VALUE(JSON_QUERY(metadata, '$' RETURNING JSON), '$.host'), :host) = :host",
+            sql,
+        )
         self.assertEqual(binds["host"], "testbox")
         # The real mirror row still matches; the stamped tool row does not.
         self.assertEqual(md_row["metadata"]["host"], binds["host"])

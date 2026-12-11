@@ -41,3 +41,15 @@ hermes_oracle_memory = ["plugin.yaml", "scripts/*.py", "skills/*/SKILL.md", "ski
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+
+# Ruff correctness baseline -- matches the release-gate standard in the
+# hermes-oracle-memory-release skill: E9 (syntax) + F (pyflakes: undefined
+# names, unused imports/variables). The broader opinionated ruleset ruff
+# applies by default (BLE001 broad-except, S110 try-except-pass, I001 isort,
+# SIM/RUF/UP/... ~720 further findings) is deliberately NOT enforced
+# project-wide: the provider's broad exception handling is intentional
+# database-resilience design, and the test suite depends on side-effect
+# import ordering (tests.conftest stubbing) that isort would reorder.
+# Tracked as deferred lint debt; adopt incrementally, rule family by family.
+[tool.ruff.lint]
+select = ["E9", "F"]

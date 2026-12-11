@@ -42,7 +42,9 @@ def _common() -> Any:
     name = "hermes_oracle_scripts_common"
     module = sys.modules.get(name)
     if module is None:
-        spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "scripts" / "_common.py")
+        spec = importlib.util.spec_from_file_location(
+            name, REPO_ROOT / "scripts" / "_common.py"
+        )
         if spec is None or spec.loader is None:
             raise ImportError("scripts/_common.py is missing")
         module = importlib.util.module_from_spec(spec)
@@ -72,7 +74,9 @@ class CheckFailed(Exception):
 class Run:
     """One verification run: the provider, its unique session, and the report."""
 
-    def __init__(self, provider: Any, session_id: str, text_wait: float, out: Any = None) -> None:
+    def __init__(
+        self, provider: Any, session_id: str, text_wait: float, out: Any = None
+    ) -> None:
         self.p = provider
         self.sid = session_id
         self.text_wait = text_wait
@@ -124,7 +128,9 @@ class Run:
     def search_ids(self, query: str, mode: str) -> tuple[list[str], str]:
         """memory_ids of this run's rows that the search returns, and the
         error text when the search failed."""
-        res = self.call("oracle_search", query=query, mode=mode, top_k=8, session_id=self.sid)
+        res = self.call(
+            "oracle_search", query=query, mode=mode, top_k=8, session_id=self.sid
+        )
         if res.get("error"):
             return [], str(res["error"])
         return [r.get("memory_id") for r in res.get("results") or []], ""
@@ -144,9 +150,11 @@ class Run:
             detail = f"got {None if vec is None else len(vec)} dimensions"
         except Exception as e:  # noqa: BLE001
             vec, detail = None, str(e).splitlines()[0]
-        if not self.check("in-database embedding returns a 768-dimension vector",
-                          vec is not None and len(vec) == 768,
-                          f"{detail}. Is the ONNX model {p._onnx_model} loaded in this schema?"):
+        if not self.check(
+            "in-database embedding returns a 768-dimension vector",
+            vec is not None and len(vec) == 768,
+            f"{detail}. Is the ONNX model {p._onnx_model} loaded in this schema?",
+        ):
             raise CheckFailed("no embedding")
 
         added = self.call("oracle_add", content=fact)
@@ -156,22 +164,55 @@ class Run:
 
         got = self.call("oracle_get", memory_id=mid)
         rows = got.get("results") or []
-        self.check("oracle_get returns it unchanged", len(rows) == 1 and rows[0].get("content") == fact, got)
-        self.check("the row carries this run's session id", bool(rows) and rows[0].get("session_id") == self.sid, got)
+        self.check(
+            "oracle_get returns it unchanged",
+            len(rows) == 1 and rows[0].get("content") == fact,
+            got,
+        )
+        self.check(
+            "the row carries this run's session id",
+            bool(rows) and rows[0].get("session_id") == self.sid,
+            got,
+        )
 
-        batch = self.call("oracle_add", facts=[f"Verification batch {marker} first.", f"Verification batch {marker} second."])
-        self.check("oracle_add stores a batch", batch.get("count") == 2 and len(batch.get("memory_ids") or []) == 2, batch)
+        batch = self.call(
+            "oracle_add",
+            facts=[
+                f"Verification batch {marker} first.",
+                f"Verification batch {marker} second.",
+            ],
+        )
+        self.check(
+            "oracle_add stores a batch",
+            batch.get("count") == 2 and len(batch.get("memory_ids") or []) == 2,
+            batch,
+        )
 
         named = f"{_SESSION_PREFIX}{marker}:named"
         tag = f"verify:{marker}"
-        up = self.call("oracle_add", memory_id=named, content=f"Verification named row {marker}.", tags=[tag])
-        self.check("oracle_add with a memory_id and tags stores a named row", up.get("memory_id") == named, up)
+        up = self.call(
+            "oracle_add",
+            memory_id=named,
+            content=f"Verification named row {marker}.",
+            tags=[tag],
+        )
+        self.check(
+            "oracle_add with a memory_id and tags stores a named row",
+            up.get("memory_id") == named,
+            up,
+        )
         by_tag = self.call("oracle_get", tags=[tag])
-        self.check("oracle_get finds it by tag", [r.get("memory_id") for r in by_tag.get("results") or []] == [named], by_tag)
+        self.check(
+            "oracle_get finds it by tag",
+            [r.get("memory_id") for r in by_tag.get("results") or []] == [named],
+            by_tag,
+        )
 
         for mode in ("vector", "hybrid"):
             ids, err = self.search_ids(fact, mode)
-            self.check(f"{mode} search finds the memory", mid in ids, err or f"returned {ids}")
+            self.check(
+                f"{mode} search finds the memory", mid in ids, err or f"returned {ids}"
+            )
 
         self._check_text_search(marker, mid)
 
@@ -179,16 +220,28 @@ class Run:
         upd = self.call("oracle_update", memory_id=mid, content=new_text)
         got = self.call("oracle_get", memory_id=mid)
         rows = got.get("results") or []
-        self.check("oracle_update replaces the content",
-                   upd.get("result") == "updated" and bool(rows) and rows[0].get("content") == new_text, (upd, got))
+        self.check(
+            "oracle_update replaces the content",
+            upd.get("result") == "updated"
+            and bool(rows)
+            and rows[0].get("content") == new_text,
+            (upd, got),
+        )
 
         recalled = p.prefetch(fact)
-        self.check("prefetch returns a recall block", isinstance(recalled, str), type(recalled).__name__)
+        self.check(
+            "prefetch returns a recall block",
+            isinstance(recalled, str),
+            type(recalled).__name__,
+        )
 
         gone = self.call("oracle_delete", memory_id=mid)
         got = self.call("oracle_get", memory_id=mid)
-        self.check("oracle_delete removes the memory",
-                   gone.get("result") == "deleted" and got.get("count") == 0, (gone, got))
+        self.check(
+            "oracle_delete removes the memory",
+            gone.get("result") == "deleted" and got.get("count") == 0,
+            (gone, got),
+        )
 
     def _check_text_search(self, marker: str, mid: str) -> None:
         """The text index is maintained in the background, so a new row shows
@@ -216,7 +269,10 @@ class Run:
 
     def leftover(self) -> int:
         with self.p._pool.acquire() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) FROM {self.p._table} WHERE session_id = :sid", {"sid": self.sid})  # nosec B608
+            cur.execute(
+                f"SELECT COUNT(*) FROM {self.p._table} WHERE session_id = :sid",
+                {"sid": self.sid},
+            )  # nosec B608
             return int(cur.fetchone()[0])
 
     def cleanup(self) -> None:
@@ -224,22 +280,44 @@ class Run:
         so nothing else can match."""
         try:
             with self.p._pool.acquire() as conn, conn.cursor() as cur:
-                cur.execute(f"DELETE FROM {self.p._table} WHERE session_id = :sid", {"sid": self.sid})  # nosec B608
+                cur.execute(
+                    f"DELETE FROM {self.p._table} WHERE session_id = :sid",
+                    {"sid": self.sid},
+                )  # nosec B608
                 conn.commit()
             left = self.leftover()
-            self.check("the run's rows are deleted", left == 0, f"{left} rows left under session {self.sid}")
+            self.check(
+                "the run's rows are deleted",
+                left == 0,
+                f"{left} rows left under session {self.sid}",
+            )
         except Exception as e:  # noqa: BLE001
-            self.fail("the run's rows are deleted", f"{e}; remove them with oracle_delete(session_id=\"{self.sid}\")")
+            self.fail(
+                "the run's rows are deleted",
+                f'{e}; remove them with oracle_delete(session_id="{self.sid}")',
+            )
 
 
 def main(argv: list[str] | None = None, out: Any = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--env-file", help="file with KEY=VALUE settings (OCI_DB_*); the environment wins")
-    parser.add_argument("--table", help="memory table to use (sets HERMES_ORACLE_TABLE for this run)")
-    parser.add_argument("--text-wait", type=float, default=30.0,
-                        help="seconds to wait for a new row to appear in text search (default 30)")
-    parser.add_argument("--strict", action="store_true",
-                        help="fail when a new row is not in text search within --text-wait")
+    parser.add_argument(
+        "--env-file",
+        help="file with KEY=VALUE settings (OCI_DB_*); the environment wins",
+    )
+    parser.add_argument(
+        "--table", help="memory table to use (sets HERMES_ORACLE_TABLE for this run)"
+    )
+    parser.add_argument(
+        "--text-wait",
+        type=float,
+        default=30.0,
+        help="seconds to wait for a new row to appear in text search (default 30)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail when a new row is not in text search within --text-wait",
+    )
     args = parser.parse_args(argv)
     out = out or sys.stdout
 
@@ -250,7 +328,10 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
         return 2
     missing = [k for k in _REQUIRED_ENV if not os.environ.get(k)]
     if missing:
-        print(f"missing settings: {', '.join(missing)}. Export them or pass --env-file.", file=out)
+        print(
+            f"missing settings: {', '.join(missing)}. Export them or pass --env-file.",
+            file=out,
+        )
         return 2
 
     saved_table = os.environ.get("HERMES_ORACLE_TABLE")
@@ -267,10 +348,16 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     try:
         provider.initialize(session_id)
         if provider._pool is None:
-            print(f"provider did not start: {provider._init_error or provider.unavailable_reason()}", file=out)
+            print(
+                f"provider did not start: {provider._init_error or provider.unavailable_reason()}",
+                file=out,
+            )
             return 1
-        print(f"provider {plugin.__version__}, table {provider._table}, model {provider._onnx_model}, "
-              f"session {session_id}", file=out)
+        print(
+            f"provider {plugin.__version__}, table {provider._table}, model {provider._onnx_model}, "
+            f"session {session_id}",
+            file=out,
+        )
         run = Run(provider, session_id, max(0.0, args.text_wait), out)
         try:
             run.run_checks()
@@ -292,8 +379,15 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                     os.environ["HERMES_ORACLE_TABLE"] = saved_table
 
     bad = len(run.failed) + (len(run.warned) if args.strict else 0)
-    print(f"{run.passed} passed, {len(run.failed)} failed, {len(run.warned)} warnings"
-          + (" (strict: warnings count as failures)" if args.strict and run.warned else ""), file=out)
+    print(
+        f"{run.passed} passed, {len(run.failed)} failed, {len(run.warned)} warnings"
+        + (
+            " (strict: warnings count as failures)"
+            if args.strict and run.warned
+            else ""
+        ),
+        file=out,
+    )
     return 1 if bad else 0
 
 

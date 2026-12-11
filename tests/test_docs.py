@@ -1,4 +1,5 @@
 """README.md and INSTALL.md say what the code does (#23, #33). No DB."""
+
 import re
 import unittest
 from pathlib import Path
@@ -11,7 +12,9 @@ SOURCE = (REPO / "__init__.py").read_text(encoding="utf-8")
 # Every setting name the provider names as a string literal: the argument of
 # _setting(), _env_number(), get_secret(), os.environ.get(), or a member of
 # the tuple a loop reads.
-_READ_RE = re.compile(r"""["']((?:HERMES_ORACLE_|OCI_|HERMES_HOST_ID|TNS_ADMIN)[A-Z0-9_]*)["']""")
+_READ_RE = re.compile(
+    r"""["']((?:HERMES_ORACLE_|OCI_|HERMES_HOST_ID|TNS_ADMIN)[A-Z0-9_]*)["']"""
+)
 # Read by the code, deliberately not in the table.
 _UNDOCUMENTED = {
     "HERMES_ORACLE_SEARCH_TIMEOUT",  # pre-1.1.1.3 name in seconds; _MS replaces it
@@ -24,8 +27,8 @@ def _code_blocks(text: str) -> list[str]:
 
 def _section(text: str, heading: str) -> str:
     start = text.index(heading)
-    nxt = re.search(r"(?m)^## ", text[start + len(heading):])
-    return text[start:start + len(heading) + nxt.start()] if nxt else text[start:]
+    nxt = re.search(r"(?m)^## ", text[start + len(heading) :])
+    return text[start : start + len(heading) + nxt.start()] if nxt else text[start:]
 
 
 def _table_settings(text: str) -> set[str]:
@@ -38,7 +41,9 @@ class TestInstallPath(unittest.TestCase):
 
     def test_readme_installs_through_the_plugin_manager(self):
         install = _section(README, "## Install")
-        self.assertIn("hermes plugins install xl3v3r/hermes-oracle-memory --yes-deps", install)
+        self.assertIn(
+            "hermes plugins install xl3v3r/hermes-oracle-memory --yes-deps", install
+        )
         self.assertIn("hermes plugins enable oracle", install)
         self.assertRegex(install, r"(?i)restart")
         for block in _code_blocks(README):
@@ -46,7 +51,9 @@ class TestInstallPath(unittest.TestCase):
 
     def test_install_guide_installs_through_the_plugin_manager(self):
         step = _section(INSTALL, "## Step 1")
-        self.assertIn("hermes plugins install xl3v3r/hermes-oracle-memory --yes-deps", step)
+        self.assertIn(
+            "hermes plugins install xl3v3r/hermes-oracle-memory --yes-deps", step
+        )
         self.assertIn("hermes plugins enable oracle", step)
         for block in _code_blocks(step):
             self.assertNotIn("pip install", block)
@@ -82,7 +89,10 @@ class TestReadmeCorrections(unittest.TestCase):
         self.assertEqual(sorted(read - _table_settings(README)), [])
 
     def test_the_table_lists_no_setting_the_provider_does_not_read(self):
-        scripts = "".join(p.read_text(encoding="utf-8") for p in sorted((REPO / "scripts").glob("*.py")))
+        scripts = "".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((REPO / "scripts").glob("*.py"))
+        )
         for name in sorted(_table_settings(README)):
             self.assertRegex(SOURCE + scripts, rf"""["']{name}["']""", name)
 
@@ -104,7 +114,11 @@ class TestReadmeCorrections(unittest.TestCase):
 
     def test_no_notice_block(self):
         manifest = (REPO / "plugin.yaml").read_text(encoding="utf-8")
-        for name, text in (("README.md", README), ("INSTALL.md", INSTALL), ("plugin.yaml", manifest)):
+        for name, text in (
+            ("README.md", README),
+            ("INSTALL.md", INSTALL),
+            ("plugin.yaml", manifest),
+        ):
             self.assertNotRegex(text, r"(?i)criticality notice", name)
 
     def test_license_badge_uses_the_spdx_identifier(self):
@@ -119,21 +133,30 @@ class TestReadmeCorrections(unittest.TestCase):
                 if not line.startswith("1. "):
                     continue
                 second = False
-                for nxt in lines[i + 1:]:
+                for nxt in lines[i + 1 :]:
                     if nxt.startswith("2. "):
                         second = True
                         break
                     if nxt and not nxt[0].isspace():
                         break  # a new paragraph or heading: the list is over
-                self.assertTrue(second, f"{name}: one-item numbered list: {line[:80]!r}")
+                self.assertTrue(
+                    second, f"{name}: one-item numbered list: {line[:80]!r}"
+                )
 
 
 class TestInstallCorrections(unittest.TestCase):
     """#33: INSTALL.md described code that does not exist."""
 
     def test_no_feature_the_code_does_not_have(self):
-        for stale in ("_embed_many", "GenAI", "Instance Principal", "signer", "fallback embedding",
-                      "thin/thick", "fallback routing"):
+        for stale in (
+            "_embed_many",
+            "GenAI",
+            "Instance Principal",
+            "signer",
+            "fallback embedding",
+            "thin/thick",
+            "fallback routing",
+        ):
             self.assertNotIn(stale.lower(), INSTALL.lower(), stale)
 
     def test_embeddings_are_described_as_in_database_only(self):

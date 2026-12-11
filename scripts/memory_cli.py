@@ -13,6 +13,7 @@ come from the environment, or from --env-file.
 The reply is the tool's JSON on stdout. Exit 0 on success, 1 when the reply is
 a tool error, 2 on bad usage.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -73,7 +74,9 @@ def run(args: argparse.Namespace) -> int:
             out = provider.handle_tool_call("oracle_search", payload)
         elif args.command == "get":
             if args.delete:
-                out = provider.handle_tool_call("oracle_delete", {"memory_id": args.memory_id})
+                out = provider.handle_tool_call(
+                    "oracle_delete", {"memory_id": args.memory_id}
+                )
             else:
                 payload = {}
                 if args.memory_id:
@@ -101,9 +104,14 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Add, search, get and delete Oracle memory rows from a shell."
     )
-    p.add_argument("--env-file", default=None,
-                   help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)")
-    p.add_argument("--table", default=None, help="memory table name (default: HERMES_ORACLE_TABLE)")
+    p.add_argument(
+        "--env-file",
+        default=None,
+        help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)",
+    )
+    p.add_argument(
+        "--table", default=None, help="memory table name (default: HERMES_ORACLE_TABLE)"
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     add_p = sub.add_parser("add", help="store a fact")
@@ -114,14 +122,20 @@ def main() -> None:
 
     search_p = sub.add_parser("search", help="hybrid / vector / text search")
     search_p.add_argument("query", help="what to search for")
-    search_p.add_argument("--top-k", type=int, default=None, help="max results (default 8)")
-    search_p.add_argument("--mode", default=None, help="hybrid, vector or text (default hybrid)")
+    search_p.add_argument(
+        "--top-k", type=int, default=None, help="max results (default 8)"
+    )
+    search_p.add_argument(
+        "--mode", default=None, help="hybrid, vector or text (default hybrid)"
+    )
 
     get_p = sub.add_parser("get", help="read rows by id and/or tags")
     get_p.add_argument("--memory-id", default=None, help="exact id")
     get_p.add_argument("--tags", default=None, help="comma-separated tags")
     get_p.add_argument("--limit", type=int, default=None, help="max rows (default 10)")
-    get_p.add_argument("--delete", action="store_true", help="delete the --memory-id row instead")
+    get_p.add_argument(
+        "--delete", action="store_true", help="delete the --memory-id row instead"
+    )
 
     args = p.parse_args()
     sys.exit(run(args))

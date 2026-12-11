@@ -47,7 +47,7 @@ if root_dir not in sys.path:
 import tests.conftest  # noqa: F401
 from tests.conftest import assert_no_secrets
 import __init__ as oracle_plugin
-from tests.test_write_backlog import _Home, _db_provider, _messages, _rows, SECRETS
+from tests.test_write_backlog import _Home, _messages, _rows, SECRETS
 
 # Text that must never reach a loss line: the report names identifiers only.
 CONTENT_MARK = "the deploy window is Tuesday and nobody may read it here"
@@ -59,23 +59,38 @@ def _queue(p, memory_id, kind, *, role=None, metadata=None):
     exists, so shutdown finds it left over."""
     with patch.object(p, "_ensure_write_worker"):
         p._queue_background_insert(
-            memory_id=memory_id, session_id="sess-1", role=role or kind,
-            content=CONTENT_MARK, target="memory",
-            metadata={"kind": kind} if metadata is None else metadata, embed=False,
+            memory_id=memory_id,
+            session_id="sess-1",
+            role=role or kind,
+            content=CONTENT_MARK,
+            target="memory",
+            metadata={"kind": kind} if metadata is None else metadata,
+            embed=False,
         )
 
 
 def _mirror_unit():
     return {
-        "action": "add", "target": "memory", "session_id": "sess-1", "host": "h",
-        "insert": {"memory_id": "md_00000000000000aa", "session_id": "sess-1", "role": "fact",
-                   "content": CONTENT_MARK, "target": "memory", "metadata": {"kind": "builtin"}},
+        "action": "add",
+        "target": "memory",
+        "session_id": "sess-1",
+        "host": "h",
+        "insert": {
+            "memory_id": "md_00000000000000aa",
+            "session_id": "sess-1",
+            "role": "fact",
+            "content": CONTENT_MARK,
+            "target": "memory",
+            "metadata": {"kind": "builtin"},
+        },
         "delete": None,
     }
 
 
 def _dropped_lines(cm):
-    return [m for m in _messages(cm) if m.startswith("oracle background insert dropped:")]
+    return [
+        m for m in _messages(cm) if m.startswith("oracle background insert dropped:")
+    ]
 
 
 def _memory_id(line):
@@ -103,8 +118,10 @@ class TestLeftoverRowsAreKeptAndReplayed(_Home):
             _queue(p, f"{kind}_{i}", kind)
         self.assertEqual(p._write_queue.qsize(), len(kinds))
         self.assertIsNone(p._write_worker)
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         dropped = _dropped_lines(cm)
         self.assertEqual(len(dropped), len(kinds), _messages(cm))
@@ -132,7 +149,9 @@ class TestLeftoverRowsAreKeptAndReplayed(_Home):
         q = self.db_provider()
         q._backlog_pending = True
         q._replay_backlog()
-        self.assertEqual(sorted(q._pool.inserts), sorted(f"{k}_{i}" for i, k in enumerate(kinds)))
+        self.assertEqual(
+            sorted(q._pool.inserts), sorted(f"{k}_{i}" for i, k in enumerate(kinds))
+        )
         self.assertEqual(_stored(self.home), [])
         self.assertEqual(q.health()["write_backlog"]["written_again"], len(kinds))
 
@@ -145,10 +164,14 @@ class TestMirrorUnitsAreNotKept(_Home):
         with patch.object(p, "_ensure_write_worker"):
             p._queue_memory_mirror(_mirror_unit())
         self.assertEqual(p._write_queue.qsize(), 1)
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
-        mirror_lines = [m for m in _messages(cm) if m.startswith("oracle memory mirror dropped:")]
+        mirror_lines = [
+            m for m in _messages(cm) if m.startswith("oracle memory mirror dropped:")
+        ]
         self.assertEqual(len(mirror_lines), 1, _messages(cm))
         self.assertIn("kind=builtin", mirror_lines[0])
         self.assertIn("action=add", mirror_lines[0])
@@ -159,7 +182,9 @@ class TestMirrorUnitsAreNotKept(_Home):
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 1)
         self.assertEqual(h["write_failures"], 0)
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 0))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 0)
+        )
 
 
 class TestStoreUnavailableOrBusyFallsBack(_Home):
@@ -171,8 +196,10 @@ class TestStoreUnavailableOrBusyFallsBack(_Home):
         p._scope_bound = False  # no memory scope: the store cannot take the row
         _queue(p, "turn_x", "turn")
         started = time.monotonic()
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         elapsed = time.monotonic() - started
         dropped = _dropped_lines(cm)
@@ -182,17 +209,26 @@ class TestStoreUnavailableOrBusyFallsBack(_Home):
         self.assertFalse(self.store_file().exists())  # nothing was kept
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 1)
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 1))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 1)
+        )
 
     @unittest.skipUnless(os.name == "posix", "needs a file lock SQLite honours")
     def test_backlog_busy_falls_back_to_kept_no(self):
         # Seed the store file through the normal drop path of another provider.
         creator = self.provider(pool=False)
-        with patch.object(creator, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(creator, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             creator._queue_background_insert(
-                memory_id="turn_seed", session_id="sess-1", role="turn", content=CONTENT_MARK,
-                target="memory", metadata={"kind": "turn"}, embed=False,
+                memory_id="turn_seed",
+                session_id="sess-1",
+                role="turn",
+                content=CONTENT_MARK,
+                target="memory",
+                metadata={"kind": "turn"},
+                embed=False,
             )
         p = self.provider()
         _queue(p, "turn_busy", "turn")
@@ -204,8 +240,10 @@ class TestStoreUnavailableOrBusyFallsBack(_Home):
         try:
             with patch.object(oracle_plugin, "_BACKLOG_BUSY_TIMEOUT_SECS", 0.05):
                 started = time.monotonic()
-                with patch.object(p, "_ensure_write_worker"), \
-                        self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                with (
+                    patch.object(p, "_ensure_write_worker"),
+                    self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+                ):
                     p.shutdown()
                 elapsed = time.monotonic() - started
         finally:
@@ -216,7 +254,9 @@ class TestStoreUnavailableOrBusyFallsBack(_Home):
         self.assertLess(elapsed, 5.0)  # within the budget, did not hang
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 1)
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 1))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 1)
+        )
         # Only the seed row is in the store; the busy row was not added.
         self.assertEqual([r["memory_id"] for r in _stored(self.home)], ["turn_seed"])
 
@@ -226,7 +266,9 @@ class TestBudgetRunningOutPartWay(_Home):
     fall back to the report. A fake clock advances once per stored row, so the
     split is deterministic and not timing-fragile."""
 
-    def test_budget_running_out_part_way_keeps_the_rows_reached_and_reports_the_rest(self):
+    def test_budget_running_out_part_way_keeps_the_rows_reached_and_reports_the_rest(
+        self,
+    ):
         p = self.provider()
         n = 4
         for i in range(n):
@@ -240,24 +282,28 @@ class TestBudgetRunningOutPartWay(_Home):
             clock["t"] += step
             return kept
 
-        with patch.object(oracle_plugin.time, "monotonic", lambda: clock["t"]), \
-                patch.object(oracle_plugin._WriteBacklog, "keep", advancing_keep), \
-                patch.object(oracle_plugin, "_SHUTDOWN_KEEP_BUDGET_SECS", budget), \
-                patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(oracle_plugin.time, "monotonic", lambda: clock["t"]),
+            patch.object(oracle_plugin._WriteBacklog, "keep", advancing_keep),
+            patch.object(oracle_plugin, "_SHUTDOWN_KEEP_BUDGET_SECS", budget),
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         dropped = _dropped_lines(cm)
         self.assertEqual(len(dropped), n, _messages(cm))
         kept_ids = {_memory_id(m) for m in dropped if m.endswith(" kept=yes")}
         skipped_ids = {_memory_id(m) for m in dropped if m.endswith(" kept=no")}
-        self.assertEqual(len(kept_ids), 2, dropped)   # the rows the budget reached
+        self.assertEqual(len(kept_ids), 2, dropped)  # the rows the budget reached
         self.assertEqual(len(skipped_ids), 2, dropped)  # the rows it did not reach
         self.assertEqual(kept_ids | skipped_ids, {f"turn_{i}" for i in range(n)})
         # Only the reached rows are in the store; the rest were not kept.
         self.assertEqual({r["memory_id"] for r in _stored(self.home)}, kept_ids)
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], n)  # all counted, as today
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (2, 0))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (2, 0)
+        )
 
 
 class TestKeptLiteralAndKindFallback(_Home):
@@ -268,17 +314,21 @@ class TestKeptLiteralAndKindFallback(_Home):
         # kept=yes: a leftover row the store took.
         p = self.provider()
         _queue(p, "turn_yes", "turn")
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         yes = _dropped_lines(cm)[0]
         self.assertTrue(yes.endswith(" kept=yes"), yes)
         # kept=no: a leftover row the budget did not reach (no keep attempted).
         q = self.provider()
         _queue(q, "turn_no", "turn")
-        with patch.object(q, "_ensure_write_worker"), \
-                patch.object(oracle_plugin, "_SHUTDOWN_KEEP_BUDGET_SECS", 0.0), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm2:
+        with (
+            patch.object(q, "_ensure_write_worker"),
+            patch.object(oracle_plugin, "_SHUTDOWN_KEEP_BUDGET_SECS", 0.0),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm2,
+        ):
             q.shutdown()
         no = _dropped_lines(cm2)[0]
         self.assertTrue(no.endswith(" kept=no"), no)
@@ -287,8 +337,10 @@ class TestKeptLiteralAndKindFallback(_Home):
         p = self.provider()
         # A row whose metadata carries no "kind": the line names its role.
         _queue(p, "turn_nokind", "turn", role="session_note", metadata={})
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         line = _dropped_lines(cm)[0]
         self.assertIn("kind=session_note", line)
@@ -308,14 +360,18 @@ class TestCountersAndLossSummary(_Home):
         p = self.provider()
         for i in range(2):
             _queue(p, f"turn_{i}", "turn")
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 2)
         self.assertEqual(h["write_failures"], 0)
         self.assertEqual(h["write_backlog"]["kept"], 2)
-        summary = [m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")]
+        summary = [
+            m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")
+        ]
         self.assertEqual(len(summary), 1, _messages(cm))
         self.assertIn("kept_for_retry=2", summary[0])
         self.assertIn("write_failures=0", summary[0])
@@ -332,23 +388,45 @@ class TestAKeepThatRaisesDoesNotStopShutdown(_Home):
     def test_a_keep_that_raises_leaves_kept_no_and_shutdown_finishes(self):
         p = self.provider()
         _queue(p, "turn_boom", "turn")
-        with patch.object(p, "_ensure_write_worker"), \
-                patch.object(p, "_keep_row", side_effect=RuntimeError("the store blew up")), \
-                self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            patch.object(p, "_keep_row", side_effect=RuntimeError("the store blew up")),
+            self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm,
+        ):
             p.shutdown()
         dropped = _dropped_lines(cm)
         self.assertEqual(len(dropped), 1, _messages(cm))
         self.assertTrue(dropped[0].endswith(" kept=no"), dropped[0])
         for m in _messages(cm):
             self.assertNotIn(CONTENT_MARK, m)
-            self.assertNotIn("the store blew up", m)  # the error text is not in the report
+            self.assertNotIn(
+                "the store blew up", m
+            )  # the error text is not in the report
         # The failure is stated once, at DEBUG, without the row.
         self.assertEqual(
-            len([m for m in _messages(cm) if m.startswith("oracle write backlog: keeping a leftover row failed")]),
-            1, _messages(cm),
+            len(
+                [
+                    m
+                    for m in _messages(cm)
+                    if m.startswith(
+                        "oracle write backlog: keeping a leftover row failed"
+                    )
+                ]
+            ),
+            1,
+            _messages(cm),
         )
         # Shutdown went on to its later steps: the loss summary ran, the pool closed.
-        self.assertEqual(len([m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")]), 1)
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in _messages(cm)
+                    if m.startswith("oracle write loss at shutdown:")
+                ]
+            ),
+            1,
+        )
         self.assertIsNone(p._pool)
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 1)  # counted as today
@@ -358,9 +436,11 @@ class TestAKeepThatRaisesDoesNotStopShutdown(_Home):
         # Exception, not BaseException: an interrupt still ends the process.
         p = self.provider()
         _queue(p, "turn_interrupt", "turn")
-        with patch.object(p, "_ensure_write_worker"), \
-                patch.object(p, "_keep_row", side_effect=KeyboardInterrupt), \
-                self.assertRaises(KeyboardInterrupt):
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            patch.object(p, "_keep_row", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
             p.shutdown()
 
 
@@ -375,8 +455,11 @@ class TestRefusedAndNoMemoryProvidersKeepNothing(_Home):
         no memory."""
         p = self.provider()
         _queue(p, "turn_before_the_refusal", "turn")
-        refusal = ("No memory scope could be bound for this session."
-                   if scope else "Sessions of this platform have no memory.")
+        refusal = (
+            "No memory scope could be bound for this session."
+            if scope
+            else "Sessions of this platform have no memory."
+        )
         if not scope:
             p._no_memory = refusal
         p._refuse_no_memory(refusal, own=False, invalid=False, scope=scope)
@@ -384,8 +467,10 @@ class TestRefusedAndNoMemoryProvidersKeepNothing(_Home):
 
     def _shutdown(self, p):
         self.assertEqual(p._write_queue.qsize(), 1)
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="DEBUG") as cm,
+        ):
             p.shutdown()
         return cm
 
@@ -396,7 +481,14 @@ class TestRefusedAndNoMemoryProvidersKeepNothing(_Home):
         self.assertEqual(h["write_drops"], {"background": 0, "lifecycle": 0})
         self.assertEqual(h["write_failures"], 0)
         self.assertEqual(h["write_backlog"]["kept"], 0)
-        self.assertEqual([m for m in _messages(cm) if m.startswith("oracle write loss at shutdown:")], [])
+        self.assertEqual(
+            [
+                m
+                for m in _messages(cm)
+                if m.startswith("oracle write loss at shutdown:")
+            ],
+            [],
+        )
         for m in _messages(cm):
             self.assertNotIn(CONTENT_MARK, m)
 
@@ -428,8 +520,10 @@ class TestTheReplayMarkerIsNotARow(_Home):
         p._write_queue.put({"replay": True})
         _queue(p, "turn_after_the_marker", "turn")
         self.assertEqual(p._write_queue.qsize(), 2)
-        with patch.object(p, "_ensure_write_worker"), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(p, "_ensure_write_worker"),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             p.shutdown()
         dropped = _dropped_lines(cm)
         self.assertEqual(len(dropped), 1, _messages(cm))  # the marker made no line
@@ -437,10 +531,14 @@ class TestTheReplayMarkerIsNotARow(_Home):
         self.assertTrue(dropped[0].endswith(" kept=yes"), dropped[0])
         self.assertNotIn("kind=?", " ".join(_messages(cm)))
         # Only the row is in the store, and only the row was counted.
-        self.assertEqual([r["memory_id"] for r in _stored(self.home)], ["turn_after_the_marker"])
+        self.assertEqual(
+            [r["memory_id"] for r in _stored(self.home)], ["turn_after_the_marker"]
+        )
         h = p.health()
         self.assertEqual(h["write_drops"]["background"], 1)
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (1, 0))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (1, 0)
+        )
 
     def test_a_marker_alone_leaves_shutdown_with_nothing_to_report(self):
         p = self.provider()
@@ -451,7 +549,9 @@ class TestTheReplayMarkerIsNotARow(_Home):
         self.assertFalse(self.store_file().exists())
         h = p.health()
         self.assertEqual(h["write_drops"], {"background": 0, "lifecycle": 0})
-        self.assertEqual((h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 0))
+        self.assertEqual(
+            (h["write_backlog"]["kept"], h["write_backlog"]["not_kept"]), (0, 0)
+        )
 
 
 class TestReadme(unittest.TestCase):
@@ -461,11 +561,12 @@ class TestReadme(unittest.TestCase):
     def setUpClass(cls):
         cls.readme = (Path(root_dir) / "README.md").read_text(encoding="utf-8")
         start = cls.readme.index("#### Rows kept to be written again")
-        cls.section = cls.readme[start:cls.readme.index("\n### ", start)]
+        cls.section = cls.readme[start : cls.readme.index("\n### ", start)]
         cls.failures = cls.readme.split("### Write failures\n", 1)[1].split("\n#", 1)[0]
         cls.intro = cls.section.split("\n- ", 1)[0]
         cls.not_kept = cls.section.split("- **What is not kept**", 1)[1].split(
-            "- **When rows are written again", 1)[0]
+            "- **When rows are written again", 1
+        )[0]
 
     def test_the_third_cause_is_named_where_the_kept_rows_are_introduced(self):
         self.assertIn("still queued when the provider stopped", self.intro)
@@ -504,7 +605,11 @@ class TestReadme(unittest.TestCase):
         )
 
     def test_the_dropped_line_in_the_table_names_the_shutdown_cause(self):
-        rows = [r for r in self.failures.splitlines() if r.startswith("| `oracle background insert dropped:`")]
+        rows = [
+            r
+            for r in self.failures.splitlines()
+            if r.startswith("| `oracle background insert dropped:`")
+        ]
         self.assertEqual(len(rows), 1, rows)
         self.assertIn("writer never started", rows[0])
 

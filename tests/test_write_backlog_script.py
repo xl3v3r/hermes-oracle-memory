@@ -45,14 +45,36 @@ class _Case(unittest.TestCase):
         self.store = self.plugin._WriteBacklog(self.plugin._backlog_file(self.home))
         self._started = []
 
-    def keep(self, memory_id, *, scope=None, kind="turn", code="DPY-4005", kept_at=None, session="sess-7"):
+    def keep(
+        self,
+        memory_id,
+        *,
+        scope=None,
+        kind="turn",
+        code="DPY-4005",
+        kept_at=None,
+        session="sess-7",
+    ):
         now = time.time() if kept_at is None else kept_at
-        self.store.keep({
-            "memory_id": memory_id, "kind": kind, "session_id": session, "agent_id": "agent-a", "role": "turn",
-            "target": "memory", "metadata": json.dumps({"kind": kind, "private": "Marlow"}), "content": SECRET,
-            "scope_id": scope, "embed": False, "captured_at": now, "kept_at": now, "reason": "failed",
-            "error_code": code, "error_line": f"{code}: the vault host dbhost.example.invalid timed out",
-        })
+        self.store.keep(
+            {
+                "memory_id": memory_id,
+                "kind": kind,
+                "session_id": session,
+                "agent_id": "agent-a",
+                "role": "turn",
+                "target": "memory",
+                "metadata": json.dumps({"kind": kind, "private": "Marlow"}),
+                "content": SECRET,
+                "scope_id": scope,
+                "embed": False,
+                "captured_at": now,
+                "kept_at": now,
+                "reason": "failed",
+                "error_code": code,
+                "error_line": f"{code}: the vault host dbhost.example.invalid timed out",
+            }
+        )
 
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -66,9 +88,14 @@ class _Case(unittest.TestCase):
     def fake_provider(self, db, *, scope=None):
         """What _start_provider returns, with a recording pool in place of a
         database: bound to the profile home and woken as initialize() does."""
+
         def start(plugin, home):
             p = plugin.OracleMemoryProvider()
-            p._hermes_home, p._session_id, p._agent_id = Path(home), cli.SESSION, "hermes"
+            p._hermes_home, p._session_id, p._agent_id = (
+                Path(home),
+                cli.SESSION,
+                "hermes",
+            )
             p._scope_id, p._scope_bound, p._initialized = scope, True, True
             p._pool = db
             self._started.append(p)
@@ -83,7 +110,9 @@ class TestList(_Case):
         rc, out, _ = self.run_cli("list")
         self.assertEqual(rc, 0)
         self.assertIn("No store file", out)
-        self.assertFalse(self.plugin._backlog_file(self.home).parent.exists())  # looking creates nothing
+        self.assertFalse(
+            self.plugin._backlog_file(self.home).parent.exists()
+        )  # looking creates nothing
 
     def test_counts_by_kind_scope_age_and_error_and_never_content(self):
         now = time.time()
@@ -91,7 +120,9 @@ class TestList(_Case):
         self.keep("sess_2", kind="session_end", code="ORA-12899", kept_at=now - 60)
         self.keep("turn_3", scope=SCOPE_USER, kept_at=now - 30)
         conn = sqlite3.connect(str(self.store.path))
-        conn.execute("UPDATE backlog SET parked = 1, replay_error = 'ORA-01400', failures = 3 WHERE memory_id = 'sess_2'")
+        conn.execute(
+            "UPDATE backlog SET parked = 1, replay_error = 'ORA-01400', failures = 3 WHERE memory_id = 'sess_2'"
+        )
         conn.commit()
         conn.close()
         rc, out, err = self.run_cli("list")
@@ -101,22 +132,43 @@ class TestList(_Case):
         self.assertIn("By scope: without a scope=2, with a scope=1", out)
         self.assertIn("By error: DPY-4005=2, ORA-01400=1", out)
         self.assertIn("(3h2m ago)", out)
-        lines = [line.strip() for line in out.splitlines() if line.startswith("  kind=")]
+        lines = [
+            line.strip() for line in out.splitlines() if line.startswith("  kind=")
+        ]
         self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[0].startswith("kind=turn memory_id=turn_1 session=sess-7 scope=no kept="), lines[0])
-        self.assertTrue(lines[0].endswith(" age=3h2m error=DPY-4005 attempts=0 parked=no"), lines[0])
-        self.assertTrue(lines[1].endswith(" error=ORA-01400 attempts=0 parked=yes"), lines[1])
+        self.assertTrue(
+            lines[0].startswith(
+                "kind=turn memory_id=turn_1 session=sess-7 scope=no kept="
+            ),
+            lines[0],
+        )
+        self.assertTrue(
+            lines[0].endswith(" age=3h2m error=DPY-4005 attempts=0 parked=no"), lines[0]
+        )
+        self.assertTrue(
+            lines[1].endswith(" error=ORA-01400 attempts=0 parked=yes"), lines[1]
+        )
         self.assertIn(" scope=yes ", lines[2])
-        assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "4242", "dbhost", "example.invalid", "private"))
+        assert_no_secrets(
+            self,
+            out,
+            (*SECRETS, SCOPE_USER, "4242", "dbhost", "example.invalid", "private"),
+        )
 
     def test_json_has_the_same_and_no_content(self):
         self.keep("turn_1", scope=SCOPE_USER)
         rc, out, _ = self.run_cli("list", "--json")
         self.assertEqual(rc, 0)
         report = json.loads(out)
-        self.assertEqual((report["rows"], report["waiting"], report["by_scope"]["with a scope"]), (1, 1, 1))
+        self.assertEqual(
+            (report["rows"], report["waiting"], report["by_scope"]["with a scope"]),
+            (1, 1, 1),
+        )
         self.assertEqual(report["entries"][0]["memory_id"], "turn_1")
-        self.assertFalse({"content", "metadata", "scope_id", "error_line"} & set(report["entries"][0]))
+        self.assertFalse(
+            {"content", "metadata", "scope_id", "error_line"}
+            & set(report["entries"][0])
+        )
         assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "dbhost"))
 
     def test_json_passes_when_the_clock_prints_the_digits_of_a_secret(self):
@@ -128,10 +180,16 @@ class TestList(_Case):
             self.keep("turn_1", scope=SCOPE_USER)
             rc, out, _ = self.run_cli("list", "--json")
         self.assertEqual(rc, 0)
-        self.assertIn(f'"kept_at": {CLOCK_WITH_SECRET_DIGITS}', out)  # the digits are really there
+        self.assertIn(
+            f'"kept_at": {CLOCK_WITH_SECRET_DIGITS}', out
+        )  # the digits are really there
         self.assertIn("4471", out)
         assert_no_secrets(self, out, (*SECRETS, SCOPE_USER, "dbhost"))
-        for leak in (f'"content": "{SECRET}"', '"scope_id": "u:telegram:4242"', '"code": 4471'):
+        for leak in (
+            f'"content": "{SECRET}"',
+            '"scope_id": "u:telegram:4242"',
+            '"code": 4471',
+        ):
             with self.assertRaises(self.failureException):
                 assert_no_secrets(self, out + leak, (*SECRETS, SCOPE_USER, "4242"))
 
@@ -181,9 +239,16 @@ class TestReplay(_Case):
             rc, out, err = self.run_cli("replay", "--apply")
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(db.inserts, ["turn_1"])
-        self.assertIn("Written again: 1; found already stored: 1; still waiting (scoping off): 0; parked: 0.", out)
-        self.assertEqual(self.ids(), ["turn_2"])  # a user's row: not this shell's to write
-        self.assertTrue(self._started[0]._write_stop.is_set())  # the provider was shut down
+        self.assertIn(
+            "Written again: 1; found already stored: 1; still waiting (scoping off): 0; parked: 0.",
+            out,
+        )
+        self.assertEqual(
+            self.ids(), ["turn_2"]
+        )  # a user's row: not this shell's to write
+        self.assertTrue(
+            self._started[0]._write_stop.is_set()
+        )  # the provider was shut down
         assert_no_secrets(self, out, (*SECRETS, SCOPE_USER))
 
     def test_the_scope_of_the_shell_is_derived_as_the_provider_derives_it(self):
@@ -219,7 +284,9 @@ class TestReplay(_Case):
         with patch.object(cli, "_start_provider", start):
             rc, out, err = self.run_cli("replay", "--apply")
         self.assertEqual(rc, 1)
-        self.assertIn("No database connection: OCI_DB_PASSWORD or OCI_DB_DSN missing", err)
+        self.assertIn(
+            "No database connection: OCI_DB_PASSWORD or OCI_DB_DSN missing", err
+        )
         self.assertEqual(self.ids(), ["turn_1"])
 
     def test_start_provider_initializes_a_shell_session_of_the_profile(self):
@@ -231,7 +298,10 @@ class TestReplay(_Case):
 
         plugin = type("P", (), {"OracleMemoryProvider": Provider})
         cli._start_provider(plugin, self.home)
-        self.assertEqual(calls, [("write-backlog", {"hermes_home": str(self.home), "platform": "cli"})])
+        self.assertEqual(
+            calls,
+            [("write-backlog", {"hermes_home": str(self.home), "platform": "cli"})],
+        )
 
 
 class TestClear(_Case):
@@ -247,7 +317,10 @@ class TestClear(_Case):
         self.keep("turn_2", scope=SCOPE_USER)
         rc, out, _ = self.run_cli("clear", "--apply")
         self.assertEqual(rc, 0)
-        self.assertIn("Deleted 2 row(s) from the store. They were not written to the database.", out)
+        self.assertIn(
+            "Deleted 2 row(s) from the store. They were not written to the database.",
+            out,
+        )
         self.assertEqual(self.ids(), [])
         self.assertNotIn(SECRET.encode(), self.store.path.read_bytes())
 

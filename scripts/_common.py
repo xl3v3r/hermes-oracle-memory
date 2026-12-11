@@ -34,7 +34,7 @@ def load_env(env_file: str | os.PathLike[str] | None) -> None:
     for line in Path(env_file).expanduser().read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line.startswith("export "):
-            line = line[len("export "):].strip()
+            line = line[len("export ") :].strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
@@ -65,7 +65,9 @@ def wallet_dir(home: str | os.PathLike[str] | None = None) -> str:
     base = Path(home) if home else hermes_home()
     for candidate in (Path.home() / ".oci" / "wallet", base / "oracle_wallet"):
         try:
-            if (candidate / "cwallet.sso").exists() or (candidate / "tnsnames.ora").exists():
+            if (candidate / "cwallet.sso").exists() or (
+                candidate / "tnsnames.ora"
+            ).exists():
                 return str(candidate)
         except OSError:
             continue
@@ -76,9 +78,15 @@ def connect_kwargs() -> dict[str, Any]:
     """Arguments for oracledb.connect() / create_pool() from OCI_DB_USER,
     OCI_DB_PASSWORD, OCI_DB_DSN and the wallet settings. Raises RuntimeError
     naming the settings that are missing."""
-    missing = [k for k in ("OCI_DB_USER", "OCI_DB_PASSWORD", "OCI_DB_DSN") if not os.environ.get(k)]
+    missing = [
+        k
+        for k in ("OCI_DB_USER", "OCI_DB_PASSWORD", "OCI_DB_DSN")
+        if not os.environ.get(k)
+    ]
     if missing:
-        raise RuntimeError(f"Missing {' / '.join(missing)}: export them or pass --env-file")
+        raise RuntimeError(
+            f"Missing {' / '.join(missing)}: export them or pass --env-file"
+        )
     kwargs: dict[str, Any] = {
         "user": os.environ["OCI_DB_USER"],
         "password": os.environ["OCI_DB_PASSWORD"],
@@ -131,10 +139,18 @@ def install_host_shims() -> None:
         setattr(mp_mod, "RecallStatus", RecallStatus)
         setattr(mp_mod, "is_trivial_prompt", lambda prompt: False)
         sec_mod = types.ModuleType("agent.secret_scope")
-        setattr(sec_mod, "get_secret", lambda k, default=None: os.environ.get(k, default))
+        setattr(
+            sec_mod, "get_secret", lambda k, default=None: os.environ.get(k, default)
+        )
         setattr(agent_mod, "memory_provider", mp_mod)
         setattr(agent_mod, "secret_scope", sec_mod)
-        sys.modules.update({"agent": agent_mod, "agent.memory_provider": mp_mod, "agent.secret_scope": sec_mod})
+        sys.modules.update(
+            {
+                "agent": agent_mod,
+                "agent.memory_provider": mp_mod,
+                "agent.secret_scope": sec_mod,
+            }
+        )
     try:
         import tools.registry  # noqa: F401
     except ImportError:
@@ -142,7 +158,9 @@ def install_host_shims() -> None:
 
         tools_mod = types.ModuleType("tools")
         reg_mod = types.ModuleType("tools.registry")
-        setattr(reg_mod, "tool_error", lambda msg, *a, **k: json.dumps({"error": str(msg)}))
+        setattr(
+            reg_mod, "tool_error", lambda msg, *a, **k: json.dumps({"error": str(msg)})
+        )
         setattr(tools_mod, "registry", reg_mod)
         sys.modules.update({"tools": tools_mod, "tools.registry": reg_mod})
 
@@ -153,7 +171,9 @@ def load_plugin() -> Any:
     if cached is not None:
         return cached
     install_host_shims()
-    spec = importlib.util.spec_from_file_location(_PLUGIN_MODULE, PLUGIN_ROOT / "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        _PLUGIN_MODULE, PLUGIN_ROOT / "__init__.py"
+    )
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load the plugin from {PLUGIN_ROOT}")
     module = importlib.util.module_from_spec(spec)

@@ -26,7 +26,9 @@ DIMENSIONS = 768
 INPUT_NAME = "input"
 OUTPUT_NAME = "embedding"
 # The metadata DBMS_VECTOR.LOAD_ONNX_MODEL needs for this model.
-LOAD_METADATA = '{"function":"embedding","embeddingOutput":"embedding","input":{"input":["DATA"]}}'
+LOAD_METADATA = (
+    '{"function":"embedding","embeddingOutput":"embedding","input":{"input":["DATA"]}}'
+)
 
 _WORDS = (
     "verification memory provider stores recalls sentence batch first second named row updated "
@@ -48,12 +50,23 @@ def build_model() -> bytes:
     from onnx import TensorProto, checker, helper
 
     nodes = [
-        helper.make_node("StringNormalizer", [INPUT_NAME], ["lower"], case_change_action="LOWER"),
-        helper.make_node("StringSplit", ["lower"], ["tokens", "token_counts"], delimiter=" "),
         helper.make_node(
-            "TfIdfVectorizer", ["tokens"], ["counts"], mode="TF",
-            min_gram_length=1, max_gram_length=1, max_skip_count=0,
-            ngram_counts=[0], ngram_indexes=list(range(DIMENSIONS)), pool_strings=vocabulary(),
+            "StringNormalizer", [INPUT_NAME], ["lower"], case_change_action="LOWER"
+        ),
+        helper.make_node(
+            "StringSplit", ["lower"], ["tokens", "token_counts"], delimiter=" "
+        ),
+        helper.make_node(
+            "TfIdfVectorizer",
+            ["tokens"],
+            ["counts"],
+            mode="TF",
+            min_gram_length=1,
+            max_gram_length=1,
+            max_skip_count=0,
+            ngram_counts=[0],
+            ngram_indexes=list(range(DIMENSIONS)),
+            pool_strings=vocabulary(),
         ),
         # The bias keeps a text with no vocabulary word away from the zero vector.
         helper.make_node("Add", ["counts", "bias"], ["biased"]),
@@ -63,11 +76,21 @@ def build_model() -> bytes:
         nodes,
         "hermes_oracle_memory_smoke_embedding",
         [helper.make_tensor_value_info(INPUT_NAME, TensorProto.STRING, ["batch"])],
-        [helper.make_tensor_value_info(OUTPUT_NAME, TensorProto.FLOAT, ["batch", DIMENSIONS])],
-        initializer=[helper.make_tensor("bias", TensorProto.FLOAT, [DIMENSIONS], [0.01] * DIMENSIONS)],
+        [
+            helper.make_tensor_value_info(
+                OUTPUT_NAME, TensorProto.FLOAT, ["batch", DIMENSIONS]
+            )
+        ],
+        initializer=[
+            helper.make_tensor(
+                "bias", TensorProto.FLOAT, [DIMENSIONS], [0.01] * DIMENSIONS
+            )
+        ],
     )
     model = helper.make_model(
-        graph, opset_imports=[helper.make_opsetid("", 20)], producer_name="hermes-oracle-memory-tests"
+        graph,
+        opset_imports=[helper.make_opsetid("", 20)],
+        producer_name="hermes-oracle-memory-tests",
     )
     model.ir_version = 9
     checker.check_model(model)
@@ -81,7 +104,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         data = build_model()
     except ImportError:
-        print("the `onnx` package is required: python -m pip install onnx", file=sys.stderr)
+        print(
+            "the `onnx` package is required: python -m pip install onnx",
+            file=sys.stderr,
+        )
         return 2
     Path(args.out).write_bytes(data)
     print(f"wrote {args.out} ({len(data)} bytes, {DIMENSIONS} dimensions)")

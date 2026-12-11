@@ -5,56 +5,64 @@ from unittest.mock import MagicMock
 from dataclasses import dataclass
 
 agent_mock = MagicMock()
+
+
 class MemoryProvider:
     pass
+
 
 @dataclass
 class RecallStatus:
     provider_label: str
     count: int
 
+
 # We need to construct actual modules for python to import them
-agent_mod = types.ModuleType('agent')
-agent_memory_provider_mod = types.ModuleType('agent.memory_provider')
+agent_mod = types.ModuleType("agent")
+agent_memory_provider_mod = types.ModuleType("agent.memory_provider")
 agent_memory_provider_mod.MemoryProvider = MemoryProvider
 agent_memory_provider_mod.RecallStatus = RecallStatus
 agent_memory_provider_mod.is_trivial_prompt = MagicMock(return_value=False)
 agent_mod.memory_provider = agent_memory_provider_mod
 
-agent_secret_scope_mod = types.ModuleType('agent.secret_scope')
+agent_secret_scope_mod = types.ModuleType("agent.secret_scope")
 agent_secret_scope_mod.get_secret = MagicMock(return_value=None)
 agent_mod.secret_scope = agent_secret_scope_mod
 
-sys.modules['agent'] = agent_mod
-sys.modules['agent.memory_provider'] = agent_memory_provider_mod
-sys.modules['agent.secret_scope'] = agent_secret_scope_mod
+sys.modules["agent"] = agent_mod
+sys.modules["agent.memory_provider"] = agent_memory_provider_mod
+sys.modules["agent.secret_scope"] = agent_secret_scope_mod
 
-tools_mod = types.ModuleType('tools')
-tools_registry_mod = types.ModuleType('tools.registry')
+tools_mod = types.ModuleType("tools")
+tools_registry_mod = types.ModuleType("tools.registry")
+
+
 class _ErrorStr(str):
     def __eq__(self, other):
         if other == "error":
             return True
         return super().__eq__(other)
 
-tools_registry_mod.tool_error = MagicMock(side_effect=lambda msg, *args, **kwargs: _ErrorStr(f"error: {msg}"))
+
+tools_registry_mod.tool_error = MagicMock(
+    side_effect=lambda msg, *args, **kwargs: _ErrorStr(f"error: {msg}")
+)
 tools_mod.registry = tools_registry_mod
 
-sys.modules['tools'] = tools_mod
-sys.modules['tools.registry'] = tools_registry_mod
+sys.modules["tools"] = tools_mod
+sys.modules["tools.registry"] = tools_registry_mod
 
-if 'oracledb' not in sys.modules:
+if "oracledb" not in sys.modules:
     try:
-        import oracledb
+        import oracledb  # noqa: F401
     except ImportError:
-        sys.modules['oracledb'] = MagicMock()
+        sys.modules["oracledb"] = MagicMock()
 
-if 'oci' not in sys.modules:
+if "oci" not in sys.modules:
     try:
-        import oci
+        import oci  # noqa: F401
     except ImportError:
-        sys.modules['oci'] = MagicMock()
-
+        sys.modules["oci"] = MagicMock()
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +108,15 @@ import os as _os
 import tempfile as _tempfile
 from pathlib import Path as _Path
 
-_run_state = sys.modules.setdefault("_hom_test_run_state", types.ModuleType("_hom_test_run_state"))
+_run_state = sys.modules.setdefault(
+    "_hom_test_run_state", types.ModuleType("_hom_test_run_state")
+)
 if not hasattr(_run_state, "inherited_hermes_home"):
-    setattr(_run_state, "inherited_hermes_home", _os.environ.pop("HERMES_HOME", None) or None)
+    setattr(
+        _run_state,
+        "inherited_hermes_home",
+        _os.environ.pop("HERMES_HOME", None) or None,
+    )
 _INHERITED_HERMES_HOME = getattr(_run_state, "inherited_hermes_home")
 
 
@@ -140,7 +154,9 @@ def strip_ambient_env():
     (name -> value), so the caller can put it back. Nothing on a live run."""
     if _LIVE_TESTS:
         return {}
-    removed = {name: value for name, value in _os.environ.items() if is_ambient_setting(name)}
+    removed = {
+        name: value for name, value in _os.environ.items() if is_ambient_setting(name)
+    }
     for name in removed:
         del _os.environ[name]
     return removed
@@ -186,11 +202,17 @@ def check_link_paths(target, link, target_relative_to_link=True):
         raise AssertionError(
             f"the temp dir {tmp} contains the home dir {home}; set TMPDIR to a dedicated directory"
         )
-    checks = [((home / ".hermes" / "plugins").resolve(), True)] if home is not None else []
+    checks = (
+        [((home / ".hermes" / "plugins").resolve(), True)] if home is not None else []
+    )
     if _INHERITED_HERMES_HOME:
-        checks.append(((_Path(_INHERITED_HERMES_HOME).expanduser() / "plugins").resolve(), True))
+        checks.append(
+            ((_Path(_INHERITED_HERMES_HOME).expanduser() / "plugins").resolve(), True)
+        )
     if _os.environ.get("HERMES_HOME"):
-        checks.append(((_Path(_os.environ["HERMES_HOME"]) / "plugins").resolve(), False))
+        checks.append(
+            ((_Path(_os.environ["HERMES_HOME"]) / "plugins").resolve(), False)
+        )
     for plugins, both_ways in checks:
         if tmp.is_relative_to(plugins) or (both_ways and plugins.is_relative_to(tmp)):
             raise AssertionError(
@@ -203,7 +225,9 @@ def check_link_paths(target, link, target_relative_to_link=True):
         tgt = (link_dir if target_relative_to_link else _Path.cwd()) / tgt
     for p in (link_dir, tgt.resolve()):
         if not p.is_relative_to(tmp):
-            raise AssertionError(f"test tried to create a link outside the temp dir: {link} -> {target}")
+            raise AssertionError(
+                f"test tried to create a link outside the temp dir: {link} -> {target}"
+            )
 
 
 def _install_link_guard():
@@ -269,7 +293,11 @@ def release_tag_state(repo_dir, tag, branch="master"):
         try:
             return _subprocess.run(
                 ["git", "-C", str(repo_dir), *args],
-                capture_output=True, text=True, timeout=60, check=False, env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                env=env,
             )
         except (OSError, _subprocess.SubprocessError):
             return None
@@ -281,9 +309,15 @@ def release_tag_state(repo_dir, tag, branch="master"):
 
     def is_ancestor(older, newer):
         proc = git("merge-base", "--is-ancestor", older, newer)
-        return None if proc is None or proc.returncode not in (0, 1) else proc.returncode == 0
+        return (
+            None
+            if proc is None or proc.returncode not in (0, 1)
+            else proc.returncode == 0
+        )
 
-    tag_commit, branch_commit = commit(f"refs/tags/{tag}"), commit(f"refs/heads/{branch}")
+    tag_commit, branch_commit = commit(f"refs/tags/{tag}"), commit(
+        f"refs/heads/{branch}"
+    )
     if not tag_commit or not branch_commit:
         return "unknown"
     if tag_commit == branch_commit:
@@ -291,7 +325,9 @@ def release_tag_state(repo_dir, tag, branch="master"):
     shallow = git("rev-parse", "--is-shallow-repository")
     if shallow is None or shallow.stdout.strip() != "false":
         return "unknown"
-    ahead, behind = is_ancestor(tag_commit, branch_commit), is_ancestor(branch_commit, tag_commit)
+    ahead, behind = is_ancestor(tag_commit, branch_commit), is_ancestor(
+        branch_commit, tag_commit
+    )
     if ahead is None or behind is None:
         return "unknown"
     if ahead:
@@ -401,7 +437,9 @@ def _no_ambient_env():
 # ---------------------------------------------------------------------------
 import sqlite3 as _sqlite3
 
-_PLUGIN_SOURCE = _os.path.realpath(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "__init__.py"))
+_PLUGIN_SOURCE = _os.path.realpath(
+    _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "__init__.py")
+)
 
 
 def _under_tmp(path) -> bool:
@@ -417,10 +455,17 @@ def _plugin_copies():
     """Every loaded copy of the plugin module: the tests import it as
     __init__, the scripts load it under a name of their own."""
     for module in list(sys.modules.values()):
-        source = getattr(module, "__file__", None) if isinstance(module, types.ModuleType) else None
-        if (isinstance(source, str) and source.endswith("__init__.py")
-                and _os.path.realpath(source) == _PLUGIN_SOURCE
-                and callable(getattr(module, "_backlog_file", None))):
+        source = (
+            getattr(module, "__file__", None)
+            if isinstance(module, types.ModuleType)
+            else None
+        )
+        if (
+            isinstance(source, str)
+            and source.endswith("__init__.py")
+            and _os.path.realpath(source) == _PLUGIN_SOURCE
+            and callable(getattr(module, "_backlog_file", None))
+        ):
             yield module
 
 
@@ -437,11 +482,17 @@ def _no_backlog_outside_tmp(monkeypatch):
     real_connect = _sqlite3.connect
 
     def connect(database, *args, **kwargs):
-        name = _os.fspath(database) if isinstance(database, (str, bytes, _os.PathLike)) else ""
+        name = (
+            _os.fspath(database)
+            if isinstance(database, (str, bytes, _os.PathLike))
+            else ""
+        )
         name = name.decode("utf-8", "replace") if isinstance(name, bytes) else name
         if name.startswith("file:"):  # a URI, as a read-only open uses
-            name = name[len("file:"):].split("?", 1)[0]
-        if _os.path.basename(_os.path.dirname(name)) == "oracle_backlog" and not _under_tmp(name):
+            name = name[len("file:") :].split("?", 1)[0]
+        if _os.path.basename(
+            _os.path.dirname(name)
+        ) == "oracle_backlog" and not _under_tmp(name):
             raise _sqlite3.OperationalError("unable to open database file")
         return real_connect(database, *args, **kwargs)
 

@@ -75,9 +75,9 @@ class FakePool:
 class FakeProvider:
     """The memory tools over a dict. Knobs simulate a broken install."""
 
-    text_error = ""          # text search raises this
-    text_visible = True      # the text index has caught up
-    search_error = ""        # every search raises this
+    text_error = ""  # text search raises this
+    text_visible = True  # the text index has caught up
+    search_error = ""  # every search raises this
     embed_error = ""
     start = True
     instances: list = []
@@ -124,8 +124,12 @@ class FakeProvider:
             ids = []
             for i, f in enumerate(facts):
                 mid = args.get("memory_id") or f"fact_{len(self.rows)}_{i}"
-                self.rows[mid] = {"memory_id": mid, "session_id": self._session_id, "content": f,
-                                  "tags": list(args.get("tags") or [])}
+                self.rows[mid] = {
+                    "memory_id": mid,
+                    "session_id": self._session_id,
+                    "content": f,
+                    "tags": list(args.get("tags") or []),
+                }
                 ids.append(mid)
             if len(ids) == 1:
                 return json.dumps({"result": "Fact stored.", "memory_id": ids[0]})
@@ -134,7 +138,9 @@ class FakeProvider:
             if args.get("memory_id"):
                 rows = [r for k, r in self.rows.items() if k == args["memory_id"]]
             else:
-                rows = [r for r in self.rows.values() if set(args["tags"]) <= set(r["tags"])]
+                rows = [
+                    r for r in self.rows.values() if set(args["tags"]) <= set(r["tags"])
+                ]
             return json.dumps({"results": rows, "count": len(rows)})
         if tool == "oracle_search":
             mode = args["mode"]
@@ -145,11 +151,16 @@ class FakeProvider:
                 if type(self).text_error:
                     return json.dumps({"error": type(self).text_error})
                 if not type(self).text_visible:
-                    return json.dumps({"result": "No relevant memories found.", "count": 0})
+                    return json.dumps(
+                        {"result": "No relevant memories found.", "count": 0}
+                    )
             words = set(re.findall(r"\w+", args["query"].lower()))
-            rows = [r for r in self.rows.values()
-                    if (not args.get("session_id") or r["session_id"] == args["session_id"])
-                    and words & set(re.findall(r"\w+", r["content"].lower()))]
+            rows = [
+                r
+                for r in self.rows.values()
+                if (not args.get("session_id") or r["session_id"] == args["session_id"])
+                and words & set(re.findall(r"\w+", r["content"].lower()))
+            ]
             return json.dumps({"results": rows, "count": len(rows)})
         if tool == "oracle_update":
             self.rows[args["memory_id"]]["content"] = args["content"]
@@ -174,7 +185,10 @@ def _fake_plugin(**knobs):
 def _run(argv=(), env=ENV, **knobs):
     plugin = _fake_plugin(**knobs)
     out = io.StringIO()
-    with patch.object(vp, "_load_plugin", return_value=plugin), patch.dict(os.environ, env, clear=True):
+    with (
+        patch.object(vp, "_load_plugin", return_value=plugin),
+        patch.dict(os.environ, env, clear=True),
+    ):
         rc = vp.main(["--text-wait", "0", *argv], out=out)
     inst = plugin.OracleMemoryProvider.instances
     return rc, out.getvalue(), (inst[0] if inst else None), plugin
@@ -189,8 +203,12 @@ class TestHoldsOnAnyDatabase(unittest.TestCase):
 
     def test_rows_that_were_there_before_are_neither_judged_nor_touched(self):
         seed = {
-            f"old{i}": {"memory_id": f"old{i}", "session_id": "someone-else",
-                        "content": "Verification memory provider stores and recalls this sentence", "tags": []}
+            f"old{i}": {
+                "memory_id": f"old{i}",
+                "session_id": "someone-else",
+                "content": "Verification memory provider stores and recalls this sentence",
+                "tags": [],
+            }
             for i in range(20)
         }
         rc, text, p, _ = _run(seed=seed)
@@ -220,8 +238,15 @@ class TestCleanup(unittest.TestCase):
     def test_rows_are_deleted_when_a_check_raises(self):
         plugin = _fake_plugin()
         out = io.StringIO()
-        with patch.object(vp, "_load_plugin", return_value=plugin), patch.dict(os.environ, ENV, clear=True), \
-                patch.object(plugin.OracleMemoryProvider, "prefetch", side_effect=RuntimeError("boom")):
+        with (
+            patch.object(vp, "_load_plugin", return_value=plugin),
+            patch.dict(os.environ, ENV, clear=True),
+            patch.object(
+                plugin.OracleMemoryProvider,
+                "prefetch",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
             rc = vp.main(["--text-wait", "0"], out=out)
         p = plugin.OracleMemoryProvider.instances[0]
         self.assertEqual(rc, 1, out.getvalue())
@@ -237,8 +262,11 @@ class TestCleanup(unittest.TestCase):
             real_init(self, sid, **kw)
             self.fail_cleanup = True
 
-        with patch.object(vp, "_load_plugin", return_value=plugin), patch.dict(os.environ, ENV, clear=True), \
-                patch.object(plugin.OracleMemoryProvider, "initialize", init):
+        with (
+            patch.object(vp, "_load_plugin", return_value=plugin),
+            patch.dict(os.environ, ENV, clear=True),
+            patch.object(plugin.OracleMemoryProvider, "initialize", init),
+        ):
             rc = vp.main(["--text-wait", "0"], out=out)
         p = plugin.OracleMemoryProvider.instances[0]
         self.assertEqual(rc, 1)
@@ -259,9 +287,11 @@ class TestCleanup(unittest.TestCase):
             seen["table"] = os.environ.get("HERMES_ORACLE_TABLE")
             real_init(self, sid, **kw)
 
-        with patch.object(vp, "_load_plugin", return_value=plugin), \
-                patch.dict(os.environ, dict(ENV, HERMES_ORACLE_TABLE="REAL"), clear=True), \
-                patch.object(plugin.OracleMemoryProvider, "initialize", init):
+        with (
+            patch.object(vp, "_load_plugin", return_value=plugin),
+            patch.dict(os.environ, dict(ENV, HERMES_ORACLE_TABLE="REAL"), clear=True),
+            patch.object(plugin.OracleMemoryProvider, "initialize", init),
+        ):
             vp.main(["--text-wait", "0", "--table", "SCRATCH"], out=io.StringIO())
             self.assertEqual(os.environ["HERMES_ORACLE_TABLE"], "REAL")
         self.assertEqual(seen["table"], "SCRATCH")
@@ -270,8 +300,12 @@ class TestCleanup(unittest.TestCase):
 class TestOutcomes(unittest.TestCase):
     def test_tool_error_that_is_not_json_is_still_an_error(self):
         run = vp.Run(provider=None, session_id="s", text_wait=0)
-        run.p = type("P", (), {"handle_tool_call": lambda self, tool, args: "error: plain text"})()
-        self.assertEqual(run.call("oracle_search", query="q"), {"error": "error: plain text"})
+        run.p = type(
+            "P", (), {"handle_tool_call": lambda self, tool, args: "error: plain text"}
+        )()
+        self.assertEqual(
+            run.call("oracle_search", query="q"), {"error": "error: plain text"}
+        )
         self.assertEqual(run.search_ids("q", "text"), ([], "error: plain text"))
 
     def test_text_search_error_is_a_failure(self):
@@ -289,7 +323,9 @@ class TestOutcomes(unittest.TestCase):
         self.assertEqual(rc, 1, text)
 
     def test_schema_warnings_are_notes_not_failures(self):
-        rc, text, _, _ = _run(["--strict"], schema_warnings=["no vector index on T.EMBEDDING"])
+        rc, text, _, _ = _run(
+            ["--strict"], schema_warnings=["no vector index on T.EMBEDDING"]
+        )
         self.assertEqual(rc, 0, text)
         self.assertIn("[note] schema: no vector index", text)
 
@@ -309,8 +345,12 @@ class TestOutcomes(unittest.TestCase):
 class TestCredentials(unittest.TestCase):
     def test_missing_settings_exit_2_before_the_plugin_loads(self):
         out = io.StringIO()
-        with patch.object(vp, "_load_plugin", side_effect=AssertionError("must not load")), \
-                patch.dict(os.environ, {}, clear=True):
+        with (
+            patch.object(
+                vp, "_load_plugin", side_effect=AssertionError("must not load")
+            ),
+            patch.dict(os.environ, {}, clear=True),
+        ):
             self.assertEqual(vp.main([], out=out), 2)
         self.assertIn("OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN", out.getvalue())
 
@@ -318,9 +358,16 @@ class TestCredentials(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             (home / ".hermes").mkdir()
-            (home / ".hermes" / ".env").write_text("OCI_DB_USER=u\nOCI_DB_PASSWORD=p\nOCI_DB_DSN=d\n")
-            with patch("pathlib.Path.home", return_value=home), patch.dict(os.environ, {"HOME": td}, clear=True), \
-                    patch.object(vp, "_load_plugin", side_effect=AssertionError("must not load")):
+            (home / ".hermes" / ".env").write_text(
+                "OCI_DB_USER=u\nOCI_DB_PASSWORD=p\nOCI_DB_DSN=d\n"
+            )
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                patch.dict(os.environ, {"HOME": td}, clear=True),
+                patch.object(
+                    vp, "_load_plugin", side_effect=AssertionError("must not load")
+                ),
+            ):
                 self.assertEqual(vp.main([], out=io.StringIO()), 2)
             rc, _, p, _ = _run(["--env-file", str(home / ".hermes" / ".env")], env={})
             self.assertEqual(rc, 0)
@@ -336,7 +383,9 @@ class TestCredentials(unittest.TestCase):
 
     def test_unreadable_env_file_exits_2(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(vp.main(["--env-file", "/nonexistent/x.env"], out=io.StringIO()), 2)
+            self.assertEqual(
+                vp.main(["--env-file", "/nonexistent/x.env"], out=io.StringIO()), 2
+            )
 
     def test_settings_come_from_the_environment_not_the_host_secret_store(self):
         seen = {}
@@ -347,8 +396,11 @@ class TestCredentials(unittest.TestCase):
             seen["user"] = plugin.get_secret("OCI_DB_USER")
             real_init(self, sid, **kw)
 
-        with patch.object(vp, "_load_plugin", return_value=plugin), patch.dict(os.environ, ENV, clear=True), \
-                patch.object(plugin.OracleMemoryProvider, "initialize", init):
+        with (
+            patch.object(vp, "_load_plugin", return_value=plugin),
+            patch.dict(os.environ, ENV, clear=True),
+            patch.object(plugin.OracleMemoryProvider, "initialize", init),
+        ):
             vp.main(["--text-wait", "0"], out=io.StringIO())
         self.assertEqual(seen["user"], "u")
 
@@ -357,14 +409,21 @@ class TestSources(unittest.TestCase):
     def test_no_home_env_file_and_no_site_specific_data(self):
         for name in ("verify_provider.py", "test_provider_live.py"):
             src = (TESTS / name).read_text(encoding="utf-8")
-            for needle in ("Path.home()", "qwen", "HANDOFF", "test-verification-session"):
+            for needle in (
+                "Path.home()",
+                "qwen",
+                "HANDOFF",
+                "test-verification-session",
+            ):
                 self.assertNotIn(needle, src, f"{name}: {needle}")
 
     def test_live_test_is_opt_in(self):
         import tests.test_provider_live as live
 
-        with patch.dict(os.environ, dict(ENV), clear=True), \
-                patch.object(vp, "main", side_effect=AssertionError("must not run")):
+        with (
+            patch.dict(os.environ, dict(ENV), clear=True),
+            patch.object(vp, "main", side_effect=AssertionError("must not run")),
+        ):
             result = unittest.TestResult()
             unittest.defaultTestLoader.loadTestsFromModule(live).run(result)
         self.assertEqual(len(result.skipped), result.testsRun)
@@ -375,20 +434,28 @@ class TestSources(unittest.TestCase):
     def test_live_test_runs_the_script_when_opted_in(self):
         import tests.test_provider_live as live
 
-        with patch.dict(os.environ, dict(ENV, HERMES_ORACLE_LIVE_TESTS="1"), clear=True), \
-                patch.object(vp, "main", return_value=0) as main:
+        with (
+            patch.dict(os.environ, dict(ENV, HERMES_ORACLE_LIVE_TESTS="1"), clear=True),
+            patch.object(vp, "main", return_value=0) as main,
+        ):
             result = unittest.TestResult()
-            unittest.defaultTestLoader.loadTestsFromName("TestProviderLive.test_verify_provider_live", live).run(result)
+            unittest.defaultTestLoader.loadTestsFromName(
+                "TestProviderLive.test_verify_provider_live", live
+            ).run(result)
         self.assertEqual((result.failures, result.errors, result.skipped), ([], [], []))
         main.assert_called_once()
 
     def test_live_test_fails_when_the_script_fails(self):
         import tests.test_provider_live as live
 
-        with patch.dict(os.environ, dict(ENV, HERMES_ORACLE_LIVE_TESTS="1"), clear=True), \
-                patch.object(vp, "main", return_value=1):
+        with (
+            patch.dict(os.environ, dict(ENV, HERMES_ORACLE_LIVE_TESTS="1"), clear=True),
+            patch.object(vp, "main", return_value=1),
+        ):
             result = unittest.TestResult()
-            unittest.defaultTestLoader.loadTestsFromName("TestProviderLive.test_verify_provider_live", live).run(result)
+            unittest.defaultTestLoader.loadTestsFromName(
+                "TestProviderLive.test_verify_provider_live", live
+            ).run(result)
         self.assertEqual(len(result.failures), 1)
 
 

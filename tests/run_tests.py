@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Execute unit test suite for hermes-oracle-memory."""
+
 from __future__ import annotations
 
 import sys

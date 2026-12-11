@@ -47,7 +47,9 @@ except ImportError:  # run as a script, or imported with this directory on sys.p
 
 load_env = common.load_env
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+)
 logger = logging.getLogger("oracle-import-ordered")
 
 
@@ -70,9 +72,17 @@ def _extract_turn_text(msg: Any) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict):
-                if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                if (
+                    block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                    and block["text"].strip()
+                ):
                     parts.append(block["text"].strip())
-                elif "text" in block and isinstance(block["text"], str) and block["text"].strip():
+                elif (
+                    "text" in block
+                    and isinstance(block["text"], str)
+                    and block["text"].strip()
+                ):
                     parts.append(block["text"].strip())
             elif isinstance(block, str) and block.strip():
                 parts.append(block.strip())
@@ -113,10 +123,16 @@ def load_archive(src: Path) -> list[dict[str, Any]]:
         import zipfile
 
         with zipfile.ZipFile(src) as zf:
-            names = [n for n in zf.namelist() if n.endswith(".json") and not n.startswith("__MACOSX")]
+            names = [
+                n
+                for n in zf.namelist()
+                if n.endswith(".json") and not n.startswith("__MACOSX")
+            ]
             if not names:
                 raise ValueError(f"no .json inside {src}")
-            raw = zf.read(sorted(names, key=lambda n: -zf.getinfo(n).file_size)[0]).decode("utf-8", errors="replace")
+            raw = zf.read(
+                sorted(names, key=lambda n: -zf.getinfo(n).file_size)[0]
+            ).decode("utf-8", errors="replace")
     else:
         raw = src.read_text(encoding="utf-8", errors="replace")
     values = parse_json_safely(raw)
@@ -128,13 +144,15 @@ def load_archive(src: Path) -> list[dict[str, Any]]:
 
 def _slug(text: str, fallback: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip().lower()).strip("-")
-    return (s[:40] or fallback)
+    return s[:40] or fallback
 
 
 # Senders whose entries stand on their own (a summary export lists one summary
 # per entry) instead of being turns of one dialogue.
 _STANDALONE_SENDERS = frozenset({"", "system", "summary"})
-_TITLE_RE = re.compile(r"^\s*(?:Conversation|Title)\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_TITLE_RE = re.compile(
+    r"^\s*(?:Conversation|Title)\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE
+)
 
 
 def _sender(msg: Any) -> str:
@@ -160,7 +178,9 @@ def _ordered_turns(messages: Any) -> list[dict[str, Any]]:
         if not text:
             continue
         turn_id = str(m.get("uuid") or m.get("id") or "") if isinstance(m, dict) else ""
-        turns.append({"sender": _sender(m), "text": text, "turn_id": turn_id or f"p{pos:05d}"})
+        turns.append(
+            {"sender": _sender(m), "text": text, "turn_id": turn_id or f"p{pos:05d}"}
+        )
     return turns
 
 
@@ -183,18 +203,32 @@ def _parse_session(item: dict[str, Any], fallback_ref: str) -> list[dict[str, An
     header = _header_turn(item)
     messages = item.get("chat_messages")
     if not isinstance(messages, list):
-        messages = item.get("conversations") if isinstance(item.get("conversations"), list) else None
+        messages = (
+            item.get("conversations")
+            if isinstance(item.get("conversations"), list)
+            else None
+        )
 
     if messages is None:
         # A single message, or a session that has only a title or summary.
         text = _extract_turn_text(item)
         if text:
             turn_id = str(item.get("uuid") or item.get("id") or "m0")
-            return [{"conv_ref": title or fallback_ref,
-                     "turns": [{"sender": _sender(item), "text": text, "turn_id": turn_id}]}]
-        return [{"conv_ref": title or fallback_ref, "turns": [header]}] if header else []
+            return [
+                {
+                    "conv_ref": title or fallback_ref,
+                    "turns": [
+                        {"sender": _sender(item), "text": text, "turn_id": turn_id}
+                    ],
+                }
+            ]
+        return (
+            [{"conv_ref": title or fallback_ref, "turns": [header]}] if header else []
+        )
 
-    standalone = not header and all(_sender(m).lower() in _STANDALONE_SENDERS for m in messages)
+    standalone = not header and all(
+        _sender(m).lower() in _STANDALONE_SENDERS for m in messages
+    )
     if standalone:
         # A summary export: every entry is its own document, named by its
         # "Conversation: <title>" line when it has one.
@@ -205,8 +239,17 @@ def _parse_session(item: dict[str, Any], fallback_ref: str) -> list[dict[str, An
                 continue
             found = _TITLE_RE.search(text)
             ref = found.group(1).strip() if found else f"{fallback_ref}-{pos:05d}"
-            turn_id = str(m.get("uuid") or m.get("id") or "m0") if isinstance(m, dict) else "m0"
-            docs.append({"conv_ref": ref, "turns": [{"sender": _sender(m), "text": text, "turn_id": turn_id}]})
+            turn_id = (
+                str(m.get("uuid") or m.get("id") or "m0")
+                if isinstance(m, dict)
+                else "m0"
+            )
+            docs.append(
+                {
+                    "conv_ref": ref,
+                    "turns": [{"sender": _sender(m), "text": text, "turn_id": turn_id}],
+                }
+            )
         return docs
 
     turns = _ordered_turns(messages)
@@ -229,8 +272,14 @@ def parse_conversations(data: Any) -> list[dict[str, Any]]:
             if isinstance(item, dict):
                 out.extend(_parse_session(item, f"conv{i:04d}"))
             elif isinstance(item, str) and item.strip():
-                out.append({"conv_ref": f"conv{i:04d}",
-                            "turns": [{"sender": "", "text": item.strip(), "turn_id": "m0"}]})
+                out.append(
+                    {
+                        "conv_ref": f"conv{i:04d}",
+                        "turns": [
+                            {"sender": "", "text": item.strip(), "turn_id": "m0"}
+                        ],
+                    }
+                )
     return out
 
 
@@ -258,12 +307,19 @@ def run(args: argparse.Namespace) -> int:
     # Loaded only now: a missing file or an empty archive needs no plugin and
     # no database.
     provider = common.load_plugin().OracleMemoryProvider()
-    session_id = args.session_id or f"import-ordered-{datetime.now(timezone.utc):%Y%m%d}"
+    session_id = (
+        args.session_id or f"import-ordered-{datetime.now(timezone.utc):%Y%m%d}"
+    )
     provider.initialize(session_id=session_id, agent_identity="hermes")
     if not provider._pool:
         logger.error("provider init failed: %s", provider._init_error)
         return 2
-    logger.info("target session_id=%s table=%s onnx=%s", session_id, provider._table, provider._onnx_model)
+    logger.info(
+        "target session_id=%s table=%s onnx=%s",
+        session_id,
+        provider._table,
+        provider._onnx_model,
+    )
 
     t0 = time.time()
     total_chunks = 0
@@ -271,12 +327,24 @@ def run(args: argparse.Namespace) -> int:
         total_chunks = _import_all(provider, convs, args, total_turns, t0)
     finally:
         provider.shutdown()
-    logger.info("DONE: %d conversations, %d turns, %d chunks in %.1f min -> session %s",
-                len(convs), total_turns, total_chunks, (time.time() - t0) / 60, session_id)
+    logger.info(
+        "DONE: %d conversations, %d turns, %d chunks in %.1f min -> session %s",
+        len(convs),
+        total_turns,
+        total_chunks,
+        (time.time() - t0) / 60,
+        session_id,
+    )
     return 0
 
 
-def _import_all(provider: Any, convs: list[dict[str, Any]], args: argparse.Namespace, total_turns: int, t0: float) -> int:
+def _import_all(
+    provider: Any,
+    convs: list[dict[str, Any]],
+    args: argparse.Namespace,
+    total_turns: int,
+    t0: float,
+) -> int:
     """Chunk and store every conversation; returns the number of chunks."""
     total_chunks = 0
     done_turns = 0
@@ -286,29 +354,61 @@ def _import_all(provider: Any, convs: list[dict[str, Any]], args: argparse.Names
         turns = []
         for turn in conv["turns"]:
             turn_id = f"{slug}#{turn['turn_id']}"[:64]
-            turns.append({"sender": turn["sender"], "text": turn["text"],
-                          "conv_ref": conv_ref, "turn_id": turn_id})
+            turns.append(
+                {
+                    "sender": turn["sender"],
+                    "text": turn["text"],
+                    "conv_ref": conv_ref,
+                    "turn_id": turn_id,
+                }
+            )
         ids = provider._chunk_and_store("", args.max_words, args.overlap, turns=turns)
         total_chunks += len(ids)
         done_turns += len(conv["turns"])
         if (ci + 1) % 25 == 0 or ci + 1 == len(convs):
             rate = done_turns / max(0.1, time.time() - t0)
             eta = (total_turns - done_turns) / max(0.1, rate)
-            logger.info("  %d/%d conversations, %d turns, %d chunks (%.0f turns/s, eta %.0f min)",
-                        ci + 1, len(convs), done_turns, total_chunks, rate, eta / 60)
+            logger.info(
+                "  %d/%d conversations, %d turns, %d chunks (%.0f turns/s, eta %.0f min)",
+                ci + 1,
+                len(convs),
+                done_turns,
+                total_chunks,
+                rate,
+                eta / 60,
+            )
 
     return total_chunks
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    ap.add_argument("path", nargs="?", default="", help="conversation archive (.json or .zip)")
-    ap.add_argument("--file", default="", help="the archive, as an option (same as the positional argument)")
-    ap.add_argument("--session-id", default="", help="target session id (default: import-ordered-<date UTC>)")
+    ap.add_argument(
+        "path", nargs="?", default="", help="conversation archive (.json or .zip)"
+    )
+    ap.add_argument(
+        "--file",
+        default="",
+        help="the archive, as an option (same as the positional argument)",
+    )
+    ap.add_argument(
+        "--session-id",
+        default="",
+        help="target session id (default: import-ordered-<date UTC>)",
+    )
     ap.add_argument("--max-words", type=int, default=80)
     ap.add_argument("--overlap", type=int, default=10)
-    ap.add_argument("--limit-conversations", type=int, default=0, help="import only the first N (smoke test)")
-    ap.add_argument("--env-file", default=None, help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)")
+    ap.add_argument(
+        "--limit-conversations",
+        type=int,
+        default=0,
+        help="import only the first N (smoke test)",
+    )
+    ap.add_argument(
+        "--env-file",
+        default=None,
+        help="load OCI_DB_* settings from this KEY=VALUE file (default: environment only)",
+    )
     args = ap.parse_args(argv)
     if bool(args.path) == bool(args.file):
         ap.error("give the archive once: as an argument or with --file")

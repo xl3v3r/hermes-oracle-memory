@@ -67,7 +67,9 @@ def _capture_skill_usage():
 
 def _capture(*kinds):
     """The settings of a profile whose HERMES_ORACLE_CAPTURE names *kinds*."""
-    return dict(oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(kinds))
+    return dict(
+        oracle_plugin._read_tuning(use_module_values=True), capture=frozenset(kinds)
+    )
 
 
 USAGE_CAPTURE_OFF = (("turn", "session"), ())  # the default; none
@@ -104,9 +106,15 @@ class _Driver:
 
     @contextmanager
     def patched(self, provider):
-        with patch.object(oracle_plugin, "get_secret", side_effect=lambda key, *_a: self.secrets.get(key)), \
-                patch("oracledb.SessionPool", self.pool_constructor), \
-                patch.object(provider, "_ensure_schema"):
+        with (
+            patch.object(
+                oracle_plugin,
+                "get_secret",
+                side_effect=lambda key, *_a: self.secrets.get(key),
+            ),
+            patch("oracledb.SessionPool", self.pool_constructor),
+            patch.object(provider, "_ensure_schema"),
+        ):
             yield
 
 
@@ -139,8 +147,10 @@ def _skill_home(*skills):
             (d / "SKILL.md").write_text(
                 f"---\nname: {name}\ndescription: d\n---\n\nBody\n", encoding="utf-8"
             )
-        with patch("pathlib.Path.home", return_value=home), \
-                patch.dict(sys.modules, {"hermes_constants": None}):
+        with (
+            patch("pathlib.Path.home", return_value=home),
+            patch.dict(sys.modules, {"hermes_constants": None}),
+        ):
             yield
 
 
@@ -209,12 +219,18 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
             with self.subTest(peer_scope=scope):
                 bound = _live_provider("sess-user", ALICE)
                 peer = _live_provider("sess-op", scope)
-                with _skill_home(), \
-                        patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                        patch.object(bound, "_skill_ingest_once") as bound_ingest, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    _skill_home(),
+                    patch.object(peer, "_skill_ingest_once") as peer_ingest,
+                    patch.object(bound, "_skill_ingest_once") as bound_ingest,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     bound.on_skill_lifecycle("edited", "some-skill")
-                    self.assertEqual(_join_writers(self, peer), 1, "the eligible peer started no writer")
+                    self.assertEqual(
+                        _join_writers(self, peer),
+                        1,
+                        "the eligible peer started no writer",
+                    )
                     self.assertEqual(_join_writers(self, bound), 0)
                 peer_ingest.assert_called_once()
                 self.assertEqual(peer_ingest.call_args[0][0], "some-skill")
@@ -226,10 +242,12 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
     def test_archive_event_without_session_id_is_run_by_the_eligible_peer(self):
         bound = _live_provider("sess-user", ALICE)
         peer = _live_provider("sess-op", GLOBAL)
-        with _skill_home(), \
-                patch.object(peer, "_skill_archive_once") as peer_archive, \
-                patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            _skill_home(),
+            patch.object(peer, "_skill_archive_once") as peer_archive,
+            patch.object(peer, "_skill_ingest_once") as peer_ingest,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             bound.on_skill_lifecycle({"action": "archived", "skill_name": "gone-skill"})
             self.assertEqual(_join_writers(self, peer), 1)
         peer_archive.assert_called_once()
@@ -240,28 +258,39 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
     def test_usage_event_without_session_id_is_written_by_the_eligible_peer(self):
         bound = _live_provider("sess-user", ALICE)
         peer = _live_provider("sess-op", GLOBAL)
-        with patch.object(bound, "_insert") as bound_insert, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"), \
-                _usage_rows(self, peer) as (rows, stored):
+        with (
+            patch.object(bound, "_insert") as bound_insert,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+            _usage_rows(self, peer) as (rows, stored),
+        ):
             bound.on_skill_lifecycle("loaded", skill_name="probe")
             self.assertTrue(stored.wait(10), "the eligible peer stored no usage row")
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["metadata"], {"kind": "skill_usage", "skill": "probe", "action": "loaded"})
+        self.assertEqual(
+            rows[0]["metadata"],
+            {"kind": "skill_usage", "skill": "probe", "action": "loaded"},
+        )
         # The row is the peer's own: its session, never the user's.
         self.assertEqual(rows[0]["session_id"], "sess-op")
         self.assertNotIn("sess-user", rows[0]["content"])
         bound_insert.assert_not_called()
-        self.assertIsNone(bound._write_worker)  # the user-scoped provider queued nothing
+        self.assertIsNone(
+            bound._write_worker
+        )  # the user-scoped provider queued nothing
         self.assertEqual(bound.health()["write_drops"], ZERO)
         self.assertEqual(peer.health()["write_drops"], ZERO)
 
     def test_event_with_a_session_id_no_live_provider_serves_goes_to_the_peer_too(self):
         bound = _live_provider("sess-user", ALICE)
         peer = _live_provider("sess-op", GLOBAL)
-        with _skill_home(), \
-                patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-            bound.on_skill_lifecycle(action="patched", skill_name="some-skill", session_id="sess-ended")
+        with (
+            _skill_home(),
+            patch.object(peer, "_skill_ingest_once") as peer_ingest,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
+            bound.on_skill_lifecycle(
+                action="patched", skill_name="some-skill", session_id="sess-ended"
+            )
             self.assertEqual(_join_writers(self, peer), 1)
         peer_ingest.assert_called_once()
         self.assertEqual(bound.health()["write_drops"], ZERO)
@@ -270,12 +299,16 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
         bound = _live_provider("sess-user", ALICE)
         older = _live_provider("sess-op-1", GLOBAL)
         newer = _live_provider("sess-op-2", GLOBAL)
-        other_user = _live_provider("sess-user-2", BOB)  # the newest of all, not eligible
-        with _skill_home(), \
-                patch.object(older, "_skill_ingest_once") as older_ingest, \
-                patch.object(newer, "_skill_ingest_once") as newer_ingest, \
-                patch.object(other_user, "_skill_ingest_once") as user_ingest, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        other_user = _live_provider(
+            "sess-user-2", BOB
+        )  # the newest of all, not eligible
+        with (
+            _skill_home(),
+            patch.object(older, "_skill_ingest_once") as older_ingest,
+            patch.object(newer, "_skill_ingest_once") as newer_ingest,
+            patch.object(other_user, "_skill_ingest_once") as user_ingest,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             bound.on_skill_lifecycle("edited", "some-skill")
             self.assertEqual(_join_writers(self, newer), 1)
         newer_ingest.assert_called_once()
@@ -293,9 +326,11 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
             with self.subTest(peer=name):
                 bound = _live_provider("sess-user", ALICE)
                 peer = make_peer()
-                with _skill_home(), \
-                        patch.object(bound, "_insert") as bound_insert, \
-                        self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                with (
+                    _skill_home(),
+                    patch.object(bound, "_insert") as bound_insert,
+                    self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+                ):
                     bound.on_skill_lifecycle("edited", "some-skill")
                 self.assert_reported_once(cm, "edited", "some-skill")
                 self.assertEqual(_join_writers(self, bound), 0)
@@ -319,8 +354,10 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
     def test_usage_event_without_an_eligible_peer_is_reported_every_time(self):
         bound = _live_provider("sess-user", ALICE)
         _live_provider("sess-user-2", BOB)
-        with patch.object(bound, "_insert") as bound_insert, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(bound, "_insert") as bound_insert,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             bound.on_skill_lifecycle("loaded", skill_name="probe", session_id="")
             bound.on_skill_lifecycle("used", skill_name="probe", session_id="")
         msgs = _messages(cm)
@@ -329,7 +366,9 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
         self.assertIn("dropping used event for skill 'probe'", msgs[1])
         bound_insert.assert_not_called()
         self.assertIsNone(bound._write_worker)
-        self.assertEqual(bound.health()["write_drops"], {"background": 0, "lifecycle": 2})
+        self.assertEqual(
+            bound.health()["write_drops"], {"background": 0, "lifecycle": 2}
+        )
 
     def test_peer_that_cannot_start_its_writer_never_hands_the_event_back(self):
         # The one-hop limit of the existing routing: the peer's refused start
@@ -337,10 +376,12 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
         # provider the event came through is not one, so it is reported once.
         bound = _live_provider("sess-user", ALICE)
         peer = _live_provider("sess-op", GLOBAL)
-        with _skill_home(), \
-                patch.object(peer, "_start_sync_thread", return_value=False) as peer_start, \
-                patch.object(bound, "_schedule_skill_lifecycle") as bound_schedule, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            _skill_home(),
+            patch.object(peer, "_start_sync_thread", return_value=False) as peer_start,
+            patch.object(bound, "_schedule_skill_lifecycle") as bound_schedule,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             bound.on_skill_lifecycle("edited", "some-skill")
         self.assertEqual(peer_start.call_count, 1)
         bound_schedule.assert_not_called()
@@ -348,7 +389,10 @@ class TestLiveUserScopedBoundProvider(_LiveSetCase):
         self.assertEqual(len(msgs), 1, msgs)
         self.assertIn("some-skill", msgs[0])
         self.assertIn("ingest", msgs[0])
-        lost = bound.health()["write_drops"]["lifecycle"] + peer.health()["write_drops"]["lifecycle"]
+        lost = (
+            bound.health()["write_drops"]["lifecycle"]
+            + peer.health()["write_drops"]["lifecycle"]
+        )
         self.assertEqual(lost, 1)  # one event, counted once
 
 
@@ -367,13 +411,18 @@ class TestShutDownUserScopedBoundProvider(_LiveSetCase):
                 with self.subTest(peer=name, action=action):
                     bound, driver = _shut_down_provider(self, "sess-user", ALICE)
                     make_peer()
-                    with _skill_home("some-skill"), driver.patched(bound), \
-                            patch.object(bound, "_insert_many", return_value=[]) as rows, \
-                            patch.object(bound, "_insert") as usage_row, \
-                            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                    with (
+                        _skill_home("some-skill"),
+                        driver.patched(bound),
+                        patch.object(bound, "_insert_many", return_value=[]) as rows,
+                        patch.object(bound, "_insert") as usage_row,
+                        self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+                    ):
                         bound.on_skill_lifecycle(action, skill)
                         self.assertEqual(_join_writers(self, bound), 0)
-                    self.assertEqual(driver.pool_constructor.call_count, 1)  # the start-up only
+                    self.assertEqual(
+                        driver.pool_constructor.call_count, 1
+                    )  # the start-up only
                     self.assert_reported_once(cm, action, skill)
                     rows.assert_not_called()
                     usage_row.assert_not_called()
@@ -387,9 +436,12 @@ class TestShutDownUserScopedBoundProvider(_LiveSetCase):
     def test_with_an_eligible_peer_the_peer_writes_it_and_no_pool_is_opened(self):
         bound, driver = _shut_down_provider(self, "sess-user", ALICE)
         peer = _live_provider("sess-op", GLOBAL)
-        with _skill_home(), driver.patched(bound), \
-                patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            _skill_home(),
+            driver.patched(bound),
+            patch.object(peer, "_skill_ingest_once") as peer_ingest,
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             bound.on_skill_lifecycle("edited", "some-skill")
             self.assertEqual(_join_writers(self, peer), 1)
         peer_ingest.assert_called_once()
@@ -402,10 +454,15 @@ class TestShutDownUserScopedBoundProvider(_LiveSetCase):
         # The session id on the event is the shut-down provider's own: no live
         # provider serves it, so it is not a usable id. Routed or reported.
         bound, driver = _shut_down_provider(self, "sess-user", ALICE)
-        with _skill_home("some-skill"), driver.patched(bound), \
-                patch.object(bound, "_insert_many", return_value=[]) as rows, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-            bound.on_skill_lifecycle(action="edited", skill_name="some-skill", session_id="sess-user")
+        with (
+            _skill_home("some-skill"),
+            driver.patched(bound),
+            patch.object(bound, "_insert_many", return_value=[]) as rows,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
+            bound.on_skill_lifecycle(
+                action="edited", skill_name="some-skill", session_id="sess-user"
+            )
             self.assertEqual(_join_writers(self, bound), 0)
         self.assertEqual(driver.pool_constructor.call_count, 1)
         self.assert_reported_once(cm, "edited", "some-skill")
@@ -419,7 +476,12 @@ class TestUsersOwnEventsAreSkippedByDesign(_LiveSetCase):
     session's provider, which writes nothing, logs nothing and counts nothing
     -- with or without an operator-level provider in the process."""
 
-    EVENTS = (("edited", "some-skill"), ("archived", "some-skill"), ("loaded", "probe"), ("used", "probe"))
+    EVENTS = (
+        ("edited", "some-skill"),
+        ("archived", "some-skill"),
+        ("loaded", "probe"),
+        ("used", "probe"),
+    )
 
     def _assert_untouched(self, *providers):
         for p in providers:
@@ -428,17 +490,23 @@ class TestUsersOwnEventsAreSkippedByDesign(_LiveSetCase):
             self.assertEqual(p.health()["write_drops"], ZERO)
             self.assertEqual(p.health()["write_failures"], 0)
 
-    def test_own_session_event_on_the_bound_provider_writes_logs_and_counts_nothing(self):
+    def test_own_session_event_on_the_bound_provider_writes_logs_and_counts_nothing(
+        self,
+    ):
         for with_operator in (False, True):
             for action, skill in self.EVENTS:
                 with self.subTest(operator_peer=with_operator, action=action):
                     bound = _live_provider("sess-user", ALICE)
                     peer = _live_provider("sess-op", GLOBAL) if with_operator else None
-                    with _skill_home("some-skill"), \
-                            patch.object(bound, "_insert") as bound_insert, \
-                            patch.object(bound, "_insert_many") as bound_rows, \
-                            self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                        bound.on_skill_lifecycle(action=action, skill_name=skill, session_id="sess-user")
+                    with (
+                        _skill_home("some-skill"),
+                        patch.object(bound, "_insert") as bound_insert,
+                        patch.object(bound, "_insert_many") as bound_rows,
+                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                    ):
+                        bound.on_skill_lifecycle(
+                            action=action, skill_name=skill, session_id="sess-user"
+                        )
                     bound_insert.assert_not_called()
                     bound_rows.assert_not_called()
                     self._assert_untouched(bound, *([peer] if peer is not None else []))
@@ -454,10 +522,18 @@ class TestUsersOwnEventsAreSkippedByDesign(_LiveSetCase):
                     bound = _live_provider("sess-bound", bound_scope)
                     bob = _live_provider("sess-bob", BOB)
                     peer = _live_provider("sess-op", GLOBAL)
-                    with _skill_home("some-skill"), \
-                            patch.object(bob, "_on_skill_lifecycle_impl", wraps=bob._on_skill_lifecycle_impl) as bob_hook, \
-                            self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                        bound.on_skill_lifecycle(action=action, skill_name=skill, session_id="sess-bob")
+                    with (
+                        _skill_home("some-skill"),
+                        patch.object(
+                            bob,
+                            "_on_skill_lifecycle_impl",
+                            wraps=bob._on_skill_lifecycle_impl,
+                        ) as bob_hook,
+                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                    ):
+                        bound.on_skill_lifecycle(
+                            action=action, skill_name=skill, session_id="sess-bob"
+                        )
                     bob_hook.assert_called_once()
                     self._assert_untouched(bound, bob, peer)
                     self.tearDown()
@@ -473,10 +549,12 @@ class TestOperatorLevelBoundProviderIsUnchanged(_LiveSetCase):
             with self.subTest(scope=scope):
                 bound = _live_provider("sess-op", scope)
                 peer = _live_provider("sess-op-2", GLOBAL)  # newer, and not asked
-                with _skill_home(), \
-                        patch.object(bound, "_skill_ingest_once") as bound_ingest, \
-                        patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    _skill_home(),
+                    patch.object(bound, "_skill_ingest_once") as bound_ingest,
+                    patch.object(peer, "_skill_ingest_once") as peer_ingest,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     bound.on_skill_lifecycle("edited", "some-skill")
                     self.assertEqual(_join_writers(self, bound), 1)
                     self.assertEqual(_join_writers(self, peer), 0)
@@ -495,15 +573,22 @@ class TestOperatorLevelBoundProviderIsUnchanged(_LiveSetCase):
                 with self.subTest(scope=scope, peer=name):
                     bound, driver = _shut_down_provider(self, "sess-op", scope)
                     make_peer()
-                    with _skill_home("some-skill"), driver.patched(bound), \
-                            patch.object(bound, "_insert_many", return_value=[]) as rows, \
-                            self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                    with (
+                        _skill_home("some-skill"),
+                        driver.patched(bound),
+                        patch.object(bound, "_insert_many", return_value=[]) as rows,
+                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                    ):
                         bound.on_skill_lifecycle("created", "some-skill")
                         self.assertEqual(_join_writers(self, bound), 1)
-                    self.assertEqual(driver.pool_constructor.call_count, 2)  # start-up, then the revive
+                    self.assertEqual(
+                        driver.pool_constructor.call_count, 2
+                    )  # start-up, then the revive
                     rows.assert_called_once()
                     self.assertIsNotNone(bound._pool)
-                    self.assertIn(bound, list(oracle_plugin._LIVE_PROVIDERS))  # and it stays live
+                    self.assertIn(
+                        bound, list(oracle_plugin._LIVE_PROVIDERS)
+                    )  # and it stays live
                     self.assertEqual(bound.health()["write_drops"], ZERO)
                     self.tearDown()
 
@@ -512,19 +597,26 @@ class TestOperatorLevelBoundProviderIsUnchanged(_LiveSetCase):
             with self.subTest(scope=scope):
                 bound, driver = _shut_down_provider(self, "sess-op", scope)
                 peer = _live_provider("sess-op-2", GLOBAL)
-                with _skill_home(), driver.patched(bound), \
-                        patch.object(peer, "_skill_ingest_once") as peer_ingest, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    _skill_home(),
+                    driver.patched(bound),
+                    patch.object(peer, "_skill_ingest_once") as peer_ingest,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     bound.on_skill_lifecycle("edited", "some-skill")
                     self.assertEqual(_join_writers(self, peer), 1)
                 peer_ingest.assert_called_once()
-                self.assertEqual(driver.pool_constructor.call_count, 1)  # no revive: a peer was live
+                self.assertEqual(
+                    driver.pool_constructor.call_count, 1
+                )  # no revive: a peer was live
                 self.assertIsNone(bound._pool)
                 self.assertNotIn(bound, list(oracle_plugin._LIVE_PROVIDERS))
                 self.assertEqual(bound.health()["write_drops"], ZERO)
                 self.tearDown()
 
-    def test_operator_provider_without_a_configuration_still_reports_no_usable_provider(self):
+    def test_operator_provider_without_a_configuration_still_reports_no_usable_provider(
+        self,
+    ):
         bound = oracle_plugin.OracleMemoryProvider()  # never initialized
         bound._scope_id = GLOBAL
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
@@ -540,12 +632,18 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
     provider can take is no loss: one WARNING and one count were given for a
     row no configuration of this process would have written."""
 
-    USAGE = (("used", ""), ("loaded", ""), ("used", "sess-ended"), ("loaded", "sess-ended"))
+    USAGE = (
+        ("used", ""),
+        ("loaded", ""),
+        ("used", "sess-ended"),
+        ("loaded", "sess-ended"),
+    )
 
     def _bound_providers(self):
         """Each way the hook ends without a provider to hand the event to:
         the name, and a function that returns the bound provider and the
         mocked driver to run it under (None for one that needs none)."""
+
         def live_user():
             return _live_provider("sess-user", ALICE), None
 
@@ -586,12 +684,18 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
         for name, make in self._bound_providers().items():
             for capture in USAGE_CAPTURE_OFF:
                 for action, sid in self.USAGE:
-                    with self.subTest(bound=name, capture=capture, action=action, session_id=sid):
+                    with self.subTest(
+                        bound=name, capture=capture, action=action, session_id=sid
+                    ):
                         bound, driver = make()
                         bound._tuning = _capture(*capture)
-                        with self._fired(bound, driver) as usage_row, \
-                                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
-                            bound.on_skill_lifecycle(action, skill_name="probe", session_id=sid)
+                        with (
+                            self._fired(bound, driver) as usage_row,
+                            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                        ):
+                            bound.on_skill_lifecycle(
+                                action, skill_name="probe", session_id=sid
+                            )
                         usage_row.assert_not_called()
                         self.assertIsNone(bound._write_worker)
                         self.assertEqual(bound.health()["write_drops"], ZERO)
@@ -604,8 +708,10 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
         self.assertNotIn("skill_usage", oracle_plugin._CAPTURE_DEFAULT)
         bound = oracle_plugin.OracleMemoryProvider()
         self.assertIsNone(bound._tuning)
-        with patch.object(oracle_plugin, "_CAPTURE", oracle_plugin._CAPTURE_DEFAULT), \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(oracle_plugin, "_CAPTURE", oracle_plugin._CAPTURE_DEFAULT),
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             bound.on_skill_lifecycle("used", skill_name="probe")
         self.assertEqual(bound.health()["write_drops"], ZERO)
 
@@ -615,12 +721,20 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
         for name, make in self._bound_providers().items():
             for capture in (("skill_usage",), ("turn", "session", "skill_usage")):
                 for action, sid in self.USAGE:
-                    with self.subTest(bound=name, capture=capture, action=action, session_id=sid):
+                    with self.subTest(
+                        bound=name, capture=capture, action=action, session_id=sid
+                    ):
                         bound, driver = make()
                         bound._tuning = _capture(*capture)
-                        with self._fired(bound, driver) as usage_row, \
-                                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
-                            bound.on_skill_lifecycle(action, skill_name="probe", session_id=sid)
+                        with (
+                            self._fired(bound, driver) as usage_row,
+                            self.assertLogs(
+                                oracle_plugin.logger, level="WARNING"
+                            ) as cm,
+                        ):
+                            bound.on_skill_lifecycle(
+                                action, skill_name="probe", session_id=sid
+                            )
                         self.assert_reported_once(cm, action, "probe")
                         usage_row.assert_not_called()
                         self.assertEqual(bound.health()["write_drops"], ONE_EVENT)
@@ -636,7 +750,9 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
     def test_setting_read_is_the_bound_provider_s_own_when_it_is_off(self):
         # No provider is there to ask, so the bound one answers. A peer that
         # cannot take the event does not make it a loss with its own setting.
-        bound, peer = self._bound_beside_a_user_peer(("turn", "session"), ("skill_usage",))
+        bound, peer = self._bound_beside_a_user_peer(
+            ("turn", "session"), ("skill_usage",)
+        )
         with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             bound.on_skill_lifecycle("used", skill_name="probe")
         self.assertEqual(bound.health()["write_drops"], ZERO)
@@ -644,15 +760,21 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
 
     def test_setting_read_is_the_bound_provider_s_own_when_it_is_on(self):
         # ... and does not hide one either.
-        bound, peer = self._bound_beside_a_user_peer(("skill_usage",), ("turn", "session"))
-        with patch.object(oracle_plugin, "_CAPTURE", oracle_plugin._CAPTURE_DEFAULT), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        bound, peer = self._bound_beside_a_user_peer(
+            ("skill_usage",), ("turn", "session")
+        )
+        with (
+            patch.object(oracle_plugin, "_CAPTURE", oracle_plugin._CAPTURE_DEFAULT),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             bound.on_skill_lifecycle("used", skill_name="probe")
         self.assert_reported_once(cm, "used", "probe")
         self.assertEqual(bound.health()["write_drops"], ONE_EVENT)
         self.assertEqual(peer.health()["write_drops"], ZERO)
 
-    def test_with_a_provider_that_writes_skill_events_live_the_event_is_skipped_as_before(self):
+    def test_with_a_provider_that_writes_skill_events_live_the_event_is_skipped_as_before(
+        self,
+    ):
         # The other outcome of the same event, unchanged: handed to the
         # eligible peer, which skips it without a word, a count or a row.
         for action, sid in self.USAGE:
@@ -661,9 +783,15 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
                 bound._tuning = _capture("turn", "session")
                 peer = _live_provider("sess-op", GLOBAL)
                 peer._tuning = _capture("turn", "session")
-                with patch.object(peer, "_insert") as peer_row, \
-                        patch.object(peer, "_on_skill_lifecycle_impl", wraps=peer._on_skill_lifecycle_impl) as peer_hook, \
-                        self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                with (
+                    patch.object(peer, "_insert") as peer_row,
+                    patch.object(
+                        peer,
+                        "_on_skill_lifecycle_impl",
+                        wraps=peer._on_skill_lifecycle_impl,
+                    ) as peer_hook,
+                    self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+                ):
                     bound.on_skill_lifecycle(action, skill_name="probe", session_id=sid)
                 peer_hook.assert_called_once()
                 peer_row.assert_not_called()
@@ -683,9 +811,15 @@ class TestUsageEventWhileUsageCaptureIsOff(_LiveSetCase):
                     with self.subTest(bound=name, capture=capture, action=action):
                         bound, driver = make()
                         bound._tuning = _capture(*capture)
-                        with self._fired(bound, driver), \
-                                patch.object(bound, "_insert_many", return_value=[]) as rows, \
-                                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+                        with (
+                            self._fired(bound, driver),
+                            patch.object(
+                                bound, "_insert_many", return_value=[]
+                            ) as rows,
+                            self.assertLogs(
+                                oracle_plugin.logger, level="WARNING"
+                            ) as cm,
+                        ):
                             bound.on_skill_lifecycle(action, "some-skill")
                             self.assertEqual(_join_writers(self, bound), 0)
                         self.assert_reported_once(cm, action, "some-skill")
@@ -711,13 +845,23 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
     def _undeliverable(self, bound, events=1):
         """*events* skill events of no live session reach *bound* and no
         provider can write them: each is reported."""
-        with _skill_home(), self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            _skill_home(),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             for _ in range(events):
-                bound.on_skill_lifecycle("edited", "some-skill", session_id="sess-ended")
+                bound.on_skill_lifecycle(
+                    "edited", "some-skill", session_id="sess-ended"
+                )
         msgs = _messages(cm)
         self.assertEqual(len(msgs), events, msgs)  # every time
         for msg in msgs:
-            self.assertTrue(msg.startswith("on_skill_lifecycle: dropping edited event for skill 'some-skill'"), msg)
+            self.assertTrue(
+                msg.startswith(
+                    "on_skill_lifecycle: dropping edited event for skill 'some-skill'"
+                ),
+                msg,
+            )
         return msgs
 
     def _replies(self, p):
@@ -738,7 +882,9 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
         bound = _live_provider("sess-user", ALICE)
         msgs = self._undeliverable(bound, events=3)
         self.assertIn("this provider is user-scoped", msgs[0])
-        self.assertEqual(bound.health()["write_drops"], {"background": 0, "lifecycle": 3})
+        self.assertEqual(
+            bound.health()["write_drops"], {"background": 0, "lifecycle": 3}
+        )
         self.assertEqual(bound.health()["scope"], "user")
 
     def test_tool_replies_of_the_user_scoped_provider_carry_no_note_for_it(self):
@@ -757,7 +903,9 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
         got = json.loads(bound.handle_tool_call("oracle_search", {"query": "x"}))
         self.assertEqual(sorted(got), ["error"])
 
-    def test_what_the_users_own_session_lost_is_still_in_the_note_without_the_skill_events(self):
+    def test_what_the_users_own_session_lost_is_still_in_the_note_without_the_skill_events(
+        self,
+    ):
         bound = _live_provider("sess-user", ALICE)
         self._undeliverable(bound, events=3)
         bound._record_drop("background")
@@ -773,7 +921,9 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
             self.assertNotIn("lifecycle", note, name)
             noted += 1
         self.assertGreaterEqual(noted, len(TOOLS) - 1)
-        self.assertEqual(bound.health()["write_drops"], {"background": 2, "lifecycle": 3})
+        self.assertEqual(
+            bound.health()["write_drops"], {"background": 2, "lifecycle": 3}
+        )
         self.assertEqual(bound.health()["write_failures"], 1)
 
     def test_summary_of_the_user_scoped_provider_leaves_it_out(self):
@@ -783,7 +933,9 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
         with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
             bound.on_session_end([{"role": "user", "content": "a session that ends"}])
             bound.shutdown()
-        self.assertEqual(bound.health()["write_drops"], {"background": 0, "lifecycle": 2})  # still there
+        self.assertEqual(
+            bound.health()["write_drops"], {"background": 0, "lifecycle": 2}
+        )  # still there
 
     def test_summary_states_what_the_users_own_session_lost_and_only_that(self):
         bound = _live_provider("sess-user", ALICE)
@@ -793,7 +945,10 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
             bound.on_session_end([])
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1, msgs)
-        self.assertTrue(msgs[0].startswith(SUMMARY + "session end: 1 write(s) dropped or failed"), msgs[0])
+        self.assertTrue(
+            msgs[0].startswith(SUMMARY + "session end: 1 write(s) dropped or failed"),
+            msgs[0],
+        )
         self.assertIn("(write_drops: background=1; write_failures=0)", msgs[0])
         self.assertNotIn("lifecycle", msgs[0])
         self.assertIn("session=sess-user", msgs[0])
@@ -807,11 +962,15 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
             bound.on_session_end([])
             with _skill_home():
-                bound.on_skill_lifecycle("edited", "some-skill", session_id="sess-ended")
+                bound.on_skill_lifecycle(
+                    "edited", "some-skill", session_id="sess-ended"
+                )
             bound.on_session_end([])
         summaries = [m for m in _messages(cm) if m.startswith(SUMMARY)]
         self.assertEqual(len(summaries), 1, _messages(cm))
-        self.assertEqual(len(_messages(cm)), 2)  # that summary, and the event's own WARNING
+        self.assertEqual(
+            len(_messages(cm)), 2
+        )  # that summary, and the event's own WARNING
 
     def test_operator_provider_states_its_skill_event_count_as_before(self):
         # The contrast: skill rows are the operator's, so an operator-level
@@ -824,12 +983,19 @@ class TestCountOfAnEventThatIsNoSessionsOwn(_LiveSetCase):
                 msgs = self._undeliverable(bound)
                 self.assertIn("no usable Oracle provider in this process", msgs[0])
                 self.assertEqual(bound.health()["write_drops"], ONE_EVENT)
-                got = json.loads(bound.handle_tool_call("oracle_search", {"query": "x"}))
-                self.assertEqual(got[WRITE_LOSS], self.NOTE % ("background=0 lifecycle=1", 0))
+                got = json.loads(
+                    bound.handle_tool_call("oracle_search", {"query": "x"})
+                )
+                self.assertEqual(
+                    got[WRITE_LOSS], self.NOTE % ("background=0 lifecycle=1", 0)
+                )
                 with self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
                     bound.on_session_end([])
                 self.assertEqual(len(_messages(cm)), 1, _messages(cm))
-                self.assertIn("(write_drops: background=0 lifecycle=1; write_failures=0)", _messages(cm)[0])
+                self.assertIn(
+                    "(write_drops: background=0 lifecycle=1; write_failures=0)",
+                    _messages(cm)[0],
+                )
                 self.assertIn("1 write(s) dropped or failed", _messages(cm)[0])
                 self.tearDown()
 
@@ -847,27 +1013,39 @@ class TestOnlySkillEventsLeaveAUserScopedProvider(_LiveSetCase):
         self.assertIs(bound._live_provider_for("sess-op"), bound)
         self.assertIs(bound._live_provider_for("", skill_events=True), peer)
 
-    def test_memory_row_of_a_stopped_user_scoped_provider_never_reaches_another_scope(self):
+    def test_memory_row_of_a_stopped_user_scoped_provider_never_reaches_another_scope(
+        self,
+    ):
         bound, driver = _shut_down_provider(self, "sess-user", ALICE)
         operator = _live_provider("sess-op", GLOBAL)
         bob = _live_provider("sess-bob", BOB)
         self.assertIsNone(bound._live_provider_for("sess-user"))
-        with driver.patched(bound), \
-                patch.object(operator, "_queue_background_insert") as operator_queue, \
-                patch.object(bob, "_queue_background_insert") as bob_queue, \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            driver.patched(bound),
+            patch.object(operator, "_queue_background_insert") as operator_queue,
+            patch.object(bob, "_queue_background_insert") as bob_queue,
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             bound._queue_background_insert(
-                memory_id="m1", session_id="sess-user", role="user", content="private",
-                target="memory", metadata={"kind": "turn"},
+                memory_id="m1",
+                session_id="sess-user",
+                role="user",
+                content="private",
+                target="memory",
+                metadata={"kind": "turn"},
             )
         operator_queue.assert_not_called()
         bob_queue.assert_not_called()
         self.assertEqual(driver.pool_constructor.call_count, 1)
         msgs = _messages(cm)
         self.assertEqual(len(msgs), 1, msgs)
-        self.assertTrue(msgs[0].startswith("oracle background insert dropped:"), msgs[0])
+        self.assertTrue(
+            msgs[0].startswith("oracle background insert dropped:"), msgs[0]
+        )
         self.assertNotIn("private", msgs[0])
-        self.assertEqual(bound.health()["write_drops"], {"background": 1, "lifecycle": 0})
+        self.assertEqual(
+            bound.health()["write_drops"], {"background": 1, "lifecycle": 0}
+        )
 
 
 if __name__ == "__main__":

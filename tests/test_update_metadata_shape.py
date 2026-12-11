@@ -49,6 +49,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
+
 # One host's environment, so get_host_id() on the stamping route reads a
 # temporary home and never this machine's.
 from tests.test_backfill_scan import _identity  # noqa: E402
@@ -115,7 +116,7 @@ def _provider(stored=None, empty=False, rowcount=1, refuse_shape_read=False):
             # just updated.
             cur.rowcount = 0
             if refuse_shape_read:
-                raise RuntimeError("ORA-00904: \"JSON_TYPE\": invalid identifier")
+                raise RuntimeError('ORA-00904: "JSON_TYPE": invalid identifier')
 
     def fetchall():
         if sent and SHAPE_SQL in sent[-1][0]:
@@ -191,7 +192,9 @@ class TestTagsAreNotReportedOnADocumentThatCannotTakeThem(unittest.TestCase):
         p_both, _, _ = _provider(stored=["ops"])
         tags_only = _update(p_tags, memory_id=MID, tags=["ops"])
         both = _update(p_both, memory_id=MID, content=TEXT, tags=["ops"])
-        reason = oracle_plugin._metadata_shape_refusal(MID, "ARRAY", content_stored=False)
+        reason = oracle_plugin._metadata_shape_refusal(
+            MID, "ARRAY", content_stored=False
+        )
         reason = reason.split("Nothing was changed.")[0]
         self.assertIn(reason, tags_only)
         self.assertIn(reason, both)
@@ -263,7 +266,9 @@ class TestHowTheQuestionIsAsked(unittest.TestCase):
         # stood there before it, and the read sees the uncommitted row.
         p, sent, _ = _provider(stored=["ops"])
         _update(p, memory_id=MID, tags=["ops"])
-        kinds = [sql.split()[0].upper() if sql != "COMMIT" else "COMMIT" for sql, _ in sent]
+        kinds = [
+            sql.split()[0].upper() if sql != "COMMIT" else "COMMIT" for sql, _ in sent
+        ]
         self.assertEqual(kinds, ["UPDATE", "SELECT", "COMMIT"])
 
     def test_the_read_is_bound_to_the_same_row_as_the_update(self):
@@ -321,8 +326,11 @@ class TestHowTheQuestionIsAsked(unittest.TestCase):
         p, sent, _ = _provider(stored=["ops"])
         p._similar_rows = MagicMock(return_value=[])
         with _identity():
-            reply = json.loads(p.handle_tool_call(
-                "oracle_add", {"memory_id": MID, "content": TEXT, "tags": ["ops"]}))
+            reply = json.loads(
+                p.handle_tool_call(
+                    "oracle_add", {"memory_id": MID, "content": TEXT, "tags": ["ops"]}
+                )
+            )
         self.assertTrue(reply["upserted"])
         self.assertEqual(len(_statements(sent, SHAPE_SQL)), 1)
         self.assertIn("ARRAY", json.dumps(reply))
@@ -346,13 +354,19 @@ class TestTheShapeNames(unittest.TestCase):
         # The live run of #138 measured it: a JSON number comes back from the
         # thin driver as a Decimal, which is neither an int nor a float, and
         # a row holding one was reported as updated until this was named.
-        self.assertEqual(oracle_plugin._metadata_shape_name(decimal.Decimal("17")), "NUMBER")
-        self.assertEqual(oracle_plugin._metadata_shape_name(decimal.Decimal("1.5")), "NUMBER")
+        self.assertEqual(
+            oracle_plugin._metadata_shape_name(decimal.Decimal("17")), "NUMBER"
+        )
+        self.assertEqual(
+            oracle_plugin._metadata_shape_name(decimal.Decimal("1.5")), "NUMBER"
+        )
 
     def test_the_date_types_of_a_json_document_have_names_too(self):
         # datetime before date: a datetime is a date.
         self.assertEqual(
-            oracle_plugin._metadata_shape_name(datetime(2026, 12, 11, 2, 0)), "TIMESTAMP")
+            oracle_plugin._metadata_shape_name(datetime(2026, 12, 11, 2, 0)),
+            "TIMESTAMP",
+        )
         self.assertEqual(oracle_plugin._metadata_shape_name(date(2026, 12, 11)), "DATE")
 
     def test_text_and_lobs_are_decoded_first(self):

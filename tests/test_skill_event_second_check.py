@@ -47,9 +47,14 @@ def session_kwargs(home, platform="webhook", **over):
     kwargs = {
         "platform": platform,
         "gateway_session_key": f"agent:main:{platform}:webhook:webhook:v2:KEYMARK:webhook:ROUTEMARK",
-        "user_id": "webhook:USERMARK", "user_name": "ROUTEMARK",
-        "chat_id": "webhook:v2:CHATMARK", "chat_name": "webhook/ROUTEMARK", "chat_type": "webhook",
-        "agent_context": "primary", "agent_identity": "default", "agent_workspace": "hermes",
+        "user_id": "webhook:USERMARK",
+        "user_name": "ROUTEMARK",
+        "chat_id": "webhook:v2:CHATMARK",
+        "chat_name": "webhook/ROUTEMARK",
+        "chat_type": "webhook",
+        "agent_context": "primary",
+        "agent_identity": "default",
+        "agent_workspace": "hermes",
         "hermes_home": str(home),
     }
     kwargs.update(over)
@@ -60,20 +65,43 @@ def session_kwargs(home, platform="webhook", **over):
 def settings(no_memory=None, mode=None, **more):
     """The profile's settings as the provider reads them: the three database
     settings as placeholders, and the two under test."""
-    secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM", **more}
+    secrets = {
+        "OCI_DB_PASSWORD": "pw",
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        **more,
+    }
     if no_memory is not None:
         secrets[SETTING] = no_memory
     if mode is not None:
         secrets["HERMES_ORACLE_SCOPE_MODE"] = mode
-    with patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)), \
-            patch.dict(os.environ, {}, clear=False):
-        for name in (SETTING, "HERMES_ORACLE_SCOPE_MODE", "HERMES_ORACLE_SCOPE_API_SESSION",
-                     "HERMES_ORACLE_OPTIONAL_RULES", "HERMES_ORACLE_CAPTURE"):
+    with (
+        patch.object(
+            oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+        ),
+        patch.dict(os.environ, {}, clear=False),
+    ):
+        for name in (
+            SETTING,
+            "HERMES_ORACLE_SCOPE_MODE",
+            "HERMES_ORACLE_SCOPE_API_SESSION",
+            "HERMES_ORACLE_OPTIONAL_RULES",
+            "HERMES_ORACLE_CAPTURE",
+        ):
             os.environ.pop(name, None)
         yield
 
 
-def start(home, session_id=SID, *, provider=None, no_memory=None, mode=None, more=None, **kwargs):
+def start(
+    home,
+    session_id=SID,
+    *,
+    provider=None,
+    no_memory=None,
+    mode=None,
+    more=None,
+    **kwargs,
+):
     """initialize() with the pool build replaced: a provider that gets as far
     as the pool build gets a mock pool and is registered as live, as the real
     build does. Returns (provider, the pool-build mock)."""
@@ -86,8 +114,10 @@ def start(home, session_id=SID, *, provider=None, no_memory=None, mode=None, mor
         oracle_plugin._register_live_provider(p)
 
     kwargs.setdefault("hermes_home", str(home))
-    with settings(no_memory, mode, **(more or {})), \
-            patch.object(p, "_initialize_pool_locked", side_effect=build) as pool_build:
+    with (
+        settings(no_memory, mode, **(more or {})),
+        patch.object(p, "_initialize_pool_locked", side_effect=build) as pool_build,
+    ):
         p.initialize(session_id, **kwargs)
     return p, pool_build
 
@@ -128,7 +158,9 @@ class _Case(unittest.TestCase):
     def webhook(self, session_id=SID, platform="webhook", **over):
         """A provider refused for its platform; the line of the refusal is taken here."""
         with self.assertLogs(oracle_plugin.logger, level="WARNING"):
-            p, pool_build = start(self.home, session_id, **session_kwargs(self.home, platform), **over)
+            p, pool_build = start(
+                self.home, session_id, **session_kwargs(self.home, platform), **over
+            )
         pool_build.assert_not_called()
         return p
 
@@ -148,7 +180,9 @@ class _Case(unittest.TestCase):
         """p's writer threads are created but not started: the test starts each
         one when it chooses, so no writer runs on its own."""
         held = []
-        patcher = patch.object(p, "_start_sync_thread", side_effect=lambda t: (held.append(t), True)[1])
+        patcher = patch.object(
+            p, "_start_sync_thread", side_effect=lambda t: (held.append(t), True)[1]
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         return held
@@ -174,10 +208,11 @@ class TestTheSecondCheck(_Case):
 
     def setUp(self):
         super().setUp()
-        self.parent = self.webhook()          # SID, refused for its platform
-        self.other = self.healthy()           # tg-1, serves, writes skill events
-        self.other._tuning = dict(self.other._tuning,
-                                  capture=frozenset({"turn", "session", "skill_usage"}))
+        self.parent = self.webhook()  # SID, refused for its platform
+        self.other = self.healthy()  # tg-1, serves, writes skill events
+        self.other._tuning = dict(
+            self.other._tuning, capture=frozenset({"turn", "session", "skill_usage"})
+        )
         for name in ("_sync_skills_module",):
             patcher = patch.object(oracle_plugin, name, fake_sync)
             patcher.start()
@@ -209,10 +244,14 @@ class TestTheSecondCheck(_Case):
             return real_route(*args, **kwargs)
 
         impl = MagicMock()
-        with patch.object(other, "_live_provider_for", new=held_route), \
-                patch.object(other, "_on_skill_lifecycle_impl", impl):
+        with (
+            patch.object(other, "_live_provider_for", new=held_route),
+            patch.object(other, "_on_skill_lifecycle_impl", impl),
+        ):
             t = self.event(other, "edited", "child-x", "pdf-l1")
-            self.assertTrue(entered.wait(10), "the event never reached the routing step")
+            self.assertTrue(
+                entered.wait(10), "the event never reached the routing step"
+            )
             self.refuse("child-x")
             release.set()
             t.join(10)
@@ -255,15 +294,27 @@ class TestTheSecondCheck(_Case):
             return real_route(*args, **kwargs)
 
         with patch.object(queuer, "_live_provider_for", new=held_route):
-            t = threading.Thread(target=queuer._queue_background_insert, kwargs={
-                "memory_id": "skill_hand", "session_id": "child-x", "role": "fact",
-                "content": "[skill_usage] [skill:pdf-l3] [action:used] [ts:x] [session:child-x] x",
-                "target": "memory", "metadata": {"kind": "skill_usage", "skill": "pdf-l3", "action": "used"},
-                "embed": False,
-            })
+            t = threading.Thread(
+                target=queuer._queue_background_insert,
+                kwargs={
+                    "memory_id": "skill_hand",
+                    "session_id": "child-x",
+                    "role": "fact",
+                    "content": "[skill_usage] [skill:pdf-l3] [action:used] [ts:x] [session:child-x] x",
+                    "target": "memory",
+                    "metadata": {
+                        "kind": "skill_usage",
+                        "skill": "pdf-l3",
+                        "action": "used",
+                    },
+                    "embed": False,
+                },
+            )
             t.daemon = True
             t.start()
-            self.assertTrue(entered.wait(10), "the row never reached the hand-over step")
+            self.assertTrue(
+                entered.wait(10), "the row never reached the hand-over step"
+            )
             self.refuse("child-x")
             release.set()
             t.join(10)
@@ -290,7 +341,9 @@ class TestTheSecondCheck(_Case):
             t = threading.Thread(target=queuer._queue_memory_mirror, args=(unit,))
             t.daemon = True
             t.start()
-            self.assertTrue(entered.wait(10), "the mirror never reached the hand-over step")
+            self.assertTrue(
+                entered.wait(10), "the mirror never reached the hand-over step"
+            )
             self.refuse("child-x")
             release.set()
             t.join(10)
@@ -311,8 +364,10 @@ class TestTheSecondCheck(_Case):
             return real_schedule(*args, **kwargs)
 
         ingest = MagicMock()
-        with patch.object(other, "_schedule_skill_lifecycle", new=held_schedule), \
-                patch.object(other, "_skill_ingest_once", ingest):
+        with (
+            patch.object(other, "_schedule_skill_lifecycle", new=held_schedule),
+            patch.object(other, "_skill_ingest_once", ingest),
+        ):
             t = self.event(other, "edited", "child-x", "pdf-l5")
             self.assertTrue(entered.wait(10), "the event never reached the scheduler")
             self.refuse("child-x")
@@ -339,16 +394,22 @@ class TestTheSecondCheck(_Case):
             return False  # this provider cannot start its writer
 
         ingest = MagicMock()
-        with patch.object(other, "_start_sync_thread", new=refusing_start), \
-                patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule), \
-                patch.object(peer, "_skill_ingest_once", ingest):
+        with (
+            patch.object(other, "_start_sync_thread", new=refusing_start),
+            patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule),
+            patch.object(peer, "_skill_ingest_once", ingest),
+        ):
             t = self.event(other, "edited", "child-x", "pdf-l6")
             self.assertTrue(entered.wait(10), "the writer never reached the start step")
             self.refuse("child-x")
             release.set()
             t.join(10)
         self.assertFalse(t.is_alive())
-        self.assertEqual(schedules, [], "the event was handed to another provider for a refused session")
+        self.assertEqual(
+            schedules,
+            [],
+            "the event was handed to another provider for a refused session",
+        )
         self.run_captured(peer_held)
         ingest.assert_not_called()
 
@@ -385,26 +446,36 @@ class TestTheSecondCheck(_Case):
         held = self.capture_starts(other)
         ingest = MagicMock()
         with patch.object(other, "_skill_ingest_once", ingest):
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-l7", session_id="child-x")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-l7", session_id="child-x"
+            )
             self.assertEqual(len(held), 1)
             self.refuse("child-x")
             held[0].run()  # the writer runs with the refusal kept
         ingest.assert_not_called()
-        self.assertNotIn(other._lifecycle_key("pdf-l7"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
+        self.assertNotIn(
+            other._lifecycle_key("pdf-l7"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
 
     def test_the_coalesced_event_of_a_refused_session_is_dropped(self):
         other = self.other
         entered, release, calls, ingest = self.blocked_writer(other, "pdf-l8", "")
         try:
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-l8", session_id="child-x")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-l8", session_id="child-x"
+            )
             self.refuse("child-x")
         finally:
             release.set()
         self.join_threads([other._sync_threads[0]])
-        self.assertEqual(len(calls), 1, "the coalesced event of a refused session was written")
+        self.assertEqual(
+            len(calls), 1, "the coalesced event of a refused session was written"
+        )
         self.assertEqual(ingest.call_count, 1)
 
-    def test_the_coalesced_event_of_a_refused_session_is_not_handed_to_another_provider(self):
+    def test_the_coalesced_event_of_a_refused_session_is_not_handed_to_another_provider(
+        self,
+    ):
         other, peer = self.other, self.healthy(session_id="tg-2", user_id="43")
         peer_held = self.capture_starts(peer)
         schedules = []
@@ -415,18 +486,26 @@ class TestTheSecondCheck(_Case):
             return real_peer_schedule(*args, **kwargs)
 
         peer_ingest = MagicMock()
-        with patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule), \
-                patch.object(peer, "_skill_ingest_once", peer_ingest):
-            entered, release, calls, ingest = self.blocked_writer(other, "pdf-l9", "child-a")
+        with (
+            patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule),
+            patch.object(peer, "_skill_ingest_once", peer_ingest),
+        ):
+            entered, release, calls, ingest = self.blocked_writer(
+                other, "pdf-l9", "child-a"
+            )
             try:
-                peer.on_skill_lifecycle(action="edited", skill_name="pdf-l9", session_id="child-x")
+                peer.on_skill_lifecycle(
+                    action="edited", skill_name="pdf-l9", session_id="child-x"
+                )
                 schedules.clear()  # the fold above is the coalescing, not a hand-over
                 self.refuse("child-x")
             finally:
                 release.set()
             self.join_threads([other._sync_threads[0]])
             self.run_captured(peer_held)
-        self.assertEqual(schedules, [], "the coalesced event was handed on for a refused session")
+        self.assertEqual(
+            schedules, [], "the coalesced event was handed on for a refused session"
+        )
         peer_ingest.assert_not_called()
 
     def test_the_coalesced_event_of_a_refused_session_is_not_rerouted(self):
@@ -440,11 +519,17 @@ class TestTheSecondCheck(_Case):
             return real_peer_schedule(*args, **kwargs)
 
         peer_ingest = MagicMock()
-        with patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule), \
-                patch.object(peer, "_skill_ingest_once", peer_ingest):
-            entered, release, calls, ingest = self.blocked_writer(other, "pdf-l10", "child-a")
+        with (
+            patch.object(peer, "_schedule_skill_lifecycle", new=spy_schedule),
+            patch.object(peer, "_skill_ingest_once", peer_ingest),
+        ):
+            entered, release, calls, ingest = self.blocked_writer(
+                other, "pdf-l10", "child-a"
+            )
             try:
-                other.on_skill_lifecycle(action="edited", skill_name="pdf-l10", session_id="child-x")
+                other.on_skill_lifecycle(
+                    action="edited", skill_name="pdf-l10", session_id="child-x"
+                )
                 self.refuse("child-x")
                 other._write_stop.set()  # this provider has stopped
             finally:
@@ -452,12 +537,16 @@ class TestTheSecondCheck(_Case):
             self.join_threads([other._sync_threads[0]])
             self.run_captured(peer_held)
             other._write_stop.clear()
-        self.assertEqual(schedules, [], "the coalesced event was rerouted for a refused session")
+        self.assertEqual(
+            schedules, [], "the coalesced event was rerouted for a refused session"
+        )
         peer_ingest.assert_not_called()
 
     # -- where an event ends because no provider can take it ------------------
 
-    def test_the_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(self):
+    def test_the_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(
+        self,
+    ):
         other = self.other
         entered, release = threading.Event(), threading.Event()
 
@@ -466,8 +555,10 @@ class TestTheSecondCheck(_Case):
             release.wait(10)
             return False  # this provider cannot start its writer
 
-        with patch.object(other, "_start_sync_thread", new=refusing_start), \
-                self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+        with (
+            patch.object(other, "_start_sync_thread", new=refusing_start),
+            self.assertNoLogs(oracle_plugin.logger, level="WARNING"),
+        ):
             t = self.event(other, "edited", "child-x", "pdf-e1")
             self.assertTrue(entered.wait(10), "the writer never reached the start step")
             self.refuse("child-x")
@@ -476,7 +567,9 @@ class TestTheSecondCheck(_Case):
         self.assertFalse(t.is_alive())
         self.assertEqual(other.health()["write_drops"]["lifecycle"], 0)
 
-    def test_the_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(self):
+    def test_the_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(
+        self,
+    ):
         other = self.other
         entered, release = threading.Event(), threading.Event()
 
@@ -485,8 +578,10 @@ class TestTheSecondCheck(_Case):
             release.wait(10)
             return False  # this provider cannot start its writer
 
-        with patch.object(other, "_start_sync_thread", new=refusing_start), \
-                self.assertLogs(oracle_plugin.logger, level="WARNING") as cm:
+        with (
+            patch.object(other, "_start_sync_thread", new=refusing_start),
+            self.assertLogs(oracle_plugin.logger, level="WARNING") as cm,
+        ):
             t = self.event(other, "edited", "child-mem", "pdf-e2")
             self.assertTrue(entered.wait(10), "the writer never reached the start step")
             release.set()
@@ -497,11 +592,15 @@ class TestTheSecondCheck(_Case):
         self.assertIn("provider shutting down and no live peer to route to", lines[0])
         self.assertEqual(other.health()["write_drops"]["lifecycle"], 1)
 
-    def test_the_coalesced_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(self):
+    def test_the_coalesced_event_of_a_refused_session_that_no_provider_takes_ends_without_a_line_or_a_count(
+        self,
+    ):
         other = self.other
         entered, release, calls, ingest = self.blocked_writer(other, "pdf-e3", "")
         try:
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-e3", session_id="child-x")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-e3", session_id="child-x"
+            )
             self.refuse("child-x")
             other._write_stop.set()  # this provider has stopped
         finally:
@@ -513,11 +612,15 @@ class TestTheSecondCheck(_Case):
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(other.health()["write_drops"]["lifecycle"], 0)
 
-    def test_the_coalesced_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(self):
+    def test_the_coalesced_event_of_a_session_that_has_memory_that_no_provider_takes_ends_with_the_line_and_one_count(
+        self,
+    ):
         other = self.other
         entered, release, calls, ingest = self.blocked_writer(other, "pdf-e4", "")
         try:
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-e4", session_id="child-mem")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-e4", session_id="child-mem"
+            )
             other._write_stop.set()  # this provider has stopped
         finally:
             release.set()
@@ -549,9 +652,13 @@ class TestTheSecondCheck(_Case):
         held = self.capture_starts(other)
         entered, release = threading.Event(), threading.Event()
         found = MagicMock(return_value=None)  # the real ingest stops here: no database
-        with self.held_write_at(other, entered, release), \
-                patch.object(other, "_find_skill_file", found):
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-l11", session_id="child-x")
+        with (
+            self.held_write_at(other, entered, release),
+            patch.object(other, "_find_skill_file", found),
+        ):
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-l11", session_id="child-x"
+            )
             held[0].start()  # the writer passes the loop's check
             self.assertTrue(entered.wait(10), "the writer never reached the write")
             self.refuse("child-x")
@@ -564,10 +671,16 @@ class TestTheSecondCheck(_Case):
         other = self.other
         held = self.capture_starts(other)
         entered, release = threading.Event(), threading.Event()
-        found = MagicMock(return_value=Path("/nonexistent/SKILL.md"))  # the archive stops here
-        with self.held_write_at(other, entered, release), \
-                patch.object(other, "_find_skill_file", found):
-            other.on_skill_lifecycle(action="archived", skill_name="pdf-l12", session_id="child-x")
+        found = MagicMock(
+            return_value=Path("/nonexistent/SKILL.md")
+        )  # the archive stops here
+        with (
+            self.held_write_at(other, entered, release),
+            patch.object(other, "_find_skill_file", found),
+        ):
+            other.on_skill_lifecycle(
+                action="archived", skill_name="pdf-l12", session_id="child-x"
+            )
             held[0].start()
             self.assertTrue(entered.wait(10), "the writer never reached the write")
             self.refuse("child-x")
@@ -578,30 +691,44 @@ class TestTheSecondCheck(_Case):
 
     # -- the fold rule: what a folded write is carried out for ----------------
 
-    def test_a_folded_write_is_carried_out_when_one_of_its_events_names_a_session_that_has_memory(self):
+    def test_a_folded_write_is_carried_out_when_one_of_its_events_names_a_session_that_has_memory(
+        self,
+    ):
         other = self.other
         entered, release, calls, ingest = self.blocked_writer(other, "pdf-f1", "")
         try:
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-f1", session_id="child-x")
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-f1", session_id="child-a")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-f1", session_id="child-x"
+            )
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-f1", session_id="child-a"
+            )
             self.refuse("child-x")  # child-a is not refused: the write is carried out
         finally:
             release.set()
         self.join_threads([other._sync_threads[0]])
         self.assertEqual(ingest.call_count, 2)  # the first write and the folded one
 
-    def test_a_folded_write_is_dropped_only_when_every_one_of_its_events_names_a_refused_session(self):
+    def test_a_folded_write_is_dropped_only_when_every_one_of_its_events_names_a_refused_session(
+        self,
+    ):
         other = self.other
         entered, release, calls, ingest = self.blocked_writer(other, "pdf-f2", "")
         try:
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-f2", session_id="child-x")
-            other.on_skill_lifecycle(action="edited", skill_name="pdf-f2", session_id="child-y")
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-f2", session_id="child-x"
+            )
+            other.on_skill_lifecycle(
+                action="edited", skill_name="pdf-f2", session_id="child-y"
+            )
             self.refuse("child-x")
             self.refuse("child-y")
         finally:
             release.set()
         self.join_threads([other._sync_threads[0]])
-        self.assertEqual(ingest.call_count, 1, "a folded write of refused sessions was carried out")
+        self.assertEqual(
+            ingest.call_count, 1, "a folded write of refused sessions was carried out"
+        )
 
     def test_an_event_that_names_no_session_is_carried_out_as_before(self):
         other = self.other
@@ -613,7 +740,9 @@ class TestTheSecondCheck(_Case):
             self.assertEqual(len(held), 1)
             held[0].run()
         ingest.assert_called_once()
-        self.assertNotIn(other._lifecycle_key("pdf-f3"), oracle_plugin._LIFECYCLE_IN_FLIGHT)
+        self.assertNotIn(
+            other._lifecycle_key("pdf-f3"), oracle_plugin._LIFECYCLE_IN_FLIGHT
+        )
 
 
 if __name__ == "__main__":

@@ -73,8 +73,10 @@ def cron_api(record):
     pkg.__path__ = []
     mod = types.ModuleType("cron.execution_identity")
     if isinstance(record, Exception):
+
         def call():
             raise record
+
         mod.current_cron_execution = call
     else:
         mod.current_cron_execution = lambda: record
@@ -92,12 +94,21 @@ def cron_api_missing():
 def settings(**more):
     """The profile's settings as the provider reads them: database placeholders
     and the settings under test."""
-    secrets = {"OCI_DB_PASSWORD": "pw", "OCI_DB_DSN": "db_low", "OCI_DB_USER": "MEM", **more}
-    patcher = patch.object(oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d))
+    secrets = {
+        "OCI_DB_PASSWORD": "pw",
+        "OCI_DB_DSN": "db_low",
+        "OCI_DB_USER": "MEM",
+        **more,
+    }
+    patcher = patch.object(
+        oracle_plugin, "get_secret", side_effect=lambda n, d=None: secrets.get(n, d)
+    )
     return patcher
 
 
-def start(home, session_id=SID, platform="cron", setting=None, no_memory=None, **kwargs):
+def start(
+    home, session_id=SID, platform="cron", setting=None, no_memory=None, **kwargs
+):
     """initialize() with the pool build replaced. Returns (provider, pool_build)."""
     p = oracle_plugin.OracleMemoryProvider()
 
@@ -114,7 +125,10 @@ def start(home, session_id=SID, platform="cron", setting=None, no_memory=None, *
         more["HERMES_ORACLE_NO_MEMORY_PLATFORMS"] = no_memory
     kwargs.setdefault("hermes_home", str(home))
     kwargs.setdefault("agent_context", "cron")
-    with settings(**more), patch.object(p, "_initialize_pool_locked", side_effect=build) as pool_build:
+    with (
+        settings(**more),
+        patch.object(p, "_initialize_pool_locked", side_effect=build) as pool_build,
+    ):
         p.initialize(session_id, platform=platform, **kwargs)
     return p, pool_build
 
@@ -151,9 +165,12 @@ class _Case(unittest.TestCase):
         self.assertEqual(oracle_plugin._no_memory_known(session_id), SENTENCE)
         self.assertIn(SENTENCE, p.system_prompt_block())
         reply = oracle_plugin._make_registry_tool_handler("oracle_search")(
-            {"query": "PAYLOADMARK"}, session_id=session_id)
+            {"query": "PAYLOADMARK"}, session_id=session_id
+        )
         self.assertEqual(json.loads(reply), {"error": SENTENCE})
-        self.assertFalse((self.home / "oracle_backlog").exists(), "a local store was created")
+        self.assertFalse(
+            (self.home / "oracle_backlog").exists(), "a local store was created"
+        )
         return p
 
 
@@ -201,13 +218,20 @@ class TestTheSetting(_Case):
     def test_the_setting_serves_unscheduled_runs(self):
         # the last record is a run another scheduler provider fired for its
         # slot: the setting serves that install's runs too, slot or no slot
-        for record in (Record("direct", None), Record("builtin", None), Record("", SLOT),
-                       Record("chronos", SLOT)):
+        for record in (
+            Record("direct", None),
+            Record("builtin", None),
+            Record("", SLOT),
+            Record("chronos", SLOT),
+        ):
             with self.subTest(record=(record.source, record.scheduled_instant)):
                 reset_process_state()
                 with cron_api(record):
-                    p, pool_build = start(self.home, session_id=f"s-{record.source or 'empty'}",
-                                          setting="1")
+                    p, pool_build = start(
+                        self.home,
+                        session_id=f"s-{record.source or 'empty'}",
+                        setting="1",
+                    )
                 pool_build.assert_called_once()
                 self.assertEqual(p._no_memory, "")
                 self.assertFalse(p._refused)
@@ -298,14 +322,19 @@ class TestTheEdgeCases(_Case):
         # a delegated child arrives with the parent's id and, in its own
         # thread, may have no record of its own
         with cron_api(None):
-            child, child_build = start(self.home, session_id="cron-child-1",
-                                       parent_session_id=SID, agent_context="subagent")
+            child, child_build = start(
+                self.home,
+                session_id="cron-child-1",
+                parent_session_id=SID,
+                agent_context="subagent",
+            )
         child_build.assert_not_called()
         self.assertEqual(child._no_memory, SENTENCE)
         self.assertEqual(oracle_plugin._no_memory_known("cron-child-1"), SENTENCE)
         # and the announcement Hermes sends before the child starts is enough
-        oracle_plugin._on_subagent_start({"child_session_id": "cron-child-2",
-                                          "parent_session_id": SID})
+        oracle_plugin._on_subagent_start(
+            {"child_session_id": "cron-child-2", "parent_session_id": SID}
+        )
         self.assertEqual(oracle_plugin._no_memory_known("cron-child-2"), SENTENCE)
 
     def test_a_child_of_a_scheduled_run_is_served(self):
@@ -313,8 +342,12 @@ class TestTheEdgeCases(_Case):
             parent, parent_build = start(self.home)
         parent_build.assert_called_once()
         with cron_api(None):
-            child, child_build = start(self.home, session_id="cron-child-3",
-                                       parent_session_id=SID, agent_context="subagent")
+            child, child_build = start(
+                self.home,
+                session_id="cron-child-3",
+                parent_session_id=SID,
+                agent_context="subagent",
+            )
         child_build.assert_called_once()
         self.assertEqual(child._no_memory, "")
 
@@ -333,12 +366,14 @@ class TestTheDocumentedSentence(unittest.TestCase):
         section = text[start:] if nxt == -1 else text[start:nxt]
         blocks = re.findall(r"```text\n(.*?)```", section, flags=re.S)
         self.assertEqual(
-            len(blocks), 1,
+            len(blocks),
+            1,
             f"{readme.name}: expected one fenced block under '### Cron runs', found {len(blocks)}",
         )
         quoted = blocks[0].strip()
         given = oracle_plugin._CRON_REFUSAL
         self.assertEqual(
-            quoted, given,
+            quoted,
+            given,
             f"{readme.name} quotes {quoted!r} but the provider gives {given!r}",
         )
