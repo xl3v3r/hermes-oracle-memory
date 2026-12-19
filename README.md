@@ -626,7 +626,7 @@ oracle_get(tags=["handoff", "project:billing"])          # receiver: newest firs
 oracle_update(memory_id="handoff:billing:migration", tags=["handoff", "project:billing", "done"])
 ```
 
-Calling `oracle_add` again with the same `memory_id` updates the row in place (tags are kept unless you pass new ones). Tags are lower-cased; ids are 1–128 characters of letters, digits and `_ . : @ / -`.
+Calling `oracle_add` again with the same `memory_id` updates the row in place (tags are kept unless you pass new ones). Tags are lower-cased; a tag has at most 128 characters (enough for `session:<id>` with the id of a desktop session), a row at most 32 tags, and the tags of a row together at most 4,000 bytes as JSON, which is what a search reads them as. Ids are 1–128 characters of letters, digits and `_ . : @ / -`.
 
 ## Skills
 

@@ -2136,7 +2136,17 @@ def _skill_md_matches(root: Path, skill_name: str) -> list[Path]:
 # pull every row of a handoff set without vector search or the ONNX model.
 _MEMORY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/\-]{0,127}$")
 _MAX_TAGS = 32
-_MAX_TAG_LEN = 64
+# As long as a memory_id may be. The rules ask for a tag "session:<id>", and
+# the id of a desktop session ("local-" and 64 hexadecimal characters) makes
+# that tag 78 characters long. Tags live in metadata (JSON), so no column
+# width bounds one.
+_MAX_TAG_LEN = 128
+# A search reads a row's tags as one text (_TAGS_COLUMN), and that text holds
+# this many bytes. Tags that do not fit it are refused on a write: stored,
+# the row would come back from every search without its tags (oracle_get
+# and a tag filter would still see them). With tags of at most 64 characters
+# 32 of them always fitted; with 128 they need not.
+_TAGS_READ_BYTES = 4000
 # Tool-surface bounds (1.1.1.4). One oracle_add call stores at most
 # _ADD_MAX_FACTS facts of at most _MAX_FACT_CHARS characters each (longer text
 # belongs in oracle_chunk); oracle_search returns at most
@@ -2223,6 +2233,28 @@ def _normalize_tags(value: Any) -> list[str]:
     if len(out) > _MAX_TAGS:
         raise ValueError(f"too many tags (max {_MAX_TAGS})")
     return out
+
+
+def _tags_json_bytes(tags: Any) -> int:
+    """The bytes of *tags* as the database returns them: one JSON array
+    without spaces, in UTF-8."""
+    text = json.dumps(list(tags), ensure_ascii=False, separators=(",", ":"))
+    return len(text.encode("utf-8"))
+
+
+def _stored_tags(value: Any) -> list[str]:
+    """_normalize_tags for tags a write stores. Raises ValueError as it does,
+    and when the tags together do not fit the text a search reads them as
+    (_TAGS_READ_BYTES). A filter is not held to this: its tags are bound one
+    by one and never read back."""
+    tags = _normalize_tags(value)
+    size = _tags_json_bytes(tags)
+    if size > _TAGS_READ_BYTES:
+        raise ValueError(
+            f"tags are too long together ({size} bytes as JSON, max {_TAGS_READ_BYTES}): "
+            "use fewer or shorter tags"
+        )
+    return tags
 
 
 def _tag_filter_sql(
@@ -8678,7 +8710,8 @@ class OracleMemoryProvider(MemoryProvider):
 
     _SEARCH_COLUMNS = "memory_id, session_id, agent_id, role, content, target"
     _TAGS_COLUMN = (
-        "JSON_QUERY(metadata, '$.tags' RETURNING VARCHAR2(4000) NULL ON ERROR) AS tags"
+        f"JSON_QUERY(metadata, '$.tags' RETURNING VARCHAR2({_TAGS_READ_BYTES}) "
+        "NULL ON ERROR) AS tags"
     )
 
     def _row_filters(
@@ -11693,7 +11726,7 @@ class OracleMemoryProvider(MemoryProvider):
             )
 
         try:
-            add_tags = _normalize_tags(args.get("tags"))
+            add_tags = _stored_tags(args.get("tags"))
             req_mid = args.get("memory_id")
             req_mid = (
                 _normalize_memory_id(req_mid) if req_mid not in (None, "") else None
@@ -11825,7 +11858,7 @@ class OracleMemoryProvider(MemoryProvider):
         if mid.lower().startswith(_SKILL_ID_PREFIX):
             return tool_error(_SKILL_ROW_READONLY)
         try:
-            upd_tags = _normalize_tags(args.get("tags")) if has_tags else None
+            upd_tags = _stored_tags(args.get("tags")) if has_tags else None
         except ValueError as ve:
             return tool_error(str(ve))
         # #138: a row whose metadata is not a JSON object takes no tags from
