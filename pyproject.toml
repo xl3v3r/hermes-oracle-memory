@@ -36,7 +36,7 @@ include-package-data = true
 # the scripts are package data. Patterns name file types: a used checkout has
 # __pycache__ directories that must not be packaged.
 [tool.setuptools.package-data]
-hermes_oracle_memory = ["plugin.yaml", "scripts/*.py", "skills/*/SKILL.md", "skills/*/scripts/*.py"]
+hermes_oracle_memory = ["plugin.yaml", "scripts/*.py", "skills/*/SKILL.md", "skills/*/scripts/*.py", "dashboard/*.py", "dashboard/manifest.json", "desktop/plugin.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

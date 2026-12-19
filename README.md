@@ -455,6 +455,24 @@ The log has one WARNING per process, at the first refusal. The no-memory list st
 
 > **Upgrade note — cron runs the schedule did not start.** Before this change a cron run kept its memory however it was started, so a webhook route with `cron_job`, `hermes cron run` and the API server's run endpoint wrote and read the same memory as a scheduled run. Now those runs are refused: they run, but they have no memory. An install that relies on memory in such runs sets `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY=1` in the profile's `.env` and restarts Hermes. A profile whose cron jobs are fired through another scheduler provider has every cron run refused by this rule, because such a provider records its own name as the run's `source`; the setting gives it its memory back. When the named provider does not load, Hermes falls back to its built-in scheduler, and the rule applies as on any other install.
 
+## Memory view
+
+The plugin carries a page of its own for the Hermes desktop app and the web app: **Oracle Memory**, in the sidebar and in the command palette ("Open Oracle Memory"). It draws what this store holds as a constellation that can be turned. The built-in Memory Graph of Hermes does not read this store: it is built from the skills on the local disk and the entries of `MEMORY.md` and `USER.md`.
+
+**What it shows.**
+
+- The newest fact rows (300 by default; 100 or 1000 on request, and a window of the last 7 to 365 days). A standing instruction, a handoff and a staging row each have a mark of their own. The log of skill uses is not drawn as memories.
+- The skills of the shared corpus, one node a skill whatever the number of hosts that hold it, larger the more often its use was recorded (`HERMES_ORACLE_CAPTURE` with `skill_usage`).
+- The tags two or more of the shown rows share. Tags that say how a row is handled (`global`, `pending`, `wal`, `session:...`, `user:...`) are left out.
+
+**How it is laid out.** The rows that share their most common tag form a cluster: one region of a ball, in one colour of the theme. The seven largest clusters have a colour each, and a key that can be hidden lists the clusters with their counts. Time runs outward by rank: of the shown memories the oldest is nearest the core and the newest on the outer shell, and the skills likewise. A line joins two rows whose vectors are close (cosine distance of 0.35 or less, at most three lines a row), and such rows lean toward each other. The same rows give the same picture, and a filter or a point in time hides nodes without moving the others.
+
+**How it is used.** Dragging turns the ball and the wheel zooms; **Fit** puts it back. The ball turns slowly by itself until **Rotation** is switched off, rests while the pointer is on a node, and starts switched off where the system asks for less motion. The scrubber under the ball, from **older** to **now**, shows the store as it stood at five points in time, each a fifth more of the shown memories. Pointing at a node shows its text and its lines. Picking it shows its text, tags and dates beside the graph and fades what it is not joined to; picking a tag in the key does the same for a cluster. The filter takes text, an id or a tag.
+
+**What it does not do.** The page only reads: it has no edit and no delete. It shows shared memory only: on a host that keeps a memory per user (`HERMES_ORACLE_SCOPE_MODE` is `auto` or `required`) it answers that it is not available and reads nothing, because the page has no end user to bind a memory scope to.
+
+**Parts.** `desktop/plugin.js` is the page; Hermes copies it from the installed plugin and lists it under **Capabilities → Plugins**, where it is off until it is switched on. `dashboard/plugin_api.py` serves the page's three read-only routes under `/api/plugins/oracle/` (`/status`, `/graph`, `/row`) while the plugin is enabled, behind the app's sign-in, on the connection pool of the Hermes process. Each statement is bounded (at most 1000 rows), runs serially under the search timeout, and an error is reported to the page by its class and its `ORA-` or `DPY-` code only.
+
 ## Tools
 
 | Tool | Purpose |
