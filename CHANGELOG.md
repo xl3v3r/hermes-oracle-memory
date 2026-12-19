@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.404] - 2026-12-19
+
+An options page for the settings, a memory view, the GitHub checks on GitLab, and three fixes. No schema changes. A host that keeps its `.env` runs as before; the release notes name two things to know when upgrading.
+
+### Added
+- **Options page** (GitLab #7): `plugin.yaml` declares `config_schema` with 35 fields, so Hermes shows the plugin's settings under **Settings > Plugins > oracle** and `hermes plugins config oracle` edits them in a terminal. 31 settings are saved to `plugins.entries.oracle.settings` in `config.yaml`; the 4 credentials are `secret` fields saved to the profile's `.env`. Each setting is read from the profile's `.env`, then the process environment, then the page, then its default: an environment variable wins over the page. The scripts read the page too (`scripts/_common.py`), and `scripts/doctor.py` reports which settings the page holds, by name.
+- **Memory view** (GitLab #13, the plugin's own view): **Oracle Memory**, a page of the Hermes desktop app and web app (`desktop/plugin.js`) that draws the newest fact rows, the skills of the shared corpus and the tags that group them as a constellation that can be turned, with clusters by most common tag and a scrubber through time. Three read-only routes serve it under `/api/plugins/oracle/` (`/status`, `/graph`, `/row`; `dashboard/plugin_api.py`, `dashboard/memory_view.py`). It reads at most 1000 rows, shared memory only: with `HERMES_ORACLE_SCOPE_MODE` at `auto` or `required` it answers "not available" and reads nothing. The built-in Memory Graph of Hermes is not touched.
+- **GitLab pipeline** (GitLab #8, first gap): `.gitlab-ci.yml` runs what the GitHub workflow runs except the macOS jobs: the unit suite on Python 3.11 and 3.13 with `HOME` sandboxed and once with `HERMES_HOME` exported, a version check, a wheel and sdist build with `tests/check_wheel.py`, and the database smoke test against Oracle AI Database Free, started inside docker-in-docker. `ruff` and `black` are pinned and fail the pipeline.
+
+### Fixed
+- **A tag may be as long as a `memory_id`: 128 characters** (GitLab #10). The limit was 64. The rules ask for a tag `session:<id>`, and with the id of a desktop session that tag has 78 characters, so a write that followed the rule was refused whole. One bound comes with it: `oracle_add` and `oracle_update` refuse tags that together exceed 4,000 bytes as JSON, because a search reads a row's tags as one text of that size and would return a row past it without its tags.
+- **`hermes plugins validate` passes** (GitLab #14): the manifest declares the eight `oracle_*` tools under `provides_tools`. The availability check of `oracle_sync_skills`, which answers for a setting and not for credentials, is marked with Hermes's `no_cache_check_fn`, so Hermes's Plugins page shows no sign-in notice on a host whose credentials are in place.
+- **The embedding scripts read a setting after it is loaded** (found with the options page): `scripts/reembed_embeddings.py` and `scripts/audit_embeddings.py` took the table and the model as argument defaults and the window at import, before `--env-file` was read, so a value given only in the env file was ignored. `audit_embeddings.py` recomputed over a fixed 4,000 characters whatever the provider's window was; it now recomputes over the provider's window. A window of zero or less is "not set" for the scripts, as it is for the provider. `scripts/sync_skills.py`, when the provider starts it, runs on the provider's ingest timeout.
+
+### Changed
+- **Version references completed for 1.1.404**: `VERSION`, `__init__.py`, `plugin.yaml` (version and badge), `pyproject.toml`, `dashboard/manifest.json`, both bundled skills, README and INSTALL badges and current-release lines, and the expectations in `tests/test_oracle.py`, which now also hold the manifest of the memory view to the version.
+
 ## [1.1.403] - 2026-12-11
 
 Lint-hygiene release. No schema changes; no provider behaviour changes; drop-in upgrade.
