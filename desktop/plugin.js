@@ -422,6 +422,8 @@ function draw(canvas, colors, scene, camera, room) {
   }
   const ofPicked = joined(selected)
   const ofPointed = joined(hover)
+  // a few lines are drawn strongly; the many lines of a tag are drawn thin
+  const few = ofPicked.size + ofPointed.size <= 14
   for (const e of graph.edges) {
     const a = at.get(e.source)
     const b = at.get(e.target)
@@ -433,8 +435,8 @@ function draw(canvas, colors, scene, camera, room) {
     // and the node under the pointer show all of their lines, strongly.
     if (e.kind !== 'similar' && !lit) continue
     ctx.strokeStyle = lit ? colors.of['--ui-text-primary'] : colors.of['--ui-text-secondary']
-    ctx.globalAlpha = lit ? 0.9 : (selected ? 0.07 : 0.34) * fade((a.z + b.z) / 2)
-    ctx.lineWidth = lit ? 2.2 : 1
+    ctx.globalAlpha = lit ? (few ? 0.9 : 0.55) : (selected ? 0.07 : 0.34) * fade((a.z + b.z) / 2)
+    ctx.lineWidth = lit && few ? 2.2 : 1
     ctx.beginPath()
     ctx.moveTo(a.x, a.y)
     ctx.lineTo(b.x, b.y)
@@ -494,7 +496,7 @@ function draw(canvas, colors, scene, camera, room) {
     let rank = -1
     if (n.id === selected) rank = 0
     else if (n.id === hover) rank = -1
-    else if (near && ofPicked.size + ofPointed.size <= 14) rank = 1
+    else if (near && few) rank = 1
     else if (n.kind === 'tag') {
       if (!compact && CLUSTER_VARS.includes(tone) && Math.hypot(x - cx, y - cy) > scale * 0.8) rank = 2
     } else if (camera.zoom >= 2.4 && item.z > 0.2) rank = 4 - item.z
@@ -506,6 +508,7 @@ function draw(canvas, colors, scene, camera, room) {
       rank,
       text: n.label.length > 48 ? `${n.label.slice(0, 47)}…` : n.label,
       x: x + (right ? r + 5 : -r - 5),
+      other: x + (right ? -r - 5 : r + 5),
       y,
       align: right ? 'left' : 'right',
       color: n.id === selected ? colors.of['--ui-text-primary'] : colors.of['--ui-text-secondary'],
@@ -517,13 +520,23 @@ function draw(canvas, colors, scene, camera, room) {
   ctx.font = `11px ${colors.font}`
   ctx.textBaseline = 'middle'
   const taken = room.covered.slice()
+  const meets = (box, others) => others.some(o => box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1])
   for (const name of names) {
     const w = ctx.measureText(name.text).width
     // a name that would leave the stage is moved back into it
-    const wanted = name.align === 'left' ? name.x : name.x - w
-    const left = Math.max(4, Math.min(wanted, size.w - w - 4))
-    const box = [left - 3, name.y - 8, left + w + 3, name.y + 8]
-    if (name.rank > 0 && taken.some(o => box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1])) continue
+    const boxAt = (x, align) => {
+      const from = Math.max(4, Math.min(align === 'left' ? x : x - w, size.w - w - 4))
+      return [from - 3, name.y - 8, from + w + 3, name.y + 8]
+    }
+    let box = boxAt(name.x, name.align)
+    // The name of the picked node is always written: on its other side where
+    // a control covers the first. Any other name gives way.
+    if (name.rank === 0 && meets(box, room.covered)) {
+      const turned = boxAt(name.other, name.align === 'left' ? 'right' : 'left')
+      if (!meets(turned, room.covered)) box = turned
+    }
+    if (name.rank > 0 && meets(box, taken)) continue
+    const left = box[0] + 3
     taken.push(box)
     ctx.textAlign = 'left'
     ctx.globalAlpha = name.alpha
