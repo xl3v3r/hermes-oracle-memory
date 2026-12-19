@@ -403,7 +403,7 @@ The log has one WARNING per process, at the first refusal. The no-memory list st
 
 ## Memory view
 
-The plugin carries a page of its own for the Hermes desktop app and the web app: **Oracle Memory**, in the sidebar and in the command palette ("Open Oracle Memory"). It draws what this store holds, which the built-in Memory Graph of Hermes does not read: the graph of Hermes is built from the skills on the local disk and the entries of `MEMORY.md` and `USER.md`.
+The plugin carries a page of its own for the Hermes desktop app and the web app: **Oracle Memory**, in the sidebar and in the command palette ("Open Oracle Memory"). It draws what this store holds as a constellation that can be turned. The built-in Memory Graph of Hermes does not read this store: it is built from the skills on the local disk and the entries of `MEMORY.md` and `USER.md`.
 
 **What it shows.**
 
@@ -411,7 +411,9 @@ The plugin carries a page of its own for the Hermes desktop app and the web app:
 - The skills of the shared corpus, one node a skill whatever the number of hosts that hold it, larger the more often its use was recorded (`HERMES_ORACLE_CAPTURE` with `skill_usage`).
 - The tags two or more of the shown rows share. Tags that say how a row is handled (`global`, `pending`, `wal`, `session:...`, `user:...`) are left out.
 
-Time runs outward from the centre: the oldest shown row is nearest the centre, the newest at the rim. The rows that share their most common tag sit in one sector. A line joins two rows whose vectors are close (cosine distance of 0.35 or less, at most three lines a row); picking a node also shows the lines to its tags and to a skill its text names. Picking a row shows its text, tags and dates beside the graph. The filter takes text, an id or a tag.
+**How it is laid out.** The rows that share their most common tag form a cluster: one region of a ball, in one colour of the theme. The seven largest clusters have a colour each, and a key that can be hidden lists the clusters with their counts. Time runs outward by rank: of the shown memories the oldest is nearest the core and the newest on the outer shell, and the skills likewise. A line joins two rows whose vectors are close (cosine distance of 0.35 or less, at most three lines a row), and such rows lean toward each other. The same rows give the same picture, and a filter or a point in time hides nodes without moving the others.
+
+**How it is used.** Dragging turns the ball and the wheel zooms; **Fit** puts it back. The ball turns slowly by itself until **Rotation** is switched off, rests while the pointer is on a node, and starts switched off where the system asks for less motion. The scrubber under the ball, from **older** to **now**, shows the store as it stood at five points in time, each a fifth more of the shown memories. Pointing at a node shows its text and its lines. Picking it shows its text, tags and dates beside the graph and fades what it is not joined to; picking a tag in the key does the same for a cluster. The filter takes text, an id or a tag.
 
 **What it does not do.** The page only reads: it has no edit and no delete. It shows shared memory only: on a host that keeps a memory per user (`HERMES_ORACLE_SCOPE_MODE` is `auto` or `required`) it answers that it is not available and reads nothing, because the page has no end user to bind a memory scope to.
 

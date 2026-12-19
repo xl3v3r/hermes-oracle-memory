@@ -567,6 +567,15 @@ class TestThePackageCarriesThePage(unittest.TestCase):
         # theme variables only: no colour of its own
         has(r"#[0-9a-fA-F]{3,8}\b", wanted=False)
         has(r"\brgba?\(", wanted=False)
+        has(r"\b(?:hsla?|oklch|oklab|color-mix)\(", wanted=False)
+        # the cluster colours are the theme's own, and a theme without them
+        # falls back to its accent
+        has(r"(?m)^const CLUSTER_VARS = \['--ui-[a-z]+'(?:, '--ui-[a-z]+')*\]$")
+        has(r"var\(\$\{variable\}, var\(--ui-accent\)\)")
+        # the picture turns by itself: not where the system asks for less
+        # motion, and no frame is left running when the page goes
+        has(r"prefers-reduced-motion: reduce")
+        has(r"cancelAnimationFrame\(")
         # the page reads: its one call into the backend names no method and
         # carries no body
         has(r"ctx\.rest\(path, \{ timeoutMs: \d+ \}\)")
