@@ -79,6 +79,20 @@ def recent_unstamped(cur: Any, table: str) -> int:
 
 def run(args: argparse.Namespace) -> int:
     load_env(getattr(args, "env_file", None))
+    # What the command line left open comes from the settings, read now that
+    # --env-file and the options page are loaded.
+    args.table = (
+        getattr(args, "table", None)
+        or os.environ.get("HERMES_ORACLE_TABLE")
+        or _DEFAULT_TABLE
+    )
+    args.expected_model = (
+        getattr(args, "expected_model", None)
+        or os.environ.get("HERMES_ORACLE_ONNX_MODEL")
+        or _DEFAULT_MODEL
+    )
+    # The recompute must embed what the provider embedded: its window.
+    window = common.embed_window_chars()
     table = args.table.strip().upper()
     if not table.replace("_", "").isalnum():
         raise ValueError(f"Invalid table name: {args.table!r}")
@@ -140,7 +154,7 @@ def run(args: argparse.Namespace) -> int:
     for mid in ids:
         cur.execute(
             f"""SELECT /*+ NO_PARALLEL */ ROUND(VECTOR_DISTANCE(m.embedding,
-                    VECTOR_EMBEDDING({args.expected_model} USING DBMS_LOB.SUBSTR(m.content, 4000, 1) AS DATA),
+                    VECTOR_EMBEDDING({args.expected_model} USING DBMS_LOB.SUBSTR(m.content, {window}, 1) AS DATA),
                     COSINE), 6)
                 FROM {table} m WHERE m.memory_id = :mid""",  # nosec B608
             [mid],
@@ -173,11 +187,14 @@ def main() -> None:
         description="Audit Oracle 26ai memory embeddings against the expected in-database model."
     )
     p.add_argument(
-        "--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE)
+        "--table",
+        default=None,
+        help=f"memory table (default: HERMES_ORACLE_TABLE, else {_DEFAULT_TABLE})",
     )
     p.add_argument(
         "--expected-model",
-        default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL),
+        default=None,
+        help=f"in-database model (default: HERMES_ORACLE_ONNX_MODEL, else {_DEFAULT_MODEL})",
     )
     p.add_argument(
         "--sample",

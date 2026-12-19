@@ -243,12 +243,121 @@ def _is_51815(err: Any) -> bool:
     return "ORA-51815" in str(err)
 
 
+# The plugin's id in Hermes. Its options page (Settings > Plugins > oracle in
+# the desktop app and the dashboard, `hermes plugins config oracle` in a
+# terminal) is declared by config_schema in plugin.yaml and saves to
+# plugins.entries.oracle.settings of the profile's config.yaml.
+_PLUGIN_ID = "oracle"
+# Every setting of the options page that is kept in config.yaml, by the
+# environment variable it mirrors. plugin.yaml names the same pairs (the `env`
+# of each field) and tests/test_options_page.py holds the two together. The
+# four credentials (OCI_DB_USER, OCI_DB_PASSWORD, OCI_DB_DSN,
+# OCI_WALLET_PASSWORD) are fields of the page as well, of the secret kind:
+# Hermes writes those to the profile's .env and never to config.yaml, so they
+# are not read from there. HERMES_HOST_ID, HERMES_HOME and TNS_ADMIN belong to
+# the host, not to the plugin, and stay environment variables.
+_SETTING_KEYS: dict[str, str] = {
+    "OCI_WALLET_LOCATION": "wallet_location",
+    "HERMES_ORACLE_TABLE": "table",
+    "HERMES_ORACLE_ONNX_MODEL": "onnx_model",
+    "HERMES_ORACLE_EMBED_TEXT_CHARS": "embed_text_chars",
+    "HERMES_ORACLE_SCHEMA_POLICY": "schema_policy",
+    "HERMES_ORACLE_OPTIONAL_RULES": "optional_rules",
+    "HERMES_ORACLE_CAPTURE": "capture",
+    "HERMES_ORACLE_ADD_SIMILAR_MIN": "add_similar_min",
+    "HERMES_ORACLE_SYNC_SKILLS_TOOL": "sync_skills_tool",
+    "HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS": "skill_fetch_max_chunks",
+    "HERMES_ORACLE_SCOPE_MODE": "scope_mode",
+    "HERMES_ORACLE_SCOPE_API_SESSION": "scope_api_session",
+    "HERMES_ORACLE_SCOPE_SERVICE": "scope_service",
+    "HERMES_ORACLE_NO_MEMORY_PLATFORMS": "no_memory_platforms",
+    "HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY": "cron_unscheduled_memory",
+    "HERMES_ORACLE_RANKING": "ranking",
+    "HERMES_ORACLE_MIN_CANDIDATE_POOL": "min_candidate_pool",
+    "HERMES_ORACLE_MAX_CHUNKS_PER_SKILL": "max_chunks_per_skill",
+    "HERMES_ORACLE_RECENCY_FLOOR": "recency_floor",
+    "HERMES_ORACLE_RECENCY_SCALE_DAYS": "recency_scale_days",
+    "HERMES_ORACLE_TELEMETRY_WEIGHT": "telemetry_weight",
+    "HERMES_ORACLE_DISABLE_RERANK": "disable_rerank",
+    "HERMES_ORACLE_APPROX_VECTOR_SEARCH": "approx_vector_search",
+    "HERMES_ORACLE_SEARCH_TIMEOUT_MS": "search_timeout_ms",
+    "HERMES_ORACLE_INGEST_TIMEOUT": "ingest_timeout",
+    "HERMES_ORACLE_PREFETCH_WAIT": "prefetch_wait",
+    "HERMES_ORACLE_POOL_MIN": "pool_min",
+    "HERMES_ORACLE_POOL_MAX": "pool_max",
+    "HERMES_ORACLE_POOL_INCREMENT": "pool_increment",
+    "HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS": "pool_wait_timeout_ms",
+    "HERMES_ORACLE_POOL_IDLE_TIMEOUT": "pool_idle_timeout",
+}
+# A choice of the page that says what the unset variable says. A list on the
+# page cannot offer an empty choice, so the page names the default behaviour
+# and it is read as "not set".
+_SETTING_UNSET_CHOICES: dict[str, frozenset[str]] = {
+    "HERMES_ORACLE_SCHEMA_POLICY": frozenset({"create_missing"}),
+}
+
+
+def _config_settings() -> dict[str, Any]:
+    """What the options page saved for the active profile:
+    plugins.entries.oracle.settings of its config.yaml, through Hermes's own
+    cached read (the one ctx.get_config uses), so nothing is parsed here.
+    Empty outside Hermes, where the scripts put these values into their
+    environment themselves (scripts/_common.py, load_settings), and empty
+    whenever the config cannot be read: a setting that cannot be read is a
+    setting that is not set, never an error at a session start."""
+    try:
+        from hermes_cli.config import load_config_readonly  # type: ignore[import-not-found]
+
+        node: Any = load_config_readonly()
+        for part in ("plugins", "entries", _PLUGIN_ID, "settings"):
+            node = node.get(part) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
+    except Exception:
+        return {}
+
+
+def _setting_text(value: Any) -> str:
+    """A saved value of the options page as the text its environment variable
+    would carry: a switch as true or false, a number as its digits, a list as
+    its items separated by commas. "" for anything else, and for nothing."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        return str(int(value)) if value.is_integer() else repr(value)
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        return ",".join(
+            item.strip() for item in value if isinstance(item, str) and item.strip()
+        )
+    return ""
+
+
+def _config_setting(name: str) -> str:
+    """The options page's value for the setting the variable *name* mirrors;
+    "" when the page has no field for it or holds no value."""
+    key = _SETTING_KEYS.get(name)
+    if key is None:
+        return ""
+    text = _setting_text(_config_settings().get(key))
+    if text.lower() in _SETTING_UNSET_CHOICES.get(name, ()):
+        return ""
+    return text
+
+
 def _setting(name: str, default: str = "") -> str:
     """A setting of the active profile: its secret scope (the profile's .env)
-    first, then the process environment. Hermes binds the scope to the turn's
-    context, so inside initialize(), a tool call or a context thread this is
-    the profile's own value. Without a scope (import time, a plain thread)
-    only the process environment is read."""
+    first, then the process environment, then what the options page saved in
+    the profile's config.yaml (_SETTING_KEYS). The environment wins, so a
+    value an operator pins there (a service unit, a compose file) cannot be
+    changed from the page. Hermes binds the scope to the turn's context, so
+    inside initialize(), a tool call or a context thread this is the
+    profile's own value. Without a scope (import time, a plain thread) the
+    process environment and the process's own config.yaml are read."""
     try:
         value = get_secret(name)
     except Exception:  # no scope on a multiplexed gateway: never guess a profile
@@ -256,7 +365,25 @@ def _setting(name: str, default: str = "") -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()
     raw = os.environ.get(name)
-    return raw.strip() if isinstance(raw, str) and raw.strip() else default
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return _config_setting(name) or default
+
+
+def _setting_source(name: str) -> str:
+    """Where the value of *name* in force comes from: "environment" (the
+    profile's .env or the process environment), "options page" or "" (not
+    set: the default holds). For reports; no value is returned."""
+    try:
+        value = get_secret(name)
+    except Exception:
+        value = None
+    if isinstance(value, str) and value.strip():
+        return "environment"
+    raw = os.environ.get(name)
+    if isinstance(raw, str) and raw.strip():
+        return "environment"
+    return "options page" if _config_setting(name) else ""
 
 
 class _Scope(tuple):
@@ -5075,7 +5202,7 @@ class OracleMemoryProvider(MemoryProvider):
         # The table name is a setting; it is validated before it reaches any SQL.
         import re as _re
 
-        raw_table = get_secret("HERMES_ORACLE_TABLE")
+        raw_table = _setting("HERMES_ORACLE_TABLE")
         table_str = (
             raw_table
             if isinstance(raw_table, str) and raw_table
@@ -5083,7 +5210,7 @@ class OracleMemoryProvider(MemoryProvider):
         )
         self._table = _re.sub(r"[^a-zA-Z0-9_]", "", table_str) or "hermes_agent_memory"
 
-        raw_onnx = get_secret("HERMES_ORACLE_ONNX_MODEL", "BGE_BASE_EN_V1_5")
+        raw_onnx = _setting("HERMES_ORACLE_ONNX_MODEL", "BGE_BASE_EN_V1_5")
         onnx_str = (
             raw_onnx if isinstance(raw_onnx, str) and raw_onnx else "BGE_BASE_EN_V1_5"
         )

@@ -64,22 +64,14 @@ _DEFAULT_WORKERS = 3
 
 
 def _embed_window_chars() -> int:
-    """The provider's embedding window, read the way the provider reads it:
-    HERMES_ORACLE_EMBED_TEXT_CHARS, an invalid value falls back to the default,
-    and an explicit value is clamped to the provider's bounds (100-8000). The
-    script and the provider must never disagree about how many characters a
-    vector covers."""
-    raw = os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "")
-    try:
-        value = int(raw) if raw.strip() else 1200
-    except ValueError:
-        value = 1200
-    return max(100, min(8000, value))
+    """The provider's embedding window (scripts/_common.py,
+    embed_window_chars). Read at use, after --env-file and the options page
+    are loaded; an explicit --embed-chars wins."""
+    return _EMBED_CHARS_OVERRIDE or common.embed_window_chars()
 
 
-_MAX_CONTENT = (
-    _embed_window_chars()
-)  # match plugin embedding window (same env var, same bounds)
+# Set by --embed-chars: the window given on the command line.
+_EMBED_CHARS_OVERRIDE = 0
 _PGA_ERR = "ORA-04036"
 
 
@@ -152,8 +144,9 @@ def assert_no_px(cur: Any) -> None:
 
 
 def content_expr(alias: str) -> str:
-    # exactly what the plugin embeds: (content or "")[:4000]
-    return f"DBMS_LOB.SUBSTR({alias}.content,{_MAX_CONTENT},1)"
+    # exactly what the plugin embeds: the first _embed_window_chars()
+    # characters of the content
+    return f"DBMS_LOB.SUBSTR({alias}.content,{_embed_window_chars()},1)"
 
 
 def partition_bounds(
@@ -363,8 +356,42 @@ def eta_text(total_rows: int, scanned: int, rate: float) -> str:
     return f"eta {max(0.0, (total_rows - scanned) / rate / 60):.1f} min"
 
 
-def run(args: argparse.Namespace) -> int:
+def _resolve_settings(args: argparse.Namespace) -> str:
+    """Load --env-file and the options page, then fill what the command line
+    left open from them. Returns why a run that writes vectors must not
+    start, or ""."""
+    global _EMBED_CHARS_OVERRIDE
     load_env(getattr(args, "env_file", None))
+    args.table = (
+        getattr(args, "table", None)
+        or os.environ.get("HERMES_ORACLE_TABLE")
+        or _DEFAULT_TABLE
+    )
+    args.onnx_model = (
+        getattr(args, "onnx_model", None)
+        or os.environ.get("HERMES_ORACLE_ONNX_MODEL")
+        or _DEFAULT_MODEL
+    )
+    given = getattr(args, "embed_chars", None)
+    _EMBED_CHARS_OVERRIDE = max(100, min(8000, int(given))) if given else 0
+    if (
+        common.SETTINGS_STATE == "unreadable"
+        and not _EMBED_CHARS_OVERRIDE
+        and not os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "").strip()
+    ):
+        return (
+            "the embedding window is not known here: the options page may set it and could not "
+            "be read. Give it with --embed-chars N or HERMES_ORACLE_EMBED_TEXT_CHARS, or run "
+            "the script with the interpreter of the plugin's own environment."
+        )
+    return ""
+
+
+def run(args: argparse.Namespace) -> int:
+    refusal = _resolve_settings(args)
+    if refusal and getattr(args, "mode", "verify") != "verify":
+        logger.error("not started: %s", refusal)
+        return 2
     table = args.table.strip().upper()
     if not re.match(r"^[A-Z0-9_$]+$", table):
         raise ValueError(f"Invalid Oracle table name: {args.table!r}")
@@ -492,14 +519,24 @@ def main() -> None:
         description="Re-embed/verify Oracle 26ai memory embeddings using only the in-database ONNX model."
     )
     p.add_argument(
-        "--table", default=os.environ.get("HERMES_ORACLE_TABLE", _DEFAULT_TABLE)
+        "--table",
+        default=None,
+        help=f"memory table (default: HERMES_ORACLE_TABLE, else {_DEFAULT_TABLE})",
     )
     p.add_argument(
         "--mode", choices=("verify", "stale", "reembed", "nulls"), default="verify"
     )
     p.add_argument(
         "--onnx-model",
-        default=os.environ.get("HERMES_ORACLE_ONNX_MODEL", _DEFAULT_MODEL),
+        default=None,
+        help=f"in-database model (default: HERMES_ORACLE_ONNX_MODEL, else {_DEFAULT_MODEL})",
+    )
+    p.add_argument(
+        "--embed-chars",
+        type=int,
+        default=None,
+        help="embedding window in characters, 100-8000 (default: HERMES_ORACLE_EMBED_TEXT_CHARS, "
+        "else the options page, else 1200); it must be the provider's",
     )
     p.add_argument("--batch-size", type=int, default=_DEFAULT_BATCH)
     p.add_argument(

@@ -1151,7 +1151,21 @@ def sync_skills_library(
     conn = None  # bound by the context manager; rollback target if enter fails
     try:
         with _ConnContext(target_provider_or_conn, is_direct_conn) as conn:
-            ingest_ms = _ingest_timeout_ms()
+            # A provider read its own ingest timeout when it started, from the
+            # profile's settings (its .env, then the options page); the
+            # process environment alone need not hold it.
+            own_ms = (
+                None
+                if is_direct_conn
+                else getattr(target_provider_or_conn, "_ingest_ms", None)
+            )
+            ingest_ms = (
+                own_ms
+                if isinstance(own_ms, int)
+                and not isinstance(own_ms, bool)
+                and own_ms > 0
+                else _ingest_timeout_ms()
+            )
             try:
                 conn.call_timeout = ingest_ms
             except Exception:
