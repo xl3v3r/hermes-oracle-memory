@@ -208,5 +208,92 @@ class TestModel(unittest.TestCase):
         )  # standard operators only
 
 
+class TestForwardPort(unittest.TestCase):
+    """tests/smoke_db/forward_port.py: where a CI runner gives the throwaway
+    database an address of its own, the local port is forwarded to it and
+    the DSN stays on this machine."""
+
+    def _run(self, scenario):
+        import asyncio
+
+        return asyncio.run(asyncio.wait_for(scenario(), 20))
+
+    @staticmethod
+    def _free_port():
+        import socket
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def test_bytes_go_both_ways(self):
+        import asyncio
+
+        import forward_port as fwd
+
+        async def scenario():
+            async def upper(reader, writer):
+                writer.write((await reader.read(100)).upper())
+                await writer.drain()
+                writer.close()
+
+            upstream = await asyncio.start_server(upper, "127.0.0.1", 0)
+            up_port = upstream.sockets[0].getsockname()[1]
+            listen_port = self._free_port()
+            ready = asyncio.Event()
+            task = asyncio.create_task(
+                fwd._serve("127.0.0.1", up_port, listen_port, ready)
+            )
+            await ready.wait()
+            reader, writer = await asyncio.open_connection("127.0.0.1", listen_port)
+            writer.write(b"ping")
+            await writer.drain()
+            data = await reader.read(100)
+            writer.close()
+            task.cancel()
+            upstream.close()
+            return data
+
+        self.assertEqual(self._run(scenario), b"PING")
+
+    def test_no_database_yet_closes_the_connection_and_keeps_listening(self):
+        import asyncio
+
+        import forward_port as fwd
+
+        async def scenario():
+            nobody = self._free_port()
+            listen_port = self._free_port()
+            ready = asyncio.Event()
+            task = asyncio.create_task(
+                fwd._serve("127.0.0.1", nobody, listen_port, ready)
+            )
+            await ready.wait()
+            seen = []
+            for _ in range(2):
+                reader, writer = await asyncio.open_connection("127.0.0.1", listen_port)
+                seen.append(await reader.read(100))
+                writer.close()
+            task.cancel()
+            return seen
+
+        self.assertEqual(self._run(scenario), [b"", b""])
+
+    def test_it_listens_on_this_machine_only(self):
+        source = (SMOKE / "forward_port.py").read_text(encoding="utf-8")
+        self.assertIn('start_server(handle, "127.0.0.1", listen_port)', source)
+        self.assertNotIn("0.0.0.0", source)
+
+    def test_usage(self):
+        import forward_port as fwd
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(fwd.main([]), 2)
+            self.assertEqual(fwd.main(["host", "port"]), 2)
+            self.assertEqual(fwd.main(["a", "1", "2", "3"]), 2)
+        self.assertIn("usage", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

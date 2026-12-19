@@ -180,9 +180,7 @@ database-smoke:
           echo "the service shares this job's network: 127.0.0.1:1521"
           ;;
         *)
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends socat > /dev/null
-          socat TCP-LISTEN:1521,bind=127.0.0.1,fork,reuseaddr "TCP:${addr}:1521" &
+          python tests/smoke_db/forward_port.py oracle-free 1521 > /tmp/forward_port.log 2>&1 &
           echo "forwarding 127.0.0.1:1521 to the service"
           ;;
       esac
