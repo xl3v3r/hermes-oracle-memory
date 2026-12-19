@@ -4,7 +4,10 @@
 Reports, in order:
   1. the plugin version (from the VERSION file)
   2. whether the oracledb driver imports in this interpreter
-  3. which OCI_DB_* settings are set (names only, never values)
+  3. which OCI_DB_* settings are set (names only, never values), and what
+     the plugin's options page (Settings > Plugins > oracle) contributes:
+     the settings in force from the page, and the ones the page holds a value
+     for that an environment variable overrides
   4. a SELECT 1 probe against the database, when the settings resolve
   5. from the Hermes configuration: memory.provider and both built-in memory
      switches (memory.memory_enabled, memory.user_profile_enabled)
@@ -263,6 +266,35 @@ def _session_plugin(api: dict[str, Any], found: _Findings) -> Any:
     return plugin
 
 
+def _report_options_page(found: _Findings) -> None:
+    """What the options page contributes, from the load that load_env made:
+    names of variables only. A page that could not be read is a check that
+    was not made."""
+    state = common.SETTINGS_STATE
+    if state == "unreadable":
+        print(
+            "options page: NOT READ (this interpreter has no Hermes to read config.yaml with); "
+            "settings saved on the page are not in this report"
+        )
+        found.not_checked.append("the options page")
+        return
+    if state != "read":
+        print("options page: no config.yaml in the Hermes home")
+        return
+    applied, overridden = common.SETTINGS_APPLIED, common.SETTINGS_OVERRIDDEN
+    if not applied and not overridden:
+        print("options page: read; no setting is saved on it")
+        return
+    print(
+        f"options page: read; in force from the page: {', '.join(applied) if applied else '(none)'}"
+    )
+    if overridden:
+        print(
+            "options page: saved on the page but overridden by the environment (the variable "
+            f"wins; remove it there to use the page): {', '.join(overridden)}"
+        )
+
+
 def _report_rules(plugin: Any, found: _Findings) -> None:
     """The optional rules in force, from the reader the provider itself uses
     when a session starts."""
@@ -500,6 +532,7 @@ def run(args: argparse.Namespace) -> int:
     if missing:
         print(f"settings missing: {', '.join(missing)}")
         found.problems.append(f"missing required settings: {', '.join(missing)}")
+    _report_options_page(found)
 
     if not missing and driver:
         ok, msg = _probe()

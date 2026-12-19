@@ -36,7 +36,7 @@ The script stores a few test memories, searches for them in each mode, and delet
 
 ## Configure
 
-Connection secrets go in `$HERMES_HOME/.env` (by default `~/.hermes/.env`; a profile or a service install has its own home) — see the [installation guide](INSTALL.md) for the full walkthrough. Minimum required:
+Connection secrets go in `$HERMES_HOME/.env` (by default `~/.hermes/.env`; a profile or a service install has its own home) — see the [installation guide](INSTALL.md) for the full walkthrough. Every setting can also be set on the plugin's [options page](#options-page) in Hermes (Settings → Plugins → oracle). Minimum required:
 
 ```bash
 OCI_DB_USER="<your-db-user>"
@@ -88,6 +88,60 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_TELEMETRY_WEIGHT` | `0.05` | Score multiplier of skill-usage and vectorization log rows (0–1) |
 | `HERMES_ORACLE_DISABLE_RERANK` | - | `1`, `true` or `yes`: skip the `DBMS_VECTOR.RERANK` step of hybrid search |
 | `HERMES_ORACLE_APPROX_VECTOR_SEARCH` | - | `1`, `true`, `yes` or `on`: fetch the vector leg's nearest rows approximately (`FETCH APPROX FIRST`, ordered by distance alone, with `DYNAMIC_SAMPLING(4)` beside `NO_PARALLEL`) so the optimizer can use the HNSW vector index; equal distances are then ordered newest first after the fetch, in Python, for the vector rows only. The text leg, the duplicate lookup on `oracle_add` and the standalone scripts are unchanged. **Off by default.** An approximate fetch can return fewer or other rows than the exact scan, most likely under narrow filters (one session, one tag), and its recall has not been measured, so it stays off unless the operator turns it on; making it the default is a later decision |
+
+### Options page
+
+The plugin has an options page in Hermes: **Settings → Plugins → oracle** in the desktop app and in the dashboard, and `hermes plugins config oracle` in a terminal. Every setting of the table above that belongs to the plugin is a field there, with a name, a description and its default. Saving writes only the fields that were changed. The page is there from Hermes 0.21.6 on, the oldest Hermes the plugin runs under; `hermes plugins config` needs Hermes 0.23.4.
+
+**Where a value is kept.** A setting is saved to `plugins.entries.oracle.settings.<key>` in the profile's `config.yaml`. The four credentials (database user, password, connection string, wallet password) are fields of the secret kind: Hermes writes them to the profile's `.env` under their variable names, never to `config.yaml`, and the page never shows a stored one, only that it is set.
+
+**Who wins.** For each setting the provider reads, in this order, the profile's `.env`, the environment of the Hermes process, the options page, and then its default. So an environment variable wins: where a variable is set (in `.env`, a service unit, a compose file) the value on the page is not used, and the page goes on showing its own value. That keeps a value an operator pinned out of reach of the page. `scripts/doctor.py` says which settings are in force from the page and which ones the page holds a value for that the environment overrides (names only). To hand a setting over to the page, remove its line from `.env` and from the environment of the service, then restart Hermes.
+
+**When a change takes effect.** Most settings are read when a session starts, so the next session has them. The embedding window and the recall wait are read once, when a Hermes process loads the plugin, and the five pool settings when a process opens its pool. Restart Hermes (the gateway, and the desktop app's backend) after a change to be sure every session runs on it.
+
+**Scripts.** The scripts in `scripts/` read a setting from the same places in the same order: `--env-file`, the environment, then the options page. They read the page through Hermes, so run them with the interpreter of the plugin's own environment (see [Checking a deployment](#checking-a-deployment-scriptsdoctorpy)). Under another interpreter a script says, as a warning, that the page was not read, and runs on the environment and the defaults.
+
+**The agent's shell.** From version 1.0.7, Hermes keeps a plugin's declared secrets out of the commands an agent runs. With this page the four credential variables (`OCI_DB_USER`, `OCI_DB_PASSWORD`, `OCI_DB_DSN`, `OCI_WALLET_PASSWORD`) are such secrets: a command an agent runs with the `terminal` tool, and any other subprocess Hermes starts with its scrubbed environment, no longer finds them in its environment. The provider is not affected. A command that needs them takes `--env-file`, or the names are listed under `terminal.env_passthrough` in `config.yaml`.
+
+| Field key | Variable it mirrors | Name on the page | Kind | Default |
+|---|---|---|---|---|
+| `db_user` | `OCI_DB_USER` | Database user | secret | in `.env` |
+| `db_password` | `OCI_DB_PASSWORD` | Database password | secret | in `.env` |
+| `db_dsn` | `OCI_DB_DSN` | Connection string | secret | in `.env` |
+| `wallet_location` | `OCI_WALLET_LOCATION` | Wallet directory | text | - |
+| `wallet_password` | `OCI_WALLET_PASSWORD` | Wallet password | secret | in `.env` |
+| `table` | `HERMES_ORACLE_TABLE` | Memory table | text | `HERMES_AGENT_MEMORY` |
+| `onnx_model` | `HERMES_ORACLE_ONNX_MODEL` | Embedding model | text | `BGE_BASE_EN_V1_5` |
+| `embed_text_chars` | `HERMES_ORACLE_EMBED_TEXT_CHARS` | Embedding window (characters) | number | `1200` |
+| `schema_policy` | `HERMES_ORACLE_SCHEMA_POLICY` | Schema at start-up | list: `create_missing`, `REQUIRE_EXISTING` | `create_missing` |
+| `optional_rules` | `HERMES_ORACLE_OPTIONAL_RULES` | Optional memory rules | text | - |
+| `capture` | `HERMES_ORACLE_CAPTURE` | Rows written without a tool call | text | `turn,session` |
+| `add_similar_min` | `HERMES_ORACLE_ADD_SIMILAR_MIN` | Duplicate hint on oracle_add | number | `0.9` |
+| `sync_skills_tool` | `HERMES_ORACLE_SYNC_SKILLS_TOOL` | Offer oracle_sync_skills | switch | off |
+| `skill_fetch_max_chunks` | `HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS` | Chunks per skill fetch | number | `400` |
+| `scope_mode` | `HERMES_ORACLE_SCOPE_MODE` | Per-user scope | list: `off`, `auto`, `required` | `off` |
+| `scope_api_session` | `HERMES_ORACLE_SCOPE_API_SESSION` | User of an API-server session | text | - |
+| `scope_service` | `HERMES_ORACLE_SCOPE_SERVICE` | Service scope | text | - |
+| `no_memory_platforms` | `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | Platforms without memory | text | `webhook,msgraph_webhook` |
+| `cron_unscheduled_memory` | `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` | Memory for unscheduled cron runs | switch | off |
+| `ranking` | `HERMES_ORACLE_RANKING` | Hybrid ranking | list: `rrf`, `weighted` | `rrf` |
+| `min_candidate_pool` | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | Rows fetched before ranking | number | `50` |
+| `max_chunks_per_skill` | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | Chunks of one source in a result | number | `2` |
+| `recency_floor` | `HERMES_ORACLE_RECENCY_FLOOR` | Score of a very old row | number | `0.85` |
+| `recency_scale_days` | `HERMES_ORACLE_RECENCY_SCALE_DAYS` | Recency scale (days) | number | `120` |
+| `telemetry_weight` | `HERMES_ORACLE_TELEMETRY_WEIGHT` | Score of telemetry rows | number | `0.05` |
+| `disable_rerank` | `HERMES_ORACLE_DISABLE_RERANK` | Skip the rerank step | switch | off |
+| `approx_vector_search` | `HERMES_ORACLE_APPROX_VECTOR_SEARCH` | Approximate vector search | switch | off |
+| `search_timeout_ms` | `HERMES_ORACLE_SEARCH_TIMEOUT_MS` | Search timeout (ms) | number | `30000` |
+| `ingest_timeout` | `HERMES_ORACLE_INGEST_TIMEOUT` | Ingest timeout (s) | number | `600` |
+| `prefetch_wait` | `HERMES_ORACLE_PREFETCH_WAIT` | Recall wait (s) | number | `3` |
+| `pool_min` | `HERMES_ORACLE_POOL_MIN` | Pool minimum | number | `2` |
+| `pool_max` | `HERMES_ORACLE_POOL_MAX` | Pool maximum | number | `6` |
+| `pool_increment` | `HERMES_ORACLE_POOL_INCREMENT` | Pool increment | number | `1` |
+| `pool_wait_timeout_ms` | `HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS` | Wait for a pooled session (ms) | number | `20000` |
+| `pool_idle_timeout` | `HERMES_ORACLE_POOL_IDLE_TIMEOUT` | Idle session lifetime (s) | number | `300` |
+
+`HERMES_HOST_ID`, `HERMES_HOME` and `TNS_ADMIN` are not on the page: they describe the host, other programs read them too, and they stay environment variables. `HERMES_ORACLE_SEARCH_TIMEOUT` (seconds, from before `HERMES_ORACLE_SEARCH_TIMEOUT_MS`) is still read from the environment and has no field.
 
 ### Rows written without a tool call
 

@@ -12,5 +12,235 @@ provides_hooks:
 pip_dependencies:
   - oracledb>=26.1.0
 
+# The options page: Settings > Plugins > oracle in the desktop app and the
+# dashboard, `hermes plugins config oracle` in a terminal. Hermes saves a field
+# to plugins.entries.oracle.settings.<key> of the profile's config.yaml, and a
+# field of type secret to the profile's .env under the name its `env` gives.
+#
+# Every field mirrors one environment variable, named by `env` and at the end
+# of its description. The variable wins: where it is set (the profile's .env,
+# a service unit, a compose file) the page's value is not used, and
+# scripts/doctor.py lists each such setting. README.md, "Options page", has
+# the same table with the reading order and when a change takes effect.
+# __init__.py (_SETTING_KEYS) reads these keys; tests/test_options_page.py
+# keeps the two, the defaults and the README in step.
+config_schema:
+  # ── Connection ───────────────────────────────────────────────────────────
+  db_user:
+    type: secret
+    env: OCI_DB_USER
+    label: "Database user"
+    description: "Required. The database user that owns the memory table. Kept in the profile's .env, not in config.yaml. Variable: OCI_DB_USER."
+  db_password:
+    type: secret
+    env: OCI_DB_PASSWORD
+    label: "Database password"
+    description: "Required. The password of that user. Kept in the profile's .env, not in config.yaml. Variable: OCI_DB_PASSWORD."
+  db_dsn:
+    type: secret
+    env: OCI_DB_DSN
+    label: "Connection string"
+    description: "Required. An Oracle Net descriptor, or an alias from the wallet's tnsnames.ora. Kept in the profile's .env, not in config.yaml. Variable: OCI_DB_DSN."
+  wallet_location:
+    type: str
+    env: OCI_WALLET_LOCATION
+    default: ""
+    label: "Wallet directory"
+    description: "The directory of the mTLS client wallet. Empty: TNS_ADMIN, then ~/.oci/wallet, then oracle_wallet in the Hermes home; a connection without a wallet needs none. Variable: OCI_WALLET_LOCATION."
+  wallet_password:
+    type: secret
+    env: OCI_WALLET_PASSWORD
+    label: "Wallet password"
+    description: "The password of the wallet, when it has one. Kept in the profile's .env, not in config.yaml. Variable: OCI_WALLET_PASSWORD."
+  # ── Storage and embedding ────────────────────────────────────────────────
+  table:
+    type: str
+    env: HERMES_ORACLE_TABLE
+    default: "HERMES_AGENT_MEMORY"
+    label: "Memory table"
+    description: "The name of the memory table. Another name is another, empty memory: the rows of the old table stay where they are and are not read. Variable: HERMES_ORACLE_TABLE."
+  onnx_model:
+    type: str
+    env: HERMES_ORACLE_ONNX_MODEL
+    default: "BGE_BASE_EN_V1_5"
+    label: "Embedding model"
+    description: "The name of the ONNX model loaded in the database. It computes every embedding; no text leaves the database for it. Variable: HERMES_ORACLE_ONNX_MODEL."
+  embed_text_chars:
+    type: int
+    env: HERMES_ORACLE_EMBED_TEXT_CHARS
+    default: 1200
+    label: "Embedding window (characters)"
+    description: "How many characters from the start of a row's text the vector covers, 100 to 8000. Longer text is stored whole and text search finds all of it. Rows written before a change keep the vector they have until scripts/reembed_embeddings.py writes them again. Read when Hermes starts. Variable: HERMES_ORACLE_EMBED_TEXT_CHARS."
+  schema_policy:
+    type: str
+    choices: [create_missing, REQUIRE_EXISTING]
+    env: HERMES_ORACLE_SCHEMA_POLICY
+    default: create_missing
+    label: "Schema at start-up"
+    description: "create_missing: a start reads the data dictionary and creates only a table, column or index that is missing. REQUIRE_EXISTING: a start creates nothing and only checks the schema; for a database user without the right to create objects, once the table exists. Variable: HERMES_ORACLE_SCHEMA_POLICY (unset is create_missing)."
+  # ── Rules and rows written without a tool call ───────────────────────────
+  optional_rules:
+    type: str
+    env: HERMES_ORACLE_OPTIONAL_RULES
+    default: ""
+    label: "Optional memory rules"
+    description: "Rules added to the system prompt on request: oracle_only (Oracle is the only memory store), write_ahead (stage a write before the final row), confidence_tags (a confidence tag on every claim). Names separated by commas, all, or none. Empty: none. Variable: HERMES_ORACLE_OPTIONAL_RULES."
+  capture:
+    type: str
+    env: HERMES_ORACLE_CAPTURE
+    default: "turn,session"
+    label: "Rows written without a tool call"
+    description: "Which rows the plugin writes on its own: turn (after each turn), session (when a session ends), skill_usage (each use of a skill). Names separated by commas, all, or none. A user-scoped session writes none of them. Variable: HERMES_ORACLE_CAPTURE."
+  add_similar_min:
+    type: float
+    env: HERMES_ORACLE_ADD_SIMILAR_MIN
+    default: 0.9
+    label: "Duplicate hint on oracle_add"
+    description: "The vector similarity, 0 to 1, from which oracle_add reports a stored row as similar to the new fact. 0 turns the lookup off. Variable: HERMES_ORACLE_ADD_SIMILAR_MIN."
+  sync_skills_tool:
+    type: bool
+    env: HERMES_ORACLE_SYNC_SKILLS_TOOL
+    default: false
+    label: "Offer oracle_sync_skills"
+    description: "Offer the oracle_sync_skills tool to this profile's sessions. It writes the shared skill corpus from this host's disk and is never offered to a user-scoped session. Variable: HERMES_ORACLE_SYNC_SKILLS_TOOL."
+  skill_fetch_max_chunks:
+    type: int
+    env: HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS
+    default: 400
+    label: "Chunks per skill fetch"
+    description: "The most chunks oracle_load_skill puts together when it fetches one skill. Variable: HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS."
+  # ── Who gets memory ──────────────────────────────────────────────────────
+  scope_mode:
+    type: str
+    choices: ["off", auto, required]
+    env: HERMES_ORACLE_SCOPE_MODE
+    default: "off"
+    label: "Per-user scope"
+    description: "off: every session of the profile shares one memory. auto: a session that names a user gets that user's own memory, the others share one. required: a session that names no user gets no memory. See README.md, Per-user scope, before changing it on a host that serves several people. Variable: HERMES_ORACLE_SCOPE_MODE."
+  scope_api_session:
+    type: str
+    env: HERMES_ORACLE_SCOPE_API_SESSION
+    default: ""
+    label: "User of an API-server session"
+    description: "How the end user is read from the session id of an API-server session: the preset owui, or re:<pattern> whose first group is the user. With Per-user scope required, API-server sessions are refused without it. Variable: HERMES_ORACLE_SCOPE_API_SESSION."
+  scope_service:
+    type: str
+    env: HERMES_ORACLE_SCOPE_SERVICE
+    default: ""
+    label: "Service scope"
+    description: "A name. The local sessions of the process then share the scope s:<name> in place of a scope per session; for a process that works for a service, such as the worker of a mailed task. Variable: HERMES_ORACLE_SCOPE_SERVICE."
+  no_memory_platforms:
+    type: str
+    env: HERMES_ORACLE_NO_MEMORY_PLATFORMS
+    default: "webhook,msgraph_webhook"
+    label: "Platforms without memory"
+    description: "Platforms whose sessions get no memory from the plugin: names separated by commas (the value replaces the default list), or none for an empty list. Variable: HERMES_ORACLE_NO_MEMORY_PLATFORMS."
+  cron_unscheduled_memory:
+    type: bool
+    env: HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY
+    default: false
+    label: "Memory for unscheduled cron runs"
+    description: "Serve the cron runs Hermes did not start from the schedule (a webhook route that names a cron job, hermes cron run, the API server's run endpoint, another scheduler). Off: those runs get no memory. Variable: HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY."
+  # ── Ranking of a search ──────────────────────────────────────────────────
+  ranking:
+    type: str
+    choices: [rrf, weighted]
+    env: HERMES_ORACLE_RANKING
+    default: rrf
+    label: "Hybrid ranking"
+    description: "How a hybrid search merges its vector leg and its text leg: rrf (by rank) or weighted (by score). Variable: HERMES_ORACLE_RANKING."
+  min_candidate_pool:
+    type: int
+    env: HERMES_ORACLE_MIN_CANDIDATE_POOL
+    default: 50
+    label: "Rows fetched before ranking"
+    description: "A search fetches at least this many rows before it ranks them, whatever top_k is. Variable: HERMES_ORACLE_MIN_CANDIDATE_POOL."
+  max_chunks_per_skill:
+    type: int
+    env: HERMES_ORACLE_MAX_CHUNKS_PER_SKILL
+    default: 2
+    label: "Chunks of one source in a result"
+    description: "The most chunks of one skill or one imported conversation in a result list. 0: no cap. Variable: HERMES_ORACLE_MAX_CHUNKS_PER_SKILL."
+  recency_floor:
+    type: float
+    env: HERMES_ORACLE_RECENCY_FLOOR
+    default: 0.85
+    label: "Score of a very old row"
+    description: "The score multiplier of a very old row, 0 to 1; a new row has 1. 1 turns recency weighting off. Variable: HERMES_ORACLE_RECENCY_FLOOR."
+  recency_scale_days:
+    type: float
+    env: HERMES_ORACLE_RECENCY_SCALE_DAYS
+    default: 120
+    label: "Recency scale (days)"
+    description: "The age in days at which the recency bonus has decayed to about a third. Variable: HERMES_ORACLE_RECENCY_SCALE_DAYS."
+  telemetry_weight:
+    type: float
+    env: HERMES_ORACLE_TELEMETRY_WEIGHT
+    default: 0.05
+    label: "Score of telemetry rows"
+    description: "The score multiplier of skill-usage and vectorization log rows, 0 to 1. Variable: HERMES_ORACLE_TELEMETRY_WEIGHT."
+  disable_rerank:
+    type: bool
+    env: HERMES_ORACLE_DISABLE_RERANK
+    default: false
+    label: "Skip the rerank step"
+    description: "Skip the DBMS_VECTOR.RERANK step of a hybrid search. Variable: HERMES_ORACLE_DISABLE_RERANK."
+  approx_vector_search:
+    type: bool
+    env: HERMES_ORACLE_APPROX_VECTOR_SEARCH
+    default: false
+    label: "Approximate vector search"
+    description: "Fetch the nearest rows of the vector leg approximately, so the database can use the vector index. Faster on a large table; it can return fewer or other rows than the exact scan, most likely under a narrow filter, and its recall has not been measured. Variable: HERMES_ORACLE_APPROX_VECTOR_SEARCH."
+  # ── Timeouts ─────────────────────────────────────────────────────────────
+  search_timeout_ms:
+    type: int
+    env: HERMES_ORACLE_SEARCH_TIMEOUT_MS
+    default: 30000
+    label: "Search timeout (ms)"
+    description: "How long a search or a recall may run before it is ended, 1000 to 600000. Variable: HERMES_ORACLE_SEARCH_TIMEOUT_MS."
+  ingest_timeout:
+    type: int
+    env: HERMES_ORACLE_INGEST_TIMEOUT
+    default: 600
+    label: "Ingest timeout (s)"
+    description: "How long a skill sync or another batch write may run, 30 to 7200 seconds. Variable: HERMES_ORACLE_INGEST_TIMEOUT."
+  prefetch_wait:
+    type: float
+    env: HERMES_ORACLE_PREFETCH_WAIT
+    default: 3
+    label: "Recall wait (s)"
+    description: "How long a turn waits for its recall before it goes on without it, 0.1 to 7 seconds. The search keeps running and serves the next turn that asks the same. Read when Hermes starts. Variable: HERMES_ORACLE_PREFETCH_WAIT."
+  # ── Connection pool (one per Hermes process and connection) ──────────────
+  pool_min:
+    type: int
+    env: HERMES_ORACLE_POOL_MIN
+    default: 2
+    label: "Pool minimum"
+    description: "The sessions the pool always holds, 0 to 64. 0 lets it grow only on demand; lower it where the database's session cap is tight. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_MIN."
+  pool_max:
+    type: int
+    env: HERMES_ORACLE_POOL_MAX
+    default: 6
+    label: "Pool maximum"
+    description: "The most sessions of the pool, 1 to 64: the ceiling for the whole process. Raise it where one process serves many sessions at once. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_MAX."
+  pool_increment:
+    type: int
+    env: HERMES_ORACLE_POOL_INCREMENT
+    default: 1
+    label: "Pool increment"
+    description: "The sessions added each time the pool grows, at most the pool maximum. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_INCREMENT."
+  pool_wait_timeout_ms:
+    type: int
+    env: HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS
+    default: 20000
+    label: "Wait for a pooled session (ms)"
+    description: "How long a call waits for a free session before it fails with DPY-4005, 1000 to 300000. It never waits forever. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_WAIT_TIMEOUT_MS."
+  pool_idle_timeout:
+    type: int
+    env: HERMES_ORACLE_POOL_IDLE_TIMEOUT
+    default: 300
+    label: "Idle session lifetime (s)"
+    description: "How long an idle session above the pool minimum stays open, 30 to 86400 seconds. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_IDLE_TIMEOUT."
+
 # Version badge
 # [![Version](https://img.shields.io/badge/version-1.1.403-blue.svg)](https://github.com/xl3v3r/hermes-oracle-memory)

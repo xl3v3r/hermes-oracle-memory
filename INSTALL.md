@@ -167,6 +167,10 @@ With `HERMES_ORACLE_SCOPE_MODE=required`, a chat that comes in through the Herme
 
 > Upgrading from 1.1.1.2 or older: if your `.env` pins `HERMES_ORACLE_SEARCH_TIMEOUT_MS=13000`, that value now actually takes effect. Remove it (or set `30000`) to use the new default.
 
+### The options page instead of `.env`
+
+Every setting of this step can also be set in Hermes itself: **Settings → Plugins → oracle** in the desktop app and the dashboard, or `hermes plugins config oracle` in a terminal. The page saves the settings to `plugins.entries.oracle.settings` in `config.yaml` and the four credentials to `.env`. A variable that is set in `.env` or in the environment of the service wins over the page, so a host that keeps its `.env` as it is runs as before. The README has the fields, the reading order and what the page changes for the agent's shell: [Options page](README.md#options-page).
+
 ---
 
 ## Step 5: Verification & Testing
