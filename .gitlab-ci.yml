@@ -135,26 +135,32 @@ package:
 # one write and one search in each mode. The unit tests mock the driver, so
 # only this job sees what the schema DDL does.
 #
-# The database is a throwaway service container that lives for this job and
-# is reachable only from it. The schema user's password is random; the
-# administrator's is made from the job's ids, because a service is started
-# before any script of the job runs.
+# The database is a throwaway container with random passwords, started by the
+# job itself inside docker-in-docker, as the GitHub workflow starts it. The
+# tests run in a second container that shares the database container's
+# network, so they reach it at 127.0.0.1: the smoke tools refuse any other
+# host, because they create a user.
+#
+# Not as a `services:` entry: these runners give a service container an IPv6
+# address beside its IPv4 one, the database then never registers its service
+# with its own listener (which listens on IPv4 only), and every connection
+# ends in "service is not registered" (DPY-6001, ORA-12514).
 
 database-smoke:
   stage: database
-  image: python:3.13-slim
+  image: docker:28-cli
   timeout: 30 minutes
   services:
-    # The "lite" image of Oracle AI Database 26ai Free, 23.26.4.0, by digest.
-    - name: container-registry.oracle.com/database/free@sha256:0d714311690f0481b49819ff6f35f756441ca165ad3d757c90a8e351fbf567da
-      alias: oracle-free
+    - name: docker:28-dind
+      alias: docker
+      command: ["--registry-mirror", "https://mirror.gcr.io"]
   variables:
-    ORACLE_PWD: "Hm${CI_JOB_ID}x${CI_PIPELINE_ID}9a"
-    OCI_DB_DSN: "127.0.0.1:1521/FREEPDB1"
-    OCI_DB_USER: "HERMES_SMOKE_USER"
-    HERMES_ORACLE_ONNX_MODEL: "HERMES_SMOKE_EMBED"
-    # The database's own log goes to the job log.
-    CI_DEBUG_SERVICES: "true"
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+    # The "lite" image of Oracle AI Database 26ai Free, 23.26.4.0, by digest.
+    ORACLE_IMAGE: "container-registry.oracle.com/database/free@sha256:0d714311690f0481b49819ff6f35f756441ca165ad3d757c90a8e351fbf567da"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
@@ -169,27 +175,26 @@ database-smoke:
         - "pyproject.toml"
         - ".gitlab-ci.yml"
   script:
-    - python -m pip install "oracledb==26.1.0" "pytest==9.2.0" "onnx==1.23.2"
-    # The smoke tools refuse a database that is not on this machine: they
-    # create a user. Where the runner gives the service an address of its
-    # own, the local port is forwarded to it and the DSN stays local.
-    - addr="$(getent hosts oracle-free | awk '{print $1; exit}')"
     - |
-      case "$addr" in
-        ""|127.*|::1)
-          echo "the service shares this job's network: 127.0.0.1:1521"
-          ;;
-        *)
-          python tests/smoke_db/forward_port.py oracle-free 1521 > /tmp/forward_port.log 2>&1 &
-          echo "forwarding 127.0.0.1:1521 to the service"
-          ;;
-      esac
-    - export SMOKE_DB_ADMIN_PASSWORD="$ORACLE_PWD"
-    - export OCI_DB_PASSWORD="$(python -c 'import secrets; print("Hm" + secrets.token_hex(12) + "9a")')"
-    - python tests/smoke_db/prepare_database.py
-    - export HOME="${CI_BUILDS_DIR}/home-${CI_JOB_ID}"
-    - mkdir -p "$HOME"
+      for i in $(seq 1 30); do docker info > /dev/null 2>&1 && break; sleep 2; done
+      docker info > /dev/null
+    - admin_pw="Hm$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')9a"
+    - user_pw="Hm$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')9a"
+    - docker run -d --name oracle-free -e ORACLE_PWD="$admin_pw" "$ORACLE_IMAGE" > /dev/null
+    - |
+      docker run -d --name smoke --network container:oracle-free -w /src \
+        -e OCI_DB_DSN=127.0.0.1:1521/FREEPDB1 -e OCI_DB_USER=HERMES_SMOKE_USER \
+        -e HERMES_ORACLE_ONNX_MODEL=HERMES_SMOKE_EMBED \
+        -e SMOKE_DB_ADMIN_PASSWORD="$admin_pw" -e OCI_DB_PASSWORD="$user_pw" \
+        -e HOME=/tmp/home -e PIP_ROOT_USER_ACTION=ignore -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+        python:3.13-slim sleep 3600 > /dev/null
+    - docker cp ./. smoke:/src
+    - docker exec smoke python -m pip install -q "oracledb==26.1.0" "pytest==9.2.0" "onnx==1.23.2"
+    # Wait for the database, create an empty schema, load the test embedding model.
+    - docker exec smoke python tests/smoke_db/prepare_database.py
     # Bootstrap the schema, write, search in each mode, clean up.
-    - python tests/verify_provider.py --strict
+    - docker exec smoke python tests/verify_provider.py --strict
     # Second start on the same schema, through the opt-in pytest entry point.
-    - HERMES_ORACLE_LIVE_TESTS=1 python -m pytest -q -p no:cacheprovider tests/test_provider_live.py tests/test_smoke_db_tools.py
+    - docker exec -e HERMES_ORACLE_LIVE_TESTS=1 smoke python -m pytest -q -p no:cacheprovider tests/test_provider_live.py tests/test_smoke_db_tools.py
+  after_script:
+    - if [ "$CI_JOB_STATUS" != "success" ]; then docker logs --tail 80 oracle-free || true; fi
