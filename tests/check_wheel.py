@@ -32,6 +32,11 @@ REQUIRED = (
     "skills/oracle-skill-corpus/SKILL.md",
     "skills/oracle-write-audit/SKILL.md",
     "skills/oracle-write-audit/scripts/audit_write_gaps.py",
+    # the memory view: its backend routes and its desktop half
+    "dashboard/manifest.json",
+    "dashboard/plugin_api.py",
+    "dashboard/memory_view.py",
+    "desktop/plugin.js",
 )
 
 

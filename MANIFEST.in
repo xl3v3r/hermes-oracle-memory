@@ -9,6 +9,8 @@ include LICENSE
 include CLA.md
 recursive-include skills *.md
 recursive-include scripts *.py
+recursive-include dashboard *.py *.json
+recursive-include desktop *.js
 recursive-exclude tests *
 global-exclude __pycache__/*
 global-exclude *.py[cod]
