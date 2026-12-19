@@ -182,6 +182,21 @@ def load_settings() -> list[str]:
     return applied
 
 
+def embed_window_chars() -> int:
+    """The provider's embedding window, read the way the provider reads it:
+    HERMES_ORACLE_EMBED_TEXT_CHARS (after load_env, which also brings the
+    options page's value), an invalid value falls back to the default, and an
+    explicit value is clamped to the provider's bounds (100-8000). Read at
+    use, never at import: a script and the provider must not disagree about
+    how many characters a vector covers."""
+    raw = os.environ.get("HERMES_ORACLE_EMBED_TEXT_CHARS", "")
+    try:
+        value = int(float(raw)) if raw.strip() else 1200
+    except (ValueError, OverflowError):
+        value = 1200
+    return max(100, min(8000, value))
+
+
 def hermes_home() -> Path:
     """The active Hermes home. Inside Hermes this honours the profile
     override; standalone it is $HERMES_HOME, else ~/.hermes."""
