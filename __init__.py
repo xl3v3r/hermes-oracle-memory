@@ -1542,6 +1542,26 @@ def _registry_sync_tool_check_fn() -> bool:
     )
 
 
+def _config_backed_check(check: Any) -> Any:
+    """*check*, marked for Hermes as a check that reads configuration and not
+    the state of a login or a backend (tools.registry.no_cache_check_fn, in
+    every Hermes this plugin runs on; without it *check* is used as it is).
+
+    Hermes keeps the last verdict of a tool's check and reads a kept False as
+    "this plugin lacks its credentials": its Plugins page then shows a sign-in
+    notice for the plugin. The check of oracle_sync_skills answers False
+    wherever the profile did not ask for the tool, which is the default and
+    says nothing of credentials. The verdict of a marked check is never kept,
+    so the notice follows the checks of the other seven tools alone, and those
+    do answer for the credentials."""
+    try:
+        from tools.registry import no_cache_check_fn
+
+        return no_cache_check_fn(check) or check
+    except Exception:
+        return check
+
+
 def _live_provider_of_session(session_id: Any, exclude: Any = None) -> Any:
     """The live provider serving *session_id* in this process, or None."""
     if not isinstance(session_id, str) or not session_id:
@@ -12669,6 +12689,7 @@ def register(ctx) -> None:
             )
     elif not _TOOLSET_REGISTERED:
         failed: list[str] = []
+        sync_check = _config_backed_check(_registry_sync_tool_check_fn)
         for schema in TOOL_SCHEMAS:
             name = schema.get("name")
             if not isinstance(name, str):
@@ -12680,7 +12701,7 @@ def register(ctx) -> None:
                     schema=schema,
                     handler=_make_registry_tool_handler(name),
                     check_fn=(
-                        _registry_sync_tool_check_fn
+                        sync_check
                         if name == "oracle_sync_skills"
                         else _registry_tool_check_fn
                     ),
