@@ -43,14 +43,48 @@ class TestTheEmbeddingWindow(unittest.TestCase):
                     self.assertEqual(common.embed_window_chars(), want)
 
     def test_the_window_of_the_scripts_is_the_providers(self):
-        for raw in ("3000", "50", "99999", "x"):
-            with patch.dict(os.environ, {"HERMES_ORACLE_EMBED_TEXT_CHARS": raw}):
+        # every kind of value an operator can leave there: in range, out of
+        # range, not a whole number, zero, negative, not a number, not finite
+        for raw in (
+            "3000",
+            "1200",
+            "100",
+            "8000",
+            "50",
+            "99999",
+            "3000.7",
+            "1e3",
+            " 3000 ",
+            "0",
+            "-5",
+            "-0.5",
+            "x",
+            "nan",
+            "inf",
+            "-inf",
+            "3,000",
+        ):
+            with (
+                self.subTest(raw=raw),
+                patch.dict(os.environ, {"HERMES_ORACLE_EMBED_TEXT_CHARS": raw}),
+                patch.object(oracle_plugin, "get_secret", return_value=None),
+            ):
+                # the expression the provider sets its window with
                 provider = int(
                     oracle_plugin._env_number(
                         "HERMES_ORACLE_EMBED_TEXT_CHARS", 1200, lo=100, hi=8000
                     )
                 )
                 self.assertEqual(common.embed_window_chars(), provider)
+
+    def test_a_window_of_zero_or_less_is_no_window(self):
+        # The provider takes such a value as not set and embeds over its
+        # default. A script that clamped it to the smallest window instead
+        # would audit and re-embed over 100 characters of each row.
+        for raw in ("0", "-5", "-0.5"):
+            with patch.dict(os.environ, {"HERMES_ORACLE_EMBED_TEXT_CHARS": raw}):
+                self.assertEqual(common.embed_window_chars(), 1200, raw)
+                self.assertIn(",1200,1)", reembed_embeddings.content_expr("m"))
 
 
 def _reembed_args(**over):
