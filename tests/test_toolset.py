@@ -118,6 +118,98 @@ class TestToolsetRegistration(unittest.TestCase):
         oracle_plugin.register(MagicMock())
         self.assertEqual(mock_ctx.register_tool.call_count, first_count)
 
+    def test_the_manifest_declares_every_registered_tool(self):
+        # `hermes plugins validate` refuses a plugin that registers a tool its
+        # manifest does not declare under provides_tools.
+        manifest = (Path(root_dir) / "plugin.yaml").read_text(encoding="utf-8")
+        block = manifest.split("provides_tools:")[1].split("provides_hooks:")[0]
+        declared = [
+            line.strip()[2:]
+            for line in block.splitlines()
+            if line.strip().startswith("- ")
+        ]
+        mock_ctx = MagicMock()
+        oracle_plugin.register(mock_ctx)
+        registered = [c.kwargs["name"] for c in mock_ctx.register_tool.call_args_list]
+        self.assertEqual(sorted(declared), sorted(registered))
+        self.assertEqual(len(declared), len(set(declared)))
+        self.assertEqual(len(declared), 8)
+
+
+class TestSyncCheckIsConfigBacked(unittest.TestCase):
+    """Hermes reads a declared tool's availability check as "the plugin lacks
+    its credentials" (the Plugins page shows a sign-in notice for a check that
+    answered False). The check of oracle_sync_skills answers False wherever the
+    profile did not ask for the tool, which is the default and says nothing of
+    credentials. Hermes has a mark for such a check, tools.registry.
+    no_cache_check_fn ("a local, config-backed availability check"): its
+    verdict is never cached, and the notice reads cached verdicts only."""
+
+    def setUp(self):
+        oracle_plugin._reset_registration_state()
+        self.registry_mod = sys.modules["tools.registry"]
+        self.had = hasattr(self.registry_mod, "no_cache_check_fn")
+        self.before = getattr(self.registry_mod, "no_cache_check_fn", None)
+
+    def tearDown(self):
+        oracle_plugin._reset_registration_state()
+        if self.had:
+            self.registry_mod.no_cache_check_fn = self.before
+        elif hasattr(self.registry_mod, "no_cache_check_fn"):
+            del self.registry_mod.no_cache_check_fn
+
+    def _register(self):
+        ctx = MagicMock()
+        oracle_plugin.register(ctx)
+        return {
+            c.kwargs["name"]: c.kwargs["check_fn"]
+            for c in ctx.register_tool.call_args_list
+        }
+
+    def test_the_sync_check_alone_is_marked(self):
+        marked = []
+        self.registry_mod.no_cache_check_fn = lambda fn: marked.append(fn) or fn
+        checks = self._register()
+        self.assertEqual(marked, [checks["oracle_sync_skills"]])
+        others = {fn for name, fn in checks.items() if name != "oracle_sync_skills"}
+        self.assertEqual(len(others), 1)
+        self.assertNotIn(checks["oracle_sync_skills"], others)
+
+    def test_the_marked_check_still_answers_for_the_setting(self):
+        self.registry_mod.no_cache_check_fn = lambda fn: fn
+        checks = self._register()
+        with (
+            patch.object(oracle_plugin, "get_secret", side_effect=lambda k, d=None: d),
+            patch.object(
+                oracle_plugin._REGISTRY_PROVIDER, "is_available", return_value=True
+            ),
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("HERMES_ORACLE_SYNC_SKILLS_TOOL", None)
+            self.assertFalse(checks["oracle_sync_skills"]())
+            os.environ["HERMES_ORACLE_SYNC_SKILLS_TOOL"] = "1"
+            self.assertTrue(checks["oracle_sync_skills"]())
+
+    def test_a_hermes_without_the_mark_registers_all_the_same(self):
+        if hasattr(self.registry_mod, "no_cache_check_fn"):
+            del self.registry_mod.no_cache_check_fn
+        checks = self._register()
+        self.assertEqual(len(checks), 8)
+        self.assertIs(
+            checks["oracle_sync_skills"], oracle_plugin._registry_sync_tool_check_fn
+        )
+
+    def test_a_mark_that_fails_does_not_stop_the_registration(self):
+        def broken(fn):
+            raise RuntimeError("no")
+
+        self.registry_mod.no_cache_check_fn = broken
+        checks = self._register()
+        self.assertEqual(len(checks), 8)
+        self.assertIs(
+            checks["oracle_sync_skills"], oracle_plugin._registry_sync_tool_check_fn
+        )
+
 
 class TestRegistryToolHandler(unittest.TestCase):
     def setUp(self):

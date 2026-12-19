@@ -4,6 +4,18 @@ description: "Oracle AI Database 26ai — vector search (HNSW), Oracle Text, fus
 # Oldest Hermes release with every API this plugin imports
 # (agent.memory_provider.RecallStatus, is_trivial_prompt, agent.secret_scope).
 requires_hermes: ">=0.21.6"
+# The tools register() adds to the plugin's own "oracle" toolset, one for each
+# entry of TOOL_SCHEMAS in __init__.py. `hermes plugins validate` refuses a
+# plugin that registers a tool it does not declare here.
+provides_tools:
+  - oracle_search
+  - oracle_add
+  - oracle_update
+  - oracle_get
+  - oracle_delete
+  - oracle_chunk
+  - oracle_sync_skills
+  - oracle_load_skill
 provides_hooks:
   - on_skill_lifecycle
   - pre_llm_call

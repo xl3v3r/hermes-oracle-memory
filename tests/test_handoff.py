@@ -49,10 +49,22 @@ class TestNormalizers(unittest.TestCase):
         self.assertEqual(n(["", None, "  "]), [])
         self.assertEqual(n(["two  words"]), ["two words"])
 
+    def test_a_tag_may_be_as_long_as_a_memory_id(self):
+        # The rules ask for a tag "session:<id>". The id of a desktop session
+        # is "local-" and 64 hexadecimal characters, so that tag has 78.
+        n = oracle_plugin._normalize_tags
+        session_tag = "session:local-" + "0bd069c3" * 8
+        self.assertEqual(len(session_tag), 78)
+        self.assertEqual(n([session_tag]), [session_tag])
+        self.assertEqual(n(["x" * 128]), ["x" * 128])
+        self.assertEqual(oracle_plugin._MAX_TAG_LEN, 128)
+        # an id of that length is valid too: the two limits are one number
+        self.assertEqual(oracle_plugin._normalize_memory_id("x" * 128), "x" * 128)
+
     def test_tags_rejects_bad_values(self):
         n = oracle_plugin._normalize_tags
-        with self.assertRaises(ValueError):
-            n(["x" * 65])
+        with self.assertRaisesRegex(ValueError, r"tag too long \(max 128 chars\)"):
+            n(["x" * 129])
         with self.assertRaises(ValueError):
             n(["bad\x00tag"])
         with self.assertRaises(ValueError):
@@ -235,9 +247,67 @@ class TestAddWithMemoryIdAndTags(unittest.TestCase):
         )
         self.assertIn(
             "tag too long",
-            p.handle_tool_call("oracle_add", {"content": "a", "tags": ["x" * 80]}),
+            p.handle_tool_call("oracle_add", {"content": "a", "tags": ["x" * 130]}),
         )
         cur.execute.assert_not_called()
+
+    def test_a_write_tagged_with_a_desktop_session_is_stored(self):
+        p, _, cur = _provider()
+        _writes_only(p)
+        session_tag = "session:local-" + "0bd069c3" * 8
+        out = json.loads(
+            p.handle_tool_call(
+                "oracle_add", {"content": "a fact", "tags": ["global", session_tag]}
+            )
+        )
+        self.assertNotIn("error", out)
+        self.assertEqual(out["tags"], ["global", session_tag])
+        stored = [c.args[1] for c in cur.execute.call_args_list if len(c.args) > 1]
+        self.assertTrue(
+            any(session_tag in json.dumps(binds, default=str) for binds in stored),
+            "the tag is in a bind of the write",
+        )
+
+    # A search reads a row's tags as one text of at most 4000 bytes
+    # (_TAGS_COLUMN). Tags that do not fit it would be stored and the row then
+    # returned by every search without its tags, so a write is refused first.
+    def test_tags_that_fit_the_read_are_stored(self):
+        p, _, cur = _provider()
+        _writes_only(p)
+        tags = [f"{i:03d}" + "x" * 125 for i in range(30)]  # 30 tags of 128
+        self.assertLessEqual(oracle_plugin._tags_json_bytes(tags), 4000)
+        out = json.loads(
+            p.handle_tool_call("oracle_add", {"content": "a", "tags": tags})
+        )
+        self.assertNotIn("error", out)
+        self.assertEqual(out["tags"], tags)
+
+    def test_tags_too_long_together_are_refused_on_a_write(self):
+        tags = [f"{i:03d}" + "x" * 125 for i in range(32)]  # 32 tags of 128
+        self.assertGreater(oracle_plugin._tags_json_bytes(tags), 4000)
+        for tool, args in (
+            ("oracle_add", {"content": "a", "tags": tags}),
+            ("oracle_add", {"content": "a", "memory_id": "fact:x", "tags": tags}),
+            ("oracle_update", {"memory_id": "fact:x", "tags": tags}),
+        ):
+            p, _, cur = _provider()
+            out = p.handle_tool_call(tool, args)
+            self.assertIn("tags are too long together", out, tool)
+            self.assertIn("4000", out, tool)
+            cur.execute.assert_not_called()
+
+    def test_the_length_of_tags_together_is_counted_in_bytes(self):
+        # the database returns the text in UTF-8: "é" is two bytes there
+        self.assertEqual(oracle_plugin._tags_json_bytes(["ab", "c"]), len('["ab","c"]'))
+        self.assertEqual(oracle_plugin._tags_json_bytes(["é"]), len('[""]') + 2)
+        self.assertEqual(oracle_plugin._tags_json_bytes([]), 2)
+
+    def test_a_filter_is_not_held_to_the_length_of_stored_tags(self):
+        # a filter is bound tag by tag and never read back as one text
+        tags = [f"{i:03d}" + "x" * 125 for i in range(32)]
+        sql, binds = oracle_plugin._tag_filter_sql(tags)
+        self.assertEqual(len(binds), 32)
+        self.assertEqual(sql.count("JSON_EXISTS"), 32)
 
     def test_batch_add_carries_tags(self):
         p, _, _ = _provider()
