@@ -85,6 +85,9 @@ def _pooled(session_id="sess-1"):
     p._initialized = True
     p._session_id = session_id
     p._tuning = _tuning("turn", "session")
+    # oracle_add reads back what it wrote (tests/test_issue11.py covers it)
+    p._confirm_stored = MagicMock(return_value={"confirmed": True})
+    p._staging_leftovers = MagicMock(return_value=None)
     return p
 
 
@@ -203,7 +206,7 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"content": "x" * W})
-        self.assertEqual(sorted(out), ["memory_id", "result"])
+        self.assertEqual(sorted(out), ["confirmed", "memory_id", "result"])
         self.assertEqual(out["result"], "Fact stored.")
 
     def test_single_one_character_over_notes_one_uncovered(self):
@@ -222,7 +225,9 @@ class TestAddNote(unittest.TestCase):
         p._insert = MagicMock()
         p._similar_rows = MagicMock(return_value=[])
         out = self._add(p, {"content": "x" * (W + 2000), "tags": ["keep"]})
-        self.assertEqual(sorted(out), [FIELD, "memory_id", "result", "tags"])
+        self.assertEqual(
+            sorted(out), ["confirmed", FIELD, "memory_id", "result", "tags"]
+        )
         self.assertEqual(out["tags"], ["keep"])
         self.assertEqual(_fullmatch(SINGLE_RE, out[FIELD]).group(4), "2000")
 
@@ -243,7 +248,7 @@ class TestAddNote(unittest.TestCase):
         p._insert_many = MagicMock(return_value=[])
         out = self._add(p, {"facts": ["short one", "short two"]})
         self.assertNotIn(FIELD, out)
-        self.assertEqual(sorted(out), ["count", "memory_ids", "result"])
+        self.assertEqual(sorted(out), ["confirmed", "count", "memory_ids", "result"])
 
     def test_upsert_exit_carries_the_note(self):
         p = _pooled()

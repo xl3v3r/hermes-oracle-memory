@@ -325,13 +325,15 @@ python3 scripts/reembed_embeddings.py --mode verify     # read-only: how many ro
 python3 scripts/reembed_embeddings.py --mode nulls      # embed rows that have no embedding or no model stamp
 python3 scripts/reembed_embeddings.py --mode stale      # recompute and rewrite only rows whose vector differs
 python3 scripts/reembed_embeddings.py --mode reembed    # rewrite every row (after changing the model)
+python3 scripts/reembed_embeddings.py --mode parts      # embed the later windows of long rows (add --dry-run to count only)
 ```
 
 (Export the `OCI_*` settings first, or add `--env-file <path to the env file>`; no script reads the Hermes env file on its own.)
 
 - The provider embeds rows as it writes them and backfills the rare row it had to store without an embedding, and a row that backfill never finished is re-queued by the next start of the host whose id the row carries, which takes the newest 500 such rows of that host. `--mode nulls` is therefore for the rows no start can claim: rows written by a release before this one, rows written by a tool that writes the table itself instead of going through the provider, and the rows past that bound.
 - The turn, session and skill-use rows the provider writes without a tool call (`HERMES_ORACLE_CAPTURE`) have no embedding on purpose, since no search reads them. `--mode nulls` and `--mode reembed` leave them as they are, and the audit counts them apart.
-- `--workers` sets the number of database sessions (default 3). `--mode nulls` always runs on one.
+- `--mode parts` is for the rows that were stored before 1.1.501, and for rows an older plugin on another host rewrote: a row longer than one embedding window is embedded in several, and the provider does that for every row it writes itself (README, "Long rows"). Run it once after the upgrade. It creates `<table>_PARTS` when it is missing and the schema policy allows, and it runs on one session. Run it again after `--mode stale`, `--mode reembed` or `--mode nulls` has rewritten vectors: a rewritten row has a new stamp, and the later windows of a long row count only under the row's stamp.
+- `--workers` sets the number of database sessions (default 3). `--mode nulls` and `--mode parts` always run on one.
 - `--checkpoint <file> --resume` makes a long run resumable.
 - `scripts/audit_embeddings.py` is a quick read-only check for cron: one line when everything is on the expected model.
 
@@ -462,6 +464,52 @@ CREATE VECTOR INDEX HERMES_AGENT_MEMORY_VEC_IDX ON HERMES_AGENT_MEMORY (embeddin
 - **Text index.** A plain Oracle Text search index on `content`. The database maintains it in the background, so a new row appears in text search a few seconds after it is committed. Vector search and `oracle_get` see the row at once.
 - **Vector index.** An in-memory HNSW index. It needs the vector pool (`vector_memory_size`); without one the statement fails with `ORA-51962` and vector search compares every row, which is acceptable for a small table. An IVF index (`ORGANIZATION NEIGHBOR PARTITIONS`) needs no vector pool and works with the plugin as well.
 - **JSON search index.** Not required. The bootstrap does not create one on `metadata`.
+
+#### Two more tables (from 1.1.501)
+
+Neither is needed to run. Each switches something on once it is there, and under `REQUIRE_EXISTING` the provider creates neither: the log names the statement once.
+
+```sql
+CREATE TABLE HERMES_AGENT_MEMORY_PARTS (
+    memory_id VARCHAR2(128) NOT NULL,
+    part_index NUMBER(5) NOT NULL,
+    embedding VECTOR,
+    embedding_model VARCHAR2(64),
+    row_stamp TIMESTAMP(6),
+    CONSTRAINT HERMES_AGENT_MEMORY_PARTS_PK PRIMARY KEY (memory_id, part_index)
+);
+
+CREATE TABLE HERMES_AGENT_MEMORY_TRASH (
+    memory_id VARCHAR2(128) NOT NULL,
+    session_id VARCHAR2(128),
+    agent_id VARCHAR2(64),
+    role VARCHAR2(64),
+    content CLOB,
+    embedding VECTOR,
+    created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
+    target VARCHAR2(32) DEFAULT 'memory',
+    metadata JSON,
+    content_txt VARCHAR2(4000),
+    embedding_model VARCHAR2(64),
+    embedding_updated_at TIMESTAMP(6),
+    turn_index NUMBER,
+    chunk_index NUMBER,
+    turn_id VARCHAR2(64),
+    conv_ref VARCHAR2(512),
+    scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL,
+    deleted_at TIMESTAMP(6) DEFAULT SYSTIMESTAMP NOT NULL,
+    deleted_session VARCHAR2(128),
+    deleted_agent VARCHAR2(64),
+    deleted_host VARCHAR2(128),
+    delete_id VARCHAR2(32),
+    restore_token VARCHAR2(32)
+);
+```
+
+- **`HERMES_AGENT_MEMORY_PARTS`** holds the vectors of the later embedding windows of long rows (README, "Long rows"). Without the setting the provider creates it at the first start. Without the table a long row is embedded by its first window alone, as before 1.1.501.
+- **`HERMES_AGENT_MEMORY_TRASH`** holds deleted rows for `HERMES_ORACLE_TRASH_DAYS` days (README, "Deleting and restoring"). Without the setting the provider creates it at the first `oracle_delete`. Without the table a delete is final, as before 1.1.501.
+- Neither holds a foreign key into the memory table, so dropping or truncating the memory table works as before. Drop the two with it.
+- The account needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on both, as on the memory table.
 
 #### Text index left `FAILED` by 1.1.1 to 1.1.1.5
 

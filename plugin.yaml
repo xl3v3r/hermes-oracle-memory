@@ -83,6 +83,12 @@ config_schema:
     default: 1200
     label: "Embedding window (characters)"
     description: "How many characters from the start of a row's text the vector covers, 100 to 8000. Longer text is stored whole and text search finds all of it. Rows written before a change keep the vector they have until scripts/reembed_embeddings.py writes them again. Read when Hermes starts. Variable: HERMES_ORACLE_EMBED_TEXT_CHARS."
+  embed_parts:
+    type: int
+    env: HERMES_ORACLE_EMBED_PARTS
+    default: 16
+    label: "Embedding windows for a long row"
+    description: "A row longer than one embedding window is embedded in up to this many windows, so a search by meaning finds any part of it and returns the one row. The vectors of the later windows are kept in a second table. 1 embeds the first window only, as before. Variable: HERMES_ORACLE_EMBED_PARTS."
   schema_policy:
     type: str
     choices: [create_missing, REQUIRE_EXISTING]
@@ -96,7 +102,13 @@ config_schema:
     env: HERMES_ORACLE_OPTIONAL_RULES
     default: ""
     label: "Optional memory rules"
-    description: "Rules added to the system prompt on request: oracle_only (Oracle is the only memory store), write_ahead (stage a write before the final row), confidence_tags (a confidence tag on every claim). Names separated by commas, all, or none. Empty: none. Variable: HERMES_ORACLE_OPTIONAL_RULES."
+    description: "Rules added to the system prompt on request: oracle_only (Oracle is the only memory store), confidence_tags (a confidence tag on every claim). Names separated by commas, all, or none. Empty: none. write_ahead is retired and adds no rule: oracle_add confirms each write itself. Variable: HERMES_ORACLE_OPTIONAL_RULES."
+  standing_index_chars:
+    type: int
+    env: HERMES_ORACLE_STANDING_INDEX_CHARS
+    default: 6000
+    label: "Index of standing instructions (characters)"
+    description: "With oracle_only, when not every standing instruction fits the prompt in full, an index of all of them by id follows the ones shown, grouped by the beginning their ids share. This is the most characters its lines take. 0 means no index. Variable: HERMES_ORACLE_STANDING_INDEX_CHARS."
   capture:
     type: str
     env: HERMES_ORACLE_CAPTURE
@@ -109,6 +121,18 @@ config_schema:
     default: 0.9
     label: "Duplicate hint on oracle_add"
     description: "The vector similarity, 0 to 1, from which oracle_add reports a stored row as similar to the new fact. 0 turns the lookup off. Variable: HERMES_ORACLE_ADD_SIMILAR_MIN."
+  trash_days:
+    type: int
+    env: HERMES_ORACLE_TRASH_DAYS
+    default: 30
+    label: "Days a deleted row can be restored"
+    description: "A row that oracle_delete removes is kept in a second table for this many days. It is in no search and no recall, oracle_delete with restore brings it back, and after the days it is removed for good. 0 means deletes are final. Variable: HERMES_ORACLE_TRASH_DAYS."
+  result_chars:
+    type: int
+    env: HERMES_ORACLE_RESULT_CHARS
+    default: 20000
+    label: "Size of one result (characters)"
+    description: "How much row text one oracle_get or oracle_search result carries. Rows come whole while they fit; a row that does not is listed by its id and first line, and oracle_get(memory_id=...) reads it in full. 0 means no budget; a budget is at least 2000. Variable: HERMES_ORACLE_RESULT_CHARS."
   sync_skills_tool:
     type: bool
     env: HERMES_ORACLE_SYNC_SKILLS_TOOL
@@ -161,6 +185,18 @@ config_schema:
     default: rrf
     label: "Hybrid ranking"
     description: "How a hybrid search merges its vector leg and its text leg: rrf (by rank) or weighted (by score). Variable: HERMES_ORACLE_RANKING."
+  topic_boost:
+    type: float
+    env: HERMES_ORACLE_TOPIC_BOOST
+    default: 0.15
+    label: "The session's own topic first"
+    description: "A session's topics are the tags with a namespace (project:x, session:id) that it writes or asks for. A row that shares none of them, and that the session did not write, is ranked this fraction lower. Skill rows are not affected. 0 turns it off; at most 0.9. Variable: HERMES_ORACLE_TOPIC_BOOST."
+  recall_min_score:
+    type: float
+    env: HERMES_ORACLE_RECALL_MIN_SCORE
+    default: 0.0
+    label: "Lowest score in automatic recall"
+    description: "Automatic recall leaves out a row that scores below this, 0 to 1. 0 means no floor, which is the default: a score says where a row stood among the rows found, not how well it matches. Variable: HERMES_ORACLE_RECALL_MIN_SCORE."
   min_candidate_pool:
     type: int
     env: HERMES_ORACLE_MIN_CANDIDATE_POOL

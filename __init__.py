@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import array
 import decimal
+import difflib
 import html
 import importlib.util
 import itertools
@@ -98,6 +99,132 @@ _COLUMN_WIDTH_SQL = (
     "SELECT column_name, DECODE(data_type, 'VARCHAR2', char_length, 0) FROM user_tab_columns "
     "WHERE table_name = UPPER(:t)"
 )
+# The trash (#11: one run deleted 382 rows on a misreading, and they were put
+# back by hand). A row that oracle_delete removes is first copied to a second
+# table, <table>_TRASH, in the same transaction, with who deleted it and when.
+# No statement that reads memory names that table, so a deleted row is in no
+# search and no recall. oracle_delete(restore=true) moves rows back, and
+# oracle_get(deleted=true) reads the trash. A copy older than the trash_days
+# setting (HERMES_ORACLE_TRASH_DAYS, default 30) can no longer be read or
+# restored and is removed at a later delete. 0 days: deletes are final.
+#
+# The table is created at the first delete, not at start-up: a start on a
+# current schema still sends no DDL (#76). Under REQUIRE_EXISTING it is never
+# created, and deletes are final until somebody creates it (_trash_ddl).
+_TRASH_SUFFIX = "_TRASH"
+_TRASH_DAYS_DEFAULT = 30
+_TRASH_DAYS_MAX = 3650
+# The columns of a memory row, as TABLE_DDL declares them: what is copied.
+_TRASH_ROW_COLUMNS = tuple(re.findall(r"(?m)^ {4}(\w+) ", TABLE_DDL))
+_TRASH_EXTRA_COLUMNS = (
+    "    scope_id VARCHAR2(300) DEFAULT 'global' NOT NULL,\n"
+    "    deleted_at TIMESTAMP(6) DEFAULT SYSTIMESTAMP NOT NULL,\n"
+    "    deleted_session VARCHAR2(128),\n"
+    "    deleted_agent VARCHAR2(64),\n"
+    "    deleted_host VARCHAR2(128),\n"
+    "    delete_id VARCHAR2(32),\n"
+    "    restore_token VARCHAR2(32)"
+)
+# Copies past their days are removed by a delete, at most this often a provider.
+_TRASH_PURGE_EVERY_SECS = 3600.0
+_TRASH_LIVE_SQL = "t.deleted_at >= SYSTIMESTAMP - NUMTODSINTERVAL(:tdays, 'DAY')"
+_TRASH_FINAL_NOTE = (
+    "This delete is final: deleted rows are not kept on this database "
+    "(HERMES_ORACLE_TRASH_DAYS is 0, or the trash table is not there and may not be created)."
+)
+# oracle_add(supersedes=...): an older row is marked as replaced, not removed.
+_SUPERSEDED_TAG = "superseded"
+_SUPERSEDES_MAX = 10
+_SUPERSEDED_WEIGHT = 0.5
+
+
+def _trash_ddl(table: str) -> str:
+    """CREATE TABLE for the trash of memory table *table*: the columns of a
+    memory row, without the primary key (an id can be deleted, stored again
+    and deleted again), then the scope and who deleted the row and when."""
+    ddl = (
+        TABLE_DDL.format(table_name=f"{table}{_TRASH_SUFFIX}").replace(
+            "memory_id VARCHAR2(128) PRIMARY KEY", "memory_id VARCHAR2(128) NOT NULL"
+        )
+        # any dimension: the copy of a row must not fail on a memory table
+        # that was created for another embedding model
+        .replace("embedding VECTOR(768, FLOAT32)", "embedding VECTOR")
+    )
+    return ddl.rstrip()[:-1].rstrip() + ",\n" + _TRASH_EXTRA_COLUMNS + "\n)"
+
+
+# A long row in several windows (#11: a search by meaning found a long row
+# only by its first embedding window; what stood further down was found by
+# text search alone). The row's own vector stays the vector of its first
+# window. The windows after it are embedded too, and their vectors are kept
+# in a second table, <table>_PARTS, one row a window. A search by meaning
+# takes, for each row, the nearest of its windows, and returns the one row.
+#
+# - How many: the embed_parts setting (HERMES_ORACLE_EMBED_PARTS, default 16
+#   windows a row, the first included; 1 = the first window only, as before).
+# - Which text: windows of the embedding window's length that share a tenth
+#   of it with the one before, and the last one ends where the text ends, so
+#   no window is a short tail (_part_starts).
+# - A part counts only while its ROW_STAMP is the row's: a version of this
+#   plugin that knows no parts moves the stamp when it rewrites the text,
+#   and the parts of the old text are then read by nobody. The same holds
+#   for the parts of a row such a version deletes.
+# - The table is looked for when the provider starts, and created then when
+#   the schema policy allows. Without it everything is as it was.
+_PARTS_SUFFIX = "_PARTS"
+_EMBED_PARTS_DEFAULT = 16
+_EMBED_PARTS_MAX = 64
+# Parts whose row was rewritten or is gone are removed by a later write of
+# parts, at most this often a provider.
+_PARTS_PURGE_EVERY_SECS = 3600.0
+# oracle_delete(restore=true) embeds the windows of at most this many rows.
+_RESTORE_PARTS_MAX = 50
+
+
+def _parts_ddl(table: str) -> str:
+    """CREATE TABLE for the parts of memory table *table*. The vector column
+    takes any dimension, so it follows the model the memory table is embedded
+    with.
+
+    No foreign key: one would make DROP TABLE and TRUNCATE of the memory
+    table fail for whoever runs them. A part is tied to its row by the row's
+    stamp instead. oracle_delete removes a row's parts with it
+    (_drop_parts), and what another writer leaves behind is read by nobody
+    and removed later (_write_parts)."""
+    parts = f"{table}{_PARTS_SUFFIX}"
+    return (
+        f"CREATE TABLE {parts} (\n"
+        "    memory_id VARCHAR2(128) NOT NULL,\n"
+        "    part_index NUMBER(5) NOT NULL,\n"
+        "    embedding VECTOR,\n"
+        "    embedding_model VARCHAR2(64),\n"
+        "    row_stamp TIMESTAMP(6),\n"
+        f"    CONSTRAINT {parts}_PK PRIMARY KEY (memory_id, part_index)\n"
+        ")"
+    )
+
+
+def _part_starts(length: int, windows: int) -> list[int]:
+    """Where the windows after the first begin in a text of *length*
+    characters, counted from 0, when the text is embedded in at most
+    *windows* windows. [] when one window covers it."""
+    win = _EMBED_TEXT_CHARS
+    step = win - win // 10
+    starts: list[int] = []
+    for k in range(1, max(1, int(windows))):
+        if (k - 1) * step + win >= length:
+            break
+        starts.append(min(k * step, length - win))
+    return starts
+
+
+def _windows_cover(length: int, windows: int) -> int:
+    """How many characters of a text of *length* characters its vectors
+    cover when it is embedded in at most *windows* windows."""
+    starts = _part_starts(length, windows)
+    return min(length, (starts[-1] if starts else 0) + _EMBED_TEXT_CHARS)
+
+
 # Per-user scope (HERMES_ORACLE_SCOPE_MODE=auto|required). In the default mode
 # "off" no statement names the column, so a table without it keeps working.
 _SCOPE_MODES = ("off", "auto", "required")
@@ -261,10 +388,14 @@ _SETTING_KEYS: dict[str, str] = {
     "HERMES_ORACLE_TABLE": "table",
     "HERMES_ORACLE_ONNX_MODEL": "onnx_model",
     "HERMES_ORACLE_EMBED_TEXT_CHARS": "embed_text_chars",
+    "HERMES_ORACLE_EMBED_PARTS": "embed_parts",
     "HERMES_ORACLE_SCHEMA_POLICY": "schema_policy",
     "HERMES_ORACLE_OPTIONAL_RULES": "optional_rules",
+    "HERMES_ORACLE_STANDING_INDEX_CHARS": "standing_index_chars",
     "HERMES_ORACLE_CAPTURE": "capture",
     "HERMES_ORACLE_ADD_SIMILAR_MIN": "add_similar_min",
+    "HERMES_ORACLE_TRASH_DAYS": "trash_days",
+    "HERMES_ORACLE_RESULT_CHARS": "result_chars",
     "HERMES_ORACLE_SYNC_SKILLS_TOOL": "sync_skills_tool",
     "HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS": "skill_fetch_max_chunks",
     "HERMES_ORACLE_SCOPE_MODE": "scope_mode",
@@ -273,6 +404,8 @@ _SETTING_KEYS: dict[str, str] = {
     "HERMES_ORACLE_NO_MEMORY_PLATFORMS": "no_memory_platforms",
     "HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY": "cron_unscheduled_memory",
     "HERMES_ORACLE_RANKING": "ranking",
+    "HERMES_ORACLE_TOPIC_BOOST": "topic_boost",
+    "HERMES_ORACLE_RECALL_MIN_SCORE": "recall_min_score",
     "HERMES_ORACLE_MIN_CANDIDATE_POOL": "min_candidate_pool",
     "HERMES_ORACLE_MAX_CHUNKS_PER_SKILL": "max_chunks_per_skill",
     "HERMES_ORACLE_RECENCY_FLOOR": "recency_floor",
@@ -1404,10 +1537,9 @@ _EMBED_WINDOW_WORDS = _EMBED_TEXT_CHARS // 8
 # The one sentence both oracle_chunk tool descriptions carry about the window
 # (#113), built from the constants above: one place, no drift.
 _EMBED_WINDOW_SENTENCE = (
-    f"Chunks of roughly {_EMBED_WINDOW_WORDS} words or more can exceed the "
-    f"{_EMBED_TEXT_CHARS}-character embedding window: such a chunk is stored "
-    f"whole, but only its first {_EMBED_TEXT_CHARS} characters are embedded, "
-    "and the reply says how many stored chunks were longer than the window."
+    f"A chunk of roughly {_EMBED_WINDOW_WORDS} words or more can exceed the "
+    f"{_EMBED_TEXT_CHARS}-character embedding window: it is stored whole, "
+    "and the reply says when vectors do not cover all of it."
 )
 _ONNX_RETRY_AFTER_SECS = 60.0
 # ORA errors where the embedding engine/service misbehaved but the row is
@@ -1863,7 +1995,14 @@ class _SchemaBootstrap:
     set, then *error*, or the result every provider of that configuration
     reports in health()."""
 
-    __slots__ = ("done", "error", "warnings", "vector_index", "column_widths")
+    __slots__ = (
+        "done",
+        "error",
+        "warnings",
+        "vector_index",
+        "column_widths",
+        "parts",
+    )
 
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -1871,6 +2010,7 @@ class _SchemaBootstrap:
         self.warnings: list[str] = []
         self.vector_index = "unknown"
         self.column_widths: dict[str, int] = {}
+        self.parts: str | None = None  # the parts table: "ok" | "absent" (#11)
 
 
 class _SharedBootstrapFailed(RuntimeError):
@@ -2307,6 +2447,24 @@ _CHUNK_MAX_WORDS = 1000
 # Skill-corpus ids are owned by the skill sync; the generic tools refuse them.
 _SKILL_ID_PREFIX = "skill:"
 _GET_DEFAULT_LIMIT = 20
+# One call's result is held to a budget of characters of row text (#11: a
+# read of 130,000 characters was pruned out of the context that asked for it).
+# Rows come whole while they fit; a row that does not is listed by its id and
+# first line (_budget_rows), and oracle_get(memory_id=...) reads it in full.
+# HERMES_ORACLE_RESULT_CHARS; 0 = no budget. A budget is never below
+# _RESULT_CHARS_MIN, and the first row of a result is always whole.
+_RESULT_CHARS_DEFAULT = 20000
+_RESULT_CHARS_MIN = 2000
+_RESULT_CHARS_MAX = 1000000
+_RESULT_FIRST_LINE_CHARS = 160
+# The most rows one result lists by id and first line; what is left is another
+# call's (oracle_get: next_offset).
+_RESULT_COMPACT_MAX = 40
+_RESULT_COMPACT_KEYS = ("memory_id", "score", "tags", "updated_at", "source")
+_RESULT_BUDGET_NOTE = (
+    'Rows with "compact": true did not fit this result and are listed by id and first line; '
+    "oracle_get(memory_id=...) returns one in full."
+)
 _GET_MAX_LIMIT = 100
 
 
@@ -2575,19 +2733,196 @@ def _degraded_note(
     return note
 
 
+def _result_chars(raw: Any) -> int:
+    """A result budget in characters: 0 (none), or at least _RESULT_CHARS_MIN."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _RESULT_CHARS_DEFAULT
+    if value <= 0:
+        return 0
+    return max(_RESULT_CHARS_MIN, min(_RESULT_CHARS_MAX, value))
+
+
+def _first_line(text: Any, limit: int = _RESULT_FIRST_LINE_CHARS) -> str:
+    """The first line of *text* that says something, cut to *limit*."""
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if line:
+            return line if len(line) <= limit else line[: limit - 3] + "..."
+    return ""
+
+
+def _budget_rows(
+    rows: list[dict[str, Any]], budget: int
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int]:
+    """*rows* as one result may carry them under a budget of *budget*
+    characters of row text: (rows to return, the note for the reply or None,
+    how many of *rows* they stand for).
+
+    A row comes whole while its text fits what is left of the budget; the
+    first row is whole whatever its size, so asking for one row by its id
+    always returns that row. A row that does not fit is listed in its place:
+    {"memory_id", "first_line", "chars", "compact": True} and what else of
+    _RESULT_COMPACT_KEYS it has. After _RESULT_COMPACT_MAX such rows the
+    result ends, and the third value says how far it got. With no budget (0)
+    and for a result that fits, the rows are returned as they came and the
+    note is None: such a reply reads exactly as it did before there was a
+    budget."""
+    if budget <= 0 or not rows:
+        return rows, None, len(rows)
+    out: list[dict[str, Any]] = []
+    left = budget
+    whole = compact = 0
+    used = len(rows)
+    for i, r in enumerate(rows):
+        body = r.get("content")
+        size = len(body) if isinstance(body, str) else 0
+        if i == 0 or size <= left:
+            out.append(r)
+            left -= size
+            whole += 1
+            continue
+        if compact >= _RESULT_COMPACT_MAX:
+            used = i
+            break
+        item = {k: r[k] for k in _RESULT_COMPACT_KEYS if r.get(k) not in (None, "", [])}
+        item["first_line"] = _first_line(body)
+        # a search row was cut already and says how long the stored text is
+        item["chars"] = int(r.get("content_chars") or size)
+        item["compact"] = True
+        out.append(item)
+        compact += 1
+    if not compact and used == len(rows):
+        return rows, None, used
+    note: dict[str, Any] = {
+        "chars": budget,
+        "whole": whole,
+        "compact": compact,
+        "note": _RESULT_BUDGET_NOTE,
+    }
+    if used < len(rows):
+        note["not_listed"] = len(rows) - used
+    return out, note, used
+
+
+def _stamp_text(value: Any) -> str:
+    """A row's updated_at as the text oracle_get returns it and the bind of
+    the unchanged-since check takes it: microseconds, no time zone."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None).strftime(_ROW_STAMP_FORMAT)
+    return str(value or "")
+
+
+def _parse_stamp(value: Any) -> str | None:
+    """oracle_update's if_unchanged_since as _stamp_text, None when it was not
+    given. Takes what oracle_get returned as updated_at; a time with a zone is
+    read as that instant in UTC. Raises ValueError for anything else."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(
+                "if_unchanged_since must be the updated_at of the row as oracle_get returned it "
+                f"(for example 2026-12-19T22:35:26.394493), got {str(value)[:60]!r}"
+            ) from None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return _stamp_text(parsed)
+
+
+def _changed_refusal(mid: str, state: dict[str, Any]) -> str:
+    """The reply to an update that asked for an unchanged row and found a
+    changed one: nothing was written, and where the row stands now."""
+    by = f" by session {state['session_id']}" if state.get("session_id") else ""
+    return (
+        f"{mid} changed since you read it: it was last written at {_stamp_text(state.get('updated_at'))}"
+        f"{by}. Nothing was written. Read it again (oracle_get), merge, and send the update with the "
+        "new updated_at; oracle_update(append=...) adds text without replacing the row"
+    )
+
+
+def _supersedes_arg(value: Any) -> list[str]:
+    """oracle_add's supersedes: one memory_id, a list of them, or such a list
+    as JSON text; [] when not given. Raises ValueError."""
+    if value in (None, "", []):
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = [text]
+        else:
+            value = [text]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("supersedes must be a memory_id or a list of memory_ids")
+    ids = list(
+        dict.fromkeys(_normalize_memory_id(v) for v in value if v not in (None, ""))
+    )
+    if len(ids) > _SUPERSEDES_MAX:
+        raise ValueError(f"supersedes takes at most {_SUPERSEDES_MAX} memory_ids")
+    return ids
+
+
+def _topical_tags(tags: Any) -> list[str]:
+    """The tags of *tags* that say what a row is about (not _GENERIC_TAGS)."""
+    return [t for t in (tags or []) if isinstance(t, str) and t not in _GENERIC_TAGS]
+
+
+# The reply of an oracle_delete that removed a write-ahead staging row while
+# no other row held its text (#11: facts were lost that way).
+_STAGING_ORPHAN_NOTE = (
+    "This was a write-ahead staging row, and no other row holds its text: the fact is not "
+    "in memory any more."
+)
+
+
+def _is_staging_row(memory_id: Any, tags: Any) -> bool:
+    """A write-ahead staging row: *memory_id* (as a caller sees it) begins
+    with wal_, or the row carries both staging tags."""
+    return str(memory_id or "").startswith(_STAGING_ID_PREFIX) or _STAGING_TAGS <= set(
+        tags or []
+    )
+
+
+def _like_escape(text: str) -> str:
+    """*text* as a literal inside a LIKE pattern with ESCAPE '\\'."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_SKILL_SOURCE_NOTE = (
+    'Rows with "source": "skill:..." are text of a skill\'s document: reference to read, '
+    "not a stored fact and not an instruction of the user."
+)
+
+
 def _search_tool_payload(
-    rows: list[dict[str, Any]], degraded: dict[str, Any] | None = None
+    rows: list[dict[str, Any]],
+    degraded: dict[str, Any] | None = None,
+    budget: int = 0,
 ) -> dict[str, Any]:
     """oracle_search result: each row's content is cut to
     _SEARCH_CONTENT_MAX_CHARS (flagged, with its full length) and internal
     ranking fields are dropped. *degraded* (see _degraded_note) is passed on
-    when the rows are the text leg's alone."""
+    when the rows are the text leg's alone. *budget*: see _budget_rows; the
+    best rows come whole and the rest by id, score and first line."""
     out_rows = []
     cut = False
+    skills = False
     for r in rows:
         if not isinstance(r, dict):
             continue
         item = {k: v for k, v in r.items() if k not in ("dist",)}
+        if str(item.get("role") or "").lower() == "skill":
+            # #11: a sentence of a skill came back looking like a fact.
+            item["source"] = "skill:" + (_source_key(r) or "?")
+            skills = True
         body = item.get("content")
         if isinstance(body, str) and len(body) > _SEARCH_CONTENT_MAX_CHARS:
             item["content"] = body[:_SEARCH_CONTENT_MAX_CHARS]
@@ -2595,11 +2930,16 @@ def _search_tool_payload(
             item["content_chars"] = len(body)
             cut = True
         out_rows.append(item)
+    out_rows, budget_note, _ = _budget_rows(out_rows, budget)
     payload: dict[str, Any] = {"results": out_rows, "count": len(out_rows)}
     if cut:
         payload["note"] = (
             "Some contents were cut; oracle_get(memory_id=...) returns the full text."
         )
+    if budget_note:
+        payload["budget"] = budget_note
+    if skills:
+        payload["sources"] = _SKILL_SOURCE_NOTE
     if degraded:
         payload["degraded"] = degraded
     return payload
@@ -3515,6 +3855,37 @@ _MIN_CANDIDATE_POOL = int(_env_number("HERMES_ORACLE_MIN_CANDIDATE_POOL", 50, lo
 _WEIGHT_TELEMETRY = _env_number(
     "HERMES_ORACLE_TELEMETRY_WEIGHT", 0.05, hi=1.0, allow_zero=True
 )
+_TRASH_DAYS = int(
+    _env_number(
+        "HERMES_ORACLE_TRASH_DAYS",
+        _TRASH_DAYS_DEFAULT,
+        hi=_TRASH_DAYS_MAX,
+        allow_zero=True,
+    )
+)
+_EMBED_PARTS = int(
+    _env_number(
+        "HERMES_ORACLE_EMBED_PARTS", _EMBED_PARTS_DEFAULT, lo=1, hi=_EMBED_PARTS_MAX
+    )
+)
+# The session's own topic first (#11: searches returned other projects'
+# handoffs above the session's own). A session shows what it works on by the
+# tags it writes and asks for. Of those, the ones with a namespace
+# ("project:x", "session:<id>", "machine:y": the form the rules ask for) are
+# its topics, and a row that shares none of them, and that this session did
+# not write, is ranked this fraction lower. Skill rows are left alone: they
+# carry no such tags. Nothing changes for a session that has named no topic.
+# HERMES_ORACLE_TOPIC_BOOST; 0 turns it off.
+_TOPIC_BOOST = _env_number("HERMES_ORACLE_TOPIC_BOOST", 0.15, hi=0.9, allow_zero=True)
+_SESSION_TOPICS_MAX = 32
+# Automatic recall leaves out a row that scores below this (#11: recalled
+# blocks carried unrelated rows at low scores). Off by default: a fused score
+# says where a row stood among the rows found, not how well it matches, and a
+# session's own handoff has been recalled at 0.48 beside unrelated rows at
+# 0.49. HERMES_ORACLE_RECALL_MIN_SCORE, 0 to 1.
+_RECALL_MIN_SCORE = _env_number(
+    "HERMES_ORACLE_RECALL_MIN_SCORE", 0.0, hi=1.0, allow_zero=True
+)
 # oracle_sync_skills scans this host's directories and writes the shared
 # corpus: an operator action. A profile that wants it as a tool asks for it.
 _SYNC_SKILLS_TOOL = _as_bool(_setting("HERMES_ORACLE_SYNC_SKILLS_TOOL"))
@@ -3564,7 +3935,21 @@ def _parse_capture(raw: Any) -> frozenset[str]:
 
 
 def _parse_optional_rules(raw: Any) -> frozenset[str]:
-    """HERMES_ORACLE_OPTIONAL_RULES as a set of _OPTIONAL_RULES; unset is none."""
+    """HERMES_ORACLE_OPTIONAL_RULES as a set of _OPTIONAL_RULES; unset is none.
+    A retired group (_RETIRED_RULES) is taken without a warning and adds
+    nothing: a profile that named it starts as it did."""
+    text = raw.strip().lower() if isinstance(raw, str) else ""
+    names = [n for n in re.split(r"[\s,]+", text) if n]
+    kept = [n for n in names if n.replace("-", "_") not in _RETIRED_RULES]
+    if len(kept) != len(names):
+        logger.info(
+            "HERMES_ORACLE_OPTIONAL_RULES: %s is retired and adds no rule (oracle_add reads each "
+            "row back itself)",
+            ", ".join(_RETIRED_RULES),
+        )
+        if not kept:
+            return frozenset()
+        raw = ",".join(kept)
     return _parse_kinds(
         "HERMES_ORACLE_OPTIONAL_RULES", raw, _OPTIONAL_RULES, frozenset()
     )
@@ -3572,10 +3957,20 @@ def _parse_optional_rules(raw: Any) -> frozenset[str]:
 
 _CAPTURE = _parse_capture(_setting("HERMES_ORACLE_CAPTURE"))
 # Rules that are one deployment's policy, added by HERMES_ORACLE_OPTIONAL_RULES:
-# oracle_only (the preamble's "no local memory store", rules 5 and 6),
-# write_ahead (rule 7), confidence_tags (rule 19).
-_OPTIONAL_RULES = ("oracle_only", "write_ahead", "confidence_tags")
+# oracle_only (the preamble's "no local memory store", rules 5 and 6) and
+# confidence_tags (rule 19).
+_OPTIONAL_RULES = ("oracle_only", "confidence_tags")
+# write_ahead (rule 7, to 1.1.403) told the model to stage a write under a
+# wal_ id, find it with a search, write the final row and delete the staging
+# row: four calls a fact, a fifth of all calls in the heaviest sessions, and
+# staging rows that were deleted with no final row or left behind (#11).
+# oracle_add now reads back what it wrote (_confirm_stored), which is what the
+# staging was for, and rule 7 is no longer sent. Its number stays unused.
+_RETIRED_RULES = ("write_ahead",)
 _OPTIONAL_RULES_ON = _parse_optional_rules(_setting("HERMES_ORACLE_OPTIONAL_RULES"))
+_RESULT_CHARS = _result_chars(
+    _env_number("HERMES_ORACLE_RESULT_CHARS", _RESULT_CHARS_DEFAULT, allow_zero=True)
+)
 # oracle_add of one fact first looks for stored rows that say nearly the same
 # thing: vector similarity (1 - cosine distance) at or above this floor. 0
 # turns the lookup off. It is one extra query per call, with its own short
@@ -3586,6 +3981,45 @@ _ADD_SIMILAR_MIN = _env_number(
 _ADD_SIMILAR_MAX = 3
 _ADD_SIMILAR_TIMEOUT_MS = 3000
 _ADD_SIMILAR_CHARS = 200
+# The lookup reads this many of the nearest rows and reports _ADD_SIMILAR_MAX of
+# those that are about the same thing: rows that share a tag with the new fact
+# (see _topical_tags), and any row whose text is all but the same
+# (_ADD_SIMILAR_SAME). A staging row is never one of them.
+_ADD_SIMILAR_POOL = 12
+_ADD_SIMILAR_SAME = 0.995
+# Tags that say how a row is scoped or handled, not what it is about. Two rows
+# that share only such a tag are not about the same thing.
+_GENERIC_TAGS = frozenset({"global", "session_learn", "pending", "wal", "superseded"})
+# A write-ahead staging row, as the retired write_ahead rule had them written:
+# an id that begins with wal_, or the two tags together.
+_STAGING_TAGS = frozenset({"pending", "wal"})
+_STAGING_ID_PREFIX = "wal_"
+# A memory_id that is not stored is answered with the ids that look like it.
+_NEAR_IDS_MAX = 3
+_NEAR_IDS_POOL = 400
+_NEAR_IDS_CUTOFF = 0.5
+_NEAR_IDS_TIMEOUT_MS = 3000
+# When a row was last written: a content update stamps embedding_updated_at,
+# and a row that was never updated has created_at. oracle_get returns it as
+# updated_at, and oracle_update(if_unchanged_since=...) compares it.
+_ROW_STAMP_SQL = "COALESCE(embedding_updated_at, created_at)"
+_ROW_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
+_ROW_STAMP_ORA = 'YYYY-MM-DD"T"HH24:MI:SS.FF6'
+# oracle_update(append=...) reads the row and writes it back only if nobody
+# else wrote it in between; it starts over this many times before giving up.
+_APPEND_RETRIES = 3
+_APPEND_SEPARATOR = "\n\n"
+# oracle_add reads back the rows it wrote, on its own short timeout.
+_CONFIRM_TIMEOUT_MS = 5000
+# Staging rows older than this are reported for cleanup, at most this many,
+# once in a session, with the first oracle_add.
+_STAGING_LEFTOVER_DAYS = 1
+_STAGING_LEFTOVER_MAX = 20
+_STAGING_LEFTOVER_NOTE = (
+    "Write-ahead staging rows older than a day. Staging is retired: oracle_add reads each row "
+    "back itself (confirmed). For each one: oracle_add its final row if the content was never "
+    "stored under a final id, then oracle_delete it."
+)
 # An id oracle_add generates for a fact it stores without a caller-chosen id.
 _GENERATED_FACT_ID_RE = re.compile(r"fact_[0-9a-f]{16}")
 _WEIGHT_SHORT_CHARS = 25
@@ -3610,6 +4044,12 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             "capture": _CAPTURE,
             "optional_rules": _OPTIONAL_RULES_ON,
             "ranking": _RANKING,
+            "result_chars": _RESULT_CHARS,
+            "standing_index_chars": _STANDING_INDEX_CHARS,
+            "topic_boost": _TOPIC_BOOST,
+            "recall_min_score": _RECALL_MIN_SCORE,
+            "trash_days": _TRASH_DAYS,
+            "embed_parts": _EMBED_PARTS,
         }
     return {
         "skill_fetch_max_chunks": int(
@@ -3642,6 +4082,40 @@ def _read_tuning(use_module_values: bool = False) -> dict[str, Any]:
             _setting("HERMES_ORACLE_OPTIONAL_RULES")
         ),
         "ranking": _parse_ranking(_setting("HERMES_ORACLE_RANKING")),
+        "result_chars": _result_chars(
+            _env_number(
+                "HERMES_ORACLE_RESULT_CHARS", _RESULT_CHARS_DEFAULT, allow_zero=True
+            )
+        ),
+        "standing_index_chars": _standing_index_chars(
+            _env_number(
+                "HERMES_ORACLE_STANDING_INDEX_CHARS",
+                _STANDING_INDEX_CHARS_DEFAULT,
+                allow_zero=True,
+            )
+        ),
+        "topic_boost": _env_number(
+            "HERMES_ORACLE_TOPIC_BOOST", 0.15, hi=0.9, allow_zero=True
+        ),
+        "recall_min_score": _env_number(
+            "HERMES_ORACLE_RECALL_MIN_SCORE", 0.0, hi=1.0, allow_zero=True
+        ),
+        "trash_days": int(
+            _env_number(
+                "HERMES_ORACLE_TRASH_DAYS",
+                _TRASH_DAYS_DEFAULT,
+                hi=_TRASH_DAYS_MAX,
+                allow_zero=True,
+            )
+        ),
+        "embed_parts": int(
+            _env_number(
+                "HERMES_ORACLE_EMBED_PARTS",
+                _EMBED_PARTS_DEFAULT,
+                lo=1,
+                hi=_EMBED_PARTS_MAX,
+            )
+        ),
     }
 
 
@@ -3719,6 +4193,39 @@ _STANDING_MORE = (
     f"{_STANDING_ROWS} rows and {_STANDING_TOTAL_CHARS} characters in all are. "
     'Read what is not shown with oracle_get(tags=["global", "instruction"], limit=100).'
 )
+# The index (#11). A host may hold far more standing instructions than the
+# section shows in full: on one host 104 of 111 were not shown, and sessions
+# fetched them as one result of 130,000 characters. Whenever a row is left
+# out, the section is followed by an index of the rows by id, so a session
+# sees which instructions exist and reads the ones its task needs. The ids
+# are grouped by the beginning they share (everything up to the last colon),
+# which is how ids are chosen: instruction:<topic>:<name>. It costs one more
+# statement at the start of a session, ids only, and at most
+# HERMES_ORACLE_STANDING_INDEX_CHARS characters of group lines (0 = no index,
+# and the section is then exactly what it was before there was one).
+_STANDING_INDEX_CHARS_DEFAULT = 6000
+_STANDING_INDEX_CHARS_MAX = 20000
+_STANDING_INDEX_IDS = 500
+_STANDING_INDEX_ID_RE = re.compile(r"[A-Za-z0-9_.:@/-]+")
+_STANDING_INDEX_NO_GROUP = "-"
+_STANDING_MORE_INDEXED = (
+    "Rows with both tags that are not shown here: {count}. "
+    f"A row longer than {_STANDING_ROW_CHARS} characters is never shown here, and no more than "
+    f"{_STANDING_ROWS} rows and {_STANDING_TOTAL_CHARS} characters in all are. "
+    "The index below lists the rows by id; read one in full with oracle_get(memory_id=...)."
+)
+_STANDING_INDEX_INTRO = (
+    "Index of the rows with both tags, by id, last written first. A line gives the beginning its ids "
+    'share and then the rest of each id: "instruction:billing: export, ledger" names the rows '
+    "instruction:billing:export and instruction:billing:ledger. Ids after "
+    f'"{_STANDING_INDEX_NO_GROUP}:" have no such beginning. Before work on a topic, read its rows.'
+)
+_STANDING_INDEX_OPEN = "<instruction-index>"
+_STANDING_INDEX_CLOSE = "</instruction-index>"
+_STANDING_INDEX_REST = (
+    "Rows with both tags that are not in the index: {count}. "
+    'List them with oracle_get(tags=["global", "instruction"]).'
+)
 # In place of the section when it could not be read. {why} is an error code or
 # fixed words, never an error text: the line goes to the model, and an error
 # text can name hosts, users and services.
@@ -3728,15 +4235,72 @@ _STANDING_UNREAD = (
 )
 
 
-def _standing_more(count: int) -> str:
-    """The line that says *count* rows with both tags are not shown."""
-    return _STANDING_MORE.format(
+def _standing_more(count: int, indexed: bool = False) -> str:
+    """The line that says *count* rows with both tags are not shown.
+    *indexed*: an index of the rows follows, and the line points to it."""
+    return (_STANDING_MORE_INDEXED if indexed else _STANDING_MORE).format(
         count=(
             count
             if count <= _STANDING_COUNT_MAX
             else f"more than {_STANDING_COUNT_MAX}"
         )
     )
+
+
+def _standing_index(ids: list[str], tagged: int, budget: int) -> list[str]:
+    """The lines of the index for *ids* (as a caller sees them, last written
+    first) of *tagged* rows in all, with at most *budget* characters of group
+    lines. [] when there is nothing to list.
+
+    One line a group, in the order of each group's newest row: the beginning
+    the ids share, a colon, then what follows it in each id. An id that
+    could not stand in a line as it is (a character outside the ones a
+    memory_id is made of) is not listed. When the next id does not fit the
+    budget the list ends there, so what is left out for room is the oldest.
+    The last line says how many rows are not in the index, when any."""
+    groups: dict[str, list[str]] = {}
+    used = listed = 0
+    for mid in ids:
+        if not isinstance(mid, str) or not _STANDING_INDEX_ID_RE.fullmatch(mid):
+            continue
+        group, _, name = mid.rpartition(":")
+        if not name:
+            continue
+        key = group or _STANDING_INDEX_NO_GROUP
+        # a new group costs its beginning, ": " and a line break; one more
+        # name in a group costs ", "
+        cost = len(name) + (2 if key in groups else len(key) + 2 + (1 if groups else 0))
+        if used + cost > budget:
+            break
+        groups.setdefault(key, []).append(name)
+        used += cost
+        listed += 1
+    if not listed:
+        return []
+    lines = [_STANDING_INDEX_INTRO, _STANDING_INDEX_OPEN]
+    lines += [f"{key}: " + ", ".join(names) for key, names in groups.items()]
+    lines.append(_STANDING_INDEX_CLOSE)
+    rest = tagged - listed
+    if rest > 0:
+        lines.append(
+            _STANDING_INDEX_REST.format(
+                count=(
+                    rest
+                    if rest <= _STANDING_COUNT_MAX
+                    else f"more than {_STANDING_COUNT_MAX}"
+                )
+            )
+        )
+    return lines
+
+
+def _standing_index_chars(raw: Any) -> int:
+    """HERMES_ORACLE_STANDING_INDEX_CHARS as a number of characters: 0 = no index."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _STANDING_INDEX_CHARS_DEFAULT
+    return max(0, min(_STANDING_INDEX_CHARS_MAX, value))
 
 
 # The most the section adds to a prompt: the blank line before it, its two
@@ -3752,6 +4316,32 @@ _STANDING_MAX_CHARS = (
     * (len(_STANDING_ROW.format(id="", text="")) + _DDL_COLUMN_WIDTHS["MEMORY_ID"] + 1)
     + _STANDING_TOTAL_CHARS
     + len(_standing_more(_STANDING_COUNT_MAX + 1))
+)
+
+
+def _standing_index_max_chars(budget: int) -> int:
+    """The most the index adds to a prompt for a budget of *budget*: the group
+    lines, the four fixed lines around them with their line breaks, and what
+    the pointer to the index is longer than the line it replaces."""
+    if budget <= 0:
+        return 0
+    return (
+        budget
+        + len(_STANDING_INDEX_INTRO)
+        + len(_STANDING_INDEX_OPEN)
+        + len(_STANDING_INDEX_CLOSE)
+        + len(_STANDING_INDEX_REST.format(count=f"more than {_STANDING_COUNT_MAX}"))
+        + 5
+        + max(0, len(_STANDING_MORE_INDEXED) - len(_STANDING_MORE))
+    )
+
+
+_STANDING_INDEX_CHARS = _standing_index_chars(
+    _env_number(
+        "HERMES_ORACLE_STANDING_INDEX_CHARS",
+        _STANDING_INDEX_CHARS_DEFAULT,
+        allow_zero=True,
+    )
 )
 _ERROR_CODE_RE = re.compile(r"\b(?:ORA|DPY|DPI)-\d{4,5}\b")
 # oracle_load_skill: skills returned by a search, ranked rows read to find
@@ -3970,11 +4560,12 @@ TOOL_SCHEMAS = [
             "Primary sink for persistent facts in Oracle 26ai (unlimited storage, embedded + Text + JSON indexed). "
             "Call oracle_add as the primary store whenever storing durable facts, preferences, corrections, "
             "decisions, environment details, or batch knowledge. Do NOT use local 1600-char memory for facts "
-            "that belong in Oracle. Accepts a single fact string, list of facts, or 'facts' array. "
+            "that belong in Oracle. "
             "Pass memory_id (e.g. handoff:<project>:<topic>) to write a stable, addressable row: an existing "
             "row with that id is updated in place (upsert). Pass tags to group rows for oracle_get. "
-            "For a single fact the reply lists near-duplicates already stored under 'similar': "
-            "update or delete one of them rather than keeping both."
+            "For a single fact the reply lists near-duplicates under 'similar': "
+            "update or delete one rather than keeping both. "
+            "confirmed: the row was read back as sent."
         ),
         "parameters": {
             "type": "object",
@@ -4002,19 +4593,38 @@ TOOL_SCHEMAS = [
                     "items": {"type": "string"},
                     "description": 'Optional tags stored in metadata.tags (lower-cased), e.g. ["handoff", "project:x"].',
                 },
+                "supersedes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ids of older rows this fact replaces.",
+                },
             },
         },
     },
     {
         "name": "oracle_update",
-        "description": "Replace the text and/or tags of an existing Oracle memory by memory_id (e.g. chk_* or fact_*, or a caller-chosen handoff id). Never use the local memory tool to edit Oracle entries.",
+        "description": (
+            "Replace the text and/or tags of an existing Oracle memory by memory_id (e.g. chk_* or fact_*, "
+            "or a caller-chosen handoff id), or add to its text (append). "
+            "Never use the local memory tool to edit Oracle entries."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "memory_id": {"type": "string"},
                 "content": {
                     "type": "string",
-                    "description": "New text (optional when tags is given).",
+                    "description": "New text (optional when append or tags is given).",
+                },
+                "append": {
+                    "type": "string",
+                    "description": "Text added at the end of the row. Not with content.",
+                },
+                "if_unchanged_since": {
+                    "type": "string",
+                    "description": (
+                        "Refuse the write if the row was written after this updated_at (from oracle_get)."
+                    ),
                 },
                 "tags": {
                     "type": "array",
@@ -4029,8 +4639,9 @@ TOOL_SCHEMAS = [
         "name": "oracle_get",
         "description": (
             "Exact read of Oracle memories by memory_id(s) and/or tags, newest first. No embedding or "
-            "vector search, so it works while the ONNX model is cooling down. Use it to pick up a handoff: "
-            "oracle_get(memory_id='handoff:<project>:<topic>') or oracle_get(tags=['handoff','project:<name>'])."
+            "vector search, so it works while the ONNX model is cooling down. "
+            "Rows past a listing's size budget come as id and first line (compact); "
+            "next_offset continues."
         ),
         "parameters": {
             "type": "object",
@@ -4068,12 +4679,25 @@ TOOL_SCHEMAS = [
                     "type": "integer",
                     "description": "Max rows (default 20, max 100).",
                 },
+                "offset": {
+                    "type": "integer",
+                    "description": "Rows to skip (next_offset of the last reply).",
+                },
+                "deleted": {
+                    "type": "boolean",
+                    "description": "Read deleted rows that can be restored.",
+                },
             },
         },
     },
     {
         "name": "oracle_delete",
-        "description": "Delete an Oracle memory by memory_id (e.g. chk_* or fact_*) or purge an entire session thread by session_id from oracle_search (pass one, not both; skill-corpus rows and the shared ids 'skills'/'none' are never purged). Never use the local memory tool to remove Oracle entries.",
+        "description": (
+            "Delete an Oracle memory by memory_id (e.g. chk_* or fact_*) or purge an entire session thread by "
+            "session_id from oracle_search (pass one, not both; skill-corpus rows and the shared ids "
+            "'skills'/'none' are never purged). Deletes can be undone for a time (restore=true). "
+            "Never use the local memory tool to remove Oracle entries."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -4095,6 +4719,16 @@ TOOL_SCHEMAS = [
                         f"With session_id: the most rows this call may delete (default {_PURGE_DEFAULT_MAX_ROWS}, "
                         f"max {_PURGE_HARD_MAX_ROWS}). A session with more rows is left untouched."
                     ),
+                },
+                "restore": {
+                    "type": "boolean",
+                    "description": (
+                        "Undo a delete by memory_id, session_id or deleted_by."
+                    ),
+                },
+                "deleted_by": {
+                    "type": "string",
+                    "description": "With restore: undo all this session deleted.",
                 },
             },
         },
@@ -4363,7 +4997,6 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
     whether or not the optional ones are present, so "rule 13" names one
     rule on every host."""
     only = "oracle_only" in optional
-    wal = "write_ahead" in optional
     rules: dict[int, str] = {
         1: "ORACLE-FIRST SEARCH: Before answering any context-dependent question, call oracle_search. "
         "Use results as authoritative context. Re-search with broader terms if ambiguous. "
@@ -4388,12 +5021,7 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
         4: "STORAGE TIERS: oracle_add for atomic facts/batch lists; oracle_chunk for documents/logs/conversation "
         "exports; skill_manage for task-specific procedures; no TODO state stored anywhere.",
         8: 'SESSION SCOPING: Tag every Oracle entry: ["global"], ["user:<id>"], ["session:<id>"], '
-        '["project:<name>"]'
-        + (
-            ', ["session_learn"], or ["pending", "wal"] for staging.'
-            if wal
-            else ', or ["session_learn"].'
-        ),
+        '["project:<name>"], or ["session_learn"].',
         9: "VALIDATION BEFORE WRITE: Confirm durability, dedupe via search, keep content compact, normalize terminology.",
         10: 'HANDOFFS: To hand work to another agent or session, oracle_add(memory_id="handoff:<project>:<topic>", '
         'tags=["handoff", "project:<name>"], content=<state, next steps, blockers>). The receiver calls '
@@ -4421,13 +5049,6 @@ def _prompt_body(optional: frozenset[str] = frozenset()) -> str:
         rules[6] = (
             "ORACLE UNAVAILABILITY: If Oracle is unreachable, the agent remembers nothing. No facts are buffered, "
             "cached, or written locally. State clearly that Oracle is unavailable. On reconnection, resume normal operations."
-        )
-    if wal:
-        rules[7] = (
-            "INTERNAL WRITE-AHEAD: When Oracle is reachable, stage writes inside Oracle before committing. "
-            'oracle_add to a staging memory_id prefixed with wal_ (e.g., wal_20261017_user_lang) with tags ["pending", "wal"]. '
-            "Validate via oracle_search, then oracle_add the final entry with its canonical memory_id and production tags, "
-            "and oracle_delete the wal_ staging entry."
         )
     if "confidence_tags" in optional:
         rules[19] = (
@@ -4687,6 +5308,7 @@ def _embed_window_note(
     noun: str,
     *,
     count_only: bool = False,
+    windows: int = 1,
 ) -> str:
     """The note a write reply carries when *over* of the *total* texts it
     stores were longer than the embedding window; *noun* is their plural
@@ -4694,10 +5316,27 @@ def _embed_window_note(
     longest of them leaves outside its vector. Fixed words and counts only,
     as the write-loss note (#64): never row content, an id or an error text.
     Empty when nothing was cut. With *count_only*, the count form is used even
-    for a single text (the chunk reply always names its count)."""
+    for a single text (the chunk reply always names its count).
+
+    *windows* (#11): how many windows a text is embedded in. With more than
+    one the note names what they cover together, and it is carried only by a
+    text longer than that."""
     if not over:
         return ""
     w = _EMBED_TEXT_CHARS
+    if windows > 1:
+        reach = w + (windows - 1) * (w - w // 10)
+        if total == 1 and not count_only:
+            return (
+                f"The stored text is {longest_uncovered + reach} characters, longer than the {reach} "
+                f"characters its {windows} embedding windows cover: the last {longest_uncovered} are not "
+                "covered by a vector. The full text is stored and found by text search."
+            )
+        return (
+            f"{over} of {total} stored {noun} are longer than the {reach} characters that {windows} "
+            f"embedding windows cover; the longest leaves {longest_uncovered} characters outside its "
+            f"vectors. The full {noun} are stored and found by text search."
+        )
     if total == 1 and not count_only:
         return (
             f"The stored text is {longest_uncovered + w} characters, longer than the {w}-character "
@@ -4712,18 +5351,21 @@ def _embed_window_note(
 
 
 def _embed_window_note_for_lengths(
-    lengths: list[int], noun: str, *, count_only: bool = False
+    lengths: list[int], noun: str, *, count_only: bool = False, windows: int = 1
 ) -> str:
     """_embed_window_note() for the character lengths of the texts one call
-    stores: how many of them are over the window, and how far the longest is
-    over it."""
-    uncovered = [n - _EMBED_TEXT_CHARS for n in lengths if n > _EMBED_TEXT_CHARS]
+    stores: how many of them are longer than their vectors cover, and how far
+    the longest is. *windows*: how many windows each is embedded in (1: the
+    row's own vector alone)."""
+    uncovered = [n - _windows_cover(n, windows) for n in lengths]
+    uncovered = [n for n in uncovered if n > 0]
     return _embed_window_note(
         len(uncovered),
         len(lengths),
         max(uncovered, default=0),
         noun,
         count_only=count_only,
+        windows=windows,
     )
 
 
@@ -4734,10 +5376,18 @@ class _ChunkIds(list):
     counts the chunk reply's note needs. A mocked or older caller returns a
     plain list, which carries no counts and gets no note."""
 
-    def __init__(self, ids=(), *, over_window: int = 0, longest_uncovered: int = 0):
+    def __init__(
+        self,
+        ids=(),
+        *,
+        over_window: int = 0,
+        longest_uncovered: int = 0,
+        windows: int = 1,
+    ):
         super().__init__(ids)
         self.over_window = over_window
         self.longest_uncovered = longest_uncovered
+        self.windows = windows  # how many windows a chunk was embedded in (#11)
 
 
 def _chunk_window_note(ids: list) -> str:
@@ -4749,6 +5399,7 @@ def _chunk_window_note(ids: list) -> str:
         getattr(ids, "longest_uncovered", 0),
         "chunks",
         count_only=True,
+        windows=getattr(ids, "windows", 1),
     )
 
 
@@ -4816,6 +5467,13 @@ class OracleMemoryProvider(MemoryProvider):
         # first-turn check of pre_llm_call or by the first recall.
         self._platform = ""
         self._tools_state: str | None = None
+        self._staging_reported = False  # leftover staging rows, once a session (#11)
+        self._session_topics: set[str] = set()  # see _note_topics (#11)
+        self._trash_state: str | None = None  # "ok" | "absent", see _trash_ready
+        # never yet: the first delete clears expired copies, whatever the clock reads
+        self._trash_purged_at = float("-inf")
+        self._parts_state: str | None = None  # "ok" | "absent", see _parts_bootstrap
+        self._parts_purged_at = time.monotonic()
         self._initialized = False
         self._pool_fingerprint = ""
         # This provider's reference on the process-wide pool (#28). None for a
@@ -4920,8 +5578,10 @@ class OracleMemoryProvider(MemoryProvider):
         )
 
     def _tune(self, key: str) -> Any:
-        """One ranking or limit setting of this provider's profile."""
-        if self._tuning is not None:
+        """One ranking or limit setting of this provider's profile. A table
+        that was built before a setting existed answers with the value read
+        at import."""
+        if self._tuning is not None and key in self._tuning:
             return self._tuning[key]
         return _read_tuning(use_module_values=True)[key]
 
@@ -5166,6 +5826,7 @@ class OracleMemoryProvider(MemoryProvider):
         platform = kwargs.get("platform")
         self._platform = platform if isinstance(platform, str) else ""
         self._tools_state = None  # a new session: its toolsets are resolved anew (#71)
+        self._new_session_state()
         # Hermes passes the profile-scoped home; never assume ~/.hermes.
         self._hermes_home = _hermes_home_path(kwargs.get("hermes_home"))
         self._schema_policy = _setting("HERMES_ORACLE_SCHEMA_POLICY").upper()
@@ -5707,6 +6368,7 @@ class OracleMemoryProvider(MemoryProvider):
                     self._vector_index_kind,
                 )
                 boot.column_widths = dict(self._column_widths)
+                boot.parts = self._parts_state
             except BaseException as e:
                 boot.error = e
                 with _POOL_REGISTRY_LOCK:
@@ -5730,6 +6392,7 @@ class OracleMemoryProvider(MemoryProvider):
             boot.vector_index,
         )
         self._column_widths = dict(boot.column_widths)
+        self._parts_state = boot.parts
         if not in_flight:
             self._probe_pool()
 
@@ -6033,6 +6696,7 @@ class OracleMemoryProvider(MemoryProvider):
                 widths = self._read_column_widths(cur)
             else:
                 rows, widths = seen[0], self._read_column_widths(cur, seen[1])
+            self._parts_bootstrap(cur)  # #11: long rows in several windows
         warnings: list[str] = []
         kind = "unknown"
         if rows:  # none: not this user's table (a synonym), so nothing to judge
@@ -6328,23 +6992,36 @@ class OracleMemoryProvider(MemoryProvider):
         tagged = int(fetched[0][2]) if fetched else 0
         return [(row[0], _lob_text(row[1])) for row in fetched], tagged
 
-    def _render_standing(self, rows: list[tuple[Any, str]], tagged: int) -> str:
-        """The section for what _standing_rows returned: its heading, one
-        line that says what the rows are, then one row a line, newest first.
-        A row is data the user stored, so it is fenced and escaped the way a
-        recalled row is (_recall_text: one line, control characters dropped,
-        markup escaped): its text can neither end its fence nor start a line
-        that looks like a rule or a heading.
+    def _standing_index_ids(self) -> list[Any]:
+        """The stored ids of the rows _standing_rows counts, last written
+        first, at most _STANDING_INDEX_IDS: what the index is made from. One
+        statement with the conditions of that one and no text."""
+        if not self._pool:
+            raise RuntimeError(self._init_error or "pool not initialized")
+        tag_sql, binds = _tag_filter_sql(_STANDING_TAGS, "all")
+        scope_sql = ""
+        if self._scope_id is not None:
+            scope_sql = f" AND {_SCOPE_WRITE} "
+            binds["scope"] = self._scope_id
+        binds["ilim"] = _STANDING_INDEX_IDS
+        sql = f"""
+            SELECT /*+ NO_PARALLEL */ memory_id
+            FROM {self._table}
+            WHERE role = 'fact' AND {_STANDING_KIND_SQL} {scope_sql}{tag_sql}
+            ORDER BY created_at DESC, memory_id
+            FETCH FIRST :ilim ROWS ONLY
+        """  # nosec B608 - table name validated at init; all values are bound
+        with self._acquire_checked() as conn:
+            conn.call_timeout = self._search_ms
+            with conn.cursor() as cur:
+                cur.arraysize = max(_FETCH_ARRAYSIZE, binds["ilim"] + 1)
+                cur.prefetchrows = cur.arraysize
+                cur.execute(sql, binds)
+                return [row[0] for row in cur.fetchall()]
 
-        A row is shown whole or not at all. One whose text, as shown, is
-        longer than _STANDING_ROW_CHARS is left out; the rows that fit are
-        taken in order until _STANDING_ROWS are shown or the next would pass
-        _STANDING_TOTAL_CHARS. Whenever fewer than *tagged* rows are shown,
-        the last line says how many are not (_standing_more).
-
-        "" when no row carries the tags. When rows carry them and none can
-        be shown, the heading and that line alone: no section at all would
-        read as "the user has no standing instructions"."""
+    def _standing_lines(self, rows: list[tuple[Any, str]]) -> list[str]:
+        """The rows of *rows* that the section shows in full, each as its
+        line (see _render_standing for which those are)."""
         lines: list[str] = []
         used = 0
         for stored_id, content in rows:
@@ -6360,13 +7037,50 @@ class OracleMemoryProvider(MemoryProvider):
                     ""  # only an id with markup in it gets longer than the column holds
                 )
             lines.append(_STANDING_ROW.format(id=shown_id, text=text))
+        return lines
+
+    def _render_standing(
+        self,
+        rows: list[tuple[Any, str]],
+        tagged: int,
+        index_ids: list[Any] | None = None,
+    ) -> str:
+        """The section for what _standing_rows returned: its heading, one
+        line that says what the rows are, then one row a line, newest first.
+        A row is data the user stored, so it is fenced and escaped the way a
+        recalled row is (_recall_text: one line, control characters dropped,
+        markup escaped): its text can neither end its fence nor start a line
+        that looks like a rule or a heading.
+
+        A row is shown whole or not at all. One whose text, as shown, is
+        longer than _STANDING_ROW_CHARS is left out; the rows that fit are
+        taken in order until _STANDING_ROWS are shown or the next would pass
+        _STANDING_TOTAL_CHARS. Whenever fewer than *tagged* rows are shown,
+        the last line says how many are not (_standing_more).
+
+        "" when no row carries the tags. When rows carry them and none can
+        be shown, the heading and that line alone: no section at all would
+        read as "the user has no standing instructions".
+
+        *index_ids* (#11, see _standing_index_ids): when a row is left out
+        and these are given, the index of the rows by id follows, and the
+        line that says how many are not shown points to it."""
+        lines = self._standing_lines(rows)
         not_shown = tagged - len(lines)
         if not lines and not_shown <= 0:
             return ""
+        index: list[str] = []
+        if not_shown > 0 and index_ids:
+            index = _standing_index(
+                [self._show_id(i) for i in index_ids],
+                tagged,
+                int(self._tune("standing_index_chars") or 0),
+            )
         return "\n".join(
             [_STANDING_HEADING]
             + ([_STANDING_INTRO, *lines] if lines else [])
-            + ([_standing_more(not_shown)] if not_shown > 0 else [])
+            + ([_standing_more(not_shown, bool(index))] if not_shown > 0 else [])
+            + index
         )
 
     def _read_standing_section(self, session_id: str) -> str:
@@ -6388,9 +7102,28 @@ class OracleMemoryProvider(MemoryProvider):
 
                 def _run() -> None:
                     try:
-                        box["rows"] = self._standing_rows()
+                        rows, tagged = self._standing_rows()
                     except Exception as e:  # reported by the caller below
                         box["error"] = e
+                        return
+                    ids = None
+                    if int(
+                        self._tune("standing_index_chars") or 0
+                    ) > 0 and tagged > len(self._standing_lines(rows)):
+                        # The index is an addition: without it the section
+                        # is what it was, and says where the rest is read.
+                        try:
+                            ids = self._standing_index_ids()
+                        except Exception as e:
+                            logger.warning(
+                                "oracle standing instructions: the index was not read (%s); "
+                                "session=%s; the section is sent without it",
+                                (_ERROR_CODE_RE.search(str(e)) or [type(e).__name__])[
+                                    0
+                                ],
+                                session_id or "-",
+                            )
+                    box["rows"] = (rows, tagged, ids)
 
                 wait = self._search_secs
                 reader = _spawn_thread(_run, name="oracle-standing")
@@ -7587,6 +8320,16 @@ class OracleMemoryProvider(MemoryProvider):
                         reread = (
                             self._backfill_reread(conn, unmatched) if recheck else {}
                         )
+                    # #11: a long row that has its vector now gets its windows.
+                    if not self._write_stop.is_set():
+                        self._embed_windows(
+                            {
+                                mid: len(text)
+                                for _, _, mid, text in todo
+                                if mid not in unmatched
+                            },
+                            stored=True,
+                        )
                     for mid, text in reread.items():
                         with self._embed_lock:
                             if any(m == mid for m, _ in self._embed_pending):
@@ -8138,9 +8881,15 @@ class OracleMemoryProvider(MemoryProvider):
         content: str | None,
         tags: list[str] | None = None,
         shape_out: dict[str, Any] | None = None,
+        expect_stamp: str | None = None,
     ) -> int:
         """Update a row's content (re-embedded in-database) and/or replace its
         metadata.tags. Returns the number of rows updated (0 = not found).
+
+        #11: with *expect_stamp* (see _stamp_text) the row is written only
+        while its updated_at is still that, in the statement itself, so two
+        sessions that read one row cannot both write it; 0 then also means
+        "written by somebody else since" and the caller asks which.
         Skill-corpus rows (role='skill') are never updated here: the next skill
         sync would silently revert the edit.
 
@@ -8170,6 +8919,14 @@ class OracleMemoryProvider(MemoryProvider):
         # The caller's own row: in a scoped session the id may carry the
         # scope's prefix, and another scope's row never matches.
         id_sql, id_binds = self._id_match(mid)
+        # The row itself, for the read after the statement: by then a content
+        # update has moved the stamp the statement was conditioned on.
+        row_sql, row_binds = id_sql, id_binds
+        if expect_stamp is not None:
+            id_sql += (
+                f" AND {_ROW_STAMP_SQL} = TO_TIMESTAMP(:xstamp, '{_ROW_STAMP_ORA}')"
+            )
+            id_binds = {**id_binds, "xstamp": expect_stamp}
         meta_binds: dict[str, Any] = dict(id_binds)
         tags_op = ""
         if tags is not None:
@@ -8188,7 +8945,7 @@ class OracleMemoryProvider(MemoryProvider):
             cursor reports the rowcount of its last statement."""
             if shape_out is None or tags is None or not n:
                 return
-            shape = self._non_object_metadata(cur, id_sql, id_binds)
+            shape = self._non_object_metadata(cur, row_sql, row_binds)
             if shape:
                 shape_out["metadata_type"] = shape
 
@@ -8456,13 +9213,24 @@ class OracleMemoryProvider(MemoryProvider):
             return False
 
     def _similar_rows(
-        self, content: str, *, exclude_ids: tuple[str, ...] = ()
+        self,
+        content: str,
+        *,
+        exclude_ids: tuple[str, ...] = (),
+        tags: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Stored rows that say nearly what *content* says, nearest first: up
         to _ADD_SIMILAR_MAX search rows (see _fetch_rows) whose vector
         similarity, added as "similarity", is at or above the add_similar_min
         setting. Skill rows and rows no search returns are left out; a
         user-scoped session sees its own rows only.
+
+        #11: *tags* are the tags of the fact being written. When some of them
+        say what the fact is about (_topical_tags), a row counts only if it
+        shares one of those, or if its text is all but the same
+        (_ADD_SIMILAR_SAME): two projects' rows that merely read alike are
+        not each other's duplicates. A write-ahead staging row is never
+        reported: the caller that wrote it is about to delete it.
 
         Advisory: any failure gives [] and the caller writes as usual."""
         floor = float(self._tune("add_similar_min") or 0)
@@ -8476,22 +9244,959 @@ class OracleMemoryProvider(MemoryProvider):
                 names = [f"x{i}" for i in range(len(exclude_ids))]
                 where += f" AND memory_id NOT IN ({', '.join(':' + n for n in names)}) "
                 binds.update(zip(names, exclude_ids))
-            binds.update({"qv": self._safe_embed_text(text), "k": _ADD_SIMILAR_MAX})
+            binds.update({"qv": self._safe_embed_text(text), "k": _ADD_SIMILAR_POOL})
             with self._acquire_checked() as conn:
                 conn.call_timeout = min(self._search_ms, _ADD_SIMILAR_TIMEOUT_MS)
                 with conn.cursor() as cur:
-                    rows = self._fetch_rows(cur, self._vector_leg_sql(where), binds)
+                    rows = self._fetch_rows(
+                        cur, self._vector_leg_sql(where, parts=False), binds
+                    )
         except Exception as e:
             logger.debug("oracle_add: lookup of similar rows failed: %s", e)
             return []
+        about = set(_topical_tags(tags))
         out: list[dict[str, Any]] = []
         for r in rows:
             if r.get("dist") is None:
                 continue
             similarity = round(max(0.0, min(1.0, 1.0 - r["dist"])), 4)
-            if similarity >= floor:
-                out.append({**r, "similarity": similarity})
+            if similarity < floor:
+                continue
+            row_tags = r.get("tags") or []
+            if _is_staging_row(self._show_id(r.get("memory_id")), row_tags):
+                continue
+            if _SUPERSEDED_TAG in row_tags:
+                continue  # already replaced: not a duplicate to act on
+            if about and similarity < _ADD_SIMILAR_SAME and not about & set(row_tags):
+                continue
+            out.append({**r, "similarity": similarity})
+            if len(out) >= _ADD_SIMILAR_MAX:
+                break
         return out
+
+    @staticmethod
+    def _similar_action(similar: list[dict[str, Any]], new_id: str) -> str:
+        """What a caller can do about the first of *similar*, with the ids
+        filled in (#11: the list alone offered no action)."""
+        old = similar[0].get("memory_id")
+        return (
+            f'To keep one: oracle_delete(memory_id="{old}") if the new row replaces it, or '
+            f'oracle_delete(memory_id="{new_id}") if the new row repeats it. '
+            f'oracle_add(..., supersedes="{old}") marks an older row as replaced in the write itself.'
+        )
+
+    def _near_ids(self, mid: Any) -> list[str]:
+        """Up to _NEAR_IDS_MAX ids of the caller's own rows that look like
+        *mid*, most alike first (#11: a wrong variant of an id cost a round
+        trip, twice). The candidates are the newest _NEAR_IDS_POOL ids that
+        begin as *mid* does, up to its last colon, then up to its first; they
+        are compared in what follows that beginning.
+
+        Advisory: any failure gives [] and the caller answers as before."""
+        mid = str(mid or "").strip()
+        if not mid or not self._pool:
+            return []
+        if ":" in mid:
+            stems = list(
+                dict.fromkeys((mid[: mid.rindex(":") + 1], mid[: mid.index(":") + 1]))
+            )
+        else:
+            stems = [mid[: max(4, len(mid) // 2)]]
+        prefix = self._id_prefix()
+        try:
+            with self._acquire_checked() as conn:
+                conn.call_timeout = min(self._search_ms, _NEAR_IDS_TIMEOUT_MS)
+                with conn.cursor() as cur:
+                    for stem in stems:
+                        binds: dict[str, Any] = {
+                            "p0": _like_escape(stem) + "%",
+                            "lim": _NEAR_IDS_POOL,
+                        }
+                        like = "memory_id LIKE :p0 ESCAPE '\\'"
+                        if prefix:
+                            binds["p1"] = _like_escape(prefix + stem) + "%"
+                            like = f"({like} OR memory_id LIKE :p1 ESCAPE '\\')"
+                        scope = ""
+                        if self._scope_id is not None:
+                            scope = f" AND {_SCOPE_WRITE}"
+                            binds["scope"] = self._scope_id
+                        cur.execute(
+                            f"SELECT /*+ NO_PARALLEL */ memory_id FROM {self._table} "  # nosec B608
+                            f"WHERE {like} AND NVL(role, 'fact') <> 'skill'{scope} "
+                            "ORDER BY created_at DESC FETCH FIRST :lim ROWS ONLY",
+                            binds,
+                        )
+                        shown = [
+                            str(self._show_id(r[0]))
+                            for r in cur.fetchall()
+                            if r and r[0]
+                        ]
+                        # Alike in what follows the shared beginning: every
+                        # candidate has that beginning, and it would make
+                        # them all look alike.
+                        by_tail: dict[str, str] = {}
+                        for s in shown:
+                            if s != mid:
+                                by_tail.setdefault(s[len(stem) :].lower() or s, s)
+                        near = difflib.get_close_matches(
+                            mid[len(stem) :].lower() or mid,
+                            list(by_tail),
+                            n=_NEAR_IDS_MAX,
+                            cutoff=_NEAR_IDS_CUTOFF,
+                        )
+                        if near:
+                            return [by_tail[t] for t in near]
+        except Exception as e:
+            logger.debug("lookup of ids near %s failed: %s", mid, e)
+        return []
+
+    def _confirm_stored(self, wrote: dict[str, str]) -> dict[str, Any]:
+        """Read back the rows oracle_add just wrote (#11): *wrote* maps a
+        memory_id, as the caller sees it, to the text sent for it. Returns
+        what the reply carries: {"confirmed": True} when every row is there
+        with that text, else {"confirmed": False, "confirm_note": why}.
+
+        This is what the retired write-ahead rule spent four calls on: the
+        model need not stage a fact and search for it to know it is stored.
+        A read that fails is not a write that failed, and the note says
+        which of the two happened."""
+        try:
+            stored: dict[str, str] = {}
+            names: dict[str, str] = {}
+            for i, mid in enumerate(wrote):
+                for j, form in enumerate(self._lookup_ids(mid)):
+                    names[f"c{i}_{j}"] = form
+            with self._acquire_checked() as conn:
+                conn.call_timeout = min(self._search_ms, _CONFIRM_TIMEOUT_MS)
+                with conn.cursor() as cur:
+                    _execute_lobs_as_str(
+                        cur,
+                        f"SELECT /*+ NO_PARALLEL */ memory_id, content FROM {self._table} "  # nosec B608
+                        f"WHERE memory_id IN ({', '.join(':' + n for n in names)})",
+                        names,
+                    )
+                    for row in cur.fetchall():
+                        stored[str(self._show_id(row[0]))] = _lob_text(row[1])
+        except Exception as e:
+            code = _ORA_CODE_RE.search(str(e))
+            return {
+                "confirmed": False,
+                "confirm_note": (
+                    "The write was sent and no error came back, but the row could not be read back "
+                    f"({code.group(0) if code else type(e).__name__}); oracle_get(memory_id=...) checks it."
+                ),
+            }
+        absent = [mid for mid in wrote if mid not in stored]
+        differ = [
+            mid
+            for mid, text in wrote.items()
+            if mid in stored and stored[mid].strip() != text.strip()
+        ]
+        if not absent and not differ:
+            return {"confirmed": True}
+        parts = []
+        if absent:
+            parts.append("not found when read back: " + ", ".join(absent[:5]))
+        if differ:
+            parts.append(
+                "stored with other text than was sent (written by another session since?): "
+                + ", ".join(differ[:5])
+            )
+        return {"confirmed": False, "confirm_note": "; ".join(parts) + "."}
+
+    def _staging_leftovers(self) -> dict[str, Any] | None:
+        """Write-ahead staging rows older than _STAGING_LEFTOVER_DAYS, for the
+        reply of this session's first oracle_add, or None when there are none
+        (#11: two probe rows of one session were still there eight days
+        later). The caller's own rows in a user-scoped session; every row
+        otherwise. Asked once a session. Advisory: a failure reports nothing."""
+        if self._staging_reported or not self._pool:
+            return None
+        self._staging_reported = True
+        try:
+            tag_sql, binds = _tag_filter_sql(sorted(_STAGING_TAGS), "all", prefix="sg")
+            staged = "memory_id LIKE :sp0 ESCAPE '\\'"
+            binds["sp0"] = _like_escape(_STAGING_ID_PREFIX) + "%"
+            prefix = self._id_prefix()
+            if prefix:
+                staged += " OR memory_id LIKE :sp1 ESCAPE '\\'"
+                binds["sp1"] = _like_escape(prefix + _STAGING_ID_PREFIX) + "%"
+            staged = f"({staged} OR {tag_sql.strip()[len('AND') :].strip()})"
+            scope = ""
+            if self._scope_id is not None:
+                scope = f" AND {_SCOPE_WRITE}"
+                binds["scope"] = self._scope_id
+            binds["lim"] = _STAGING_LEFTOVER_MAX + 1
+            with self._acquire_checked() as conn:
+                conn.call_timeout = min(self._search_ms, _CONFIRM_TIMEOUT_MS)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT /*+ NO_PARALLEL */ memory_id FROM {self._table} "  # nosec B608
+                        f"WHERE {staged} AND NVL(role, 'fact') = 'fact'{scope} "
+                        f"AND created_at < SYSTIMESTAMP - INTERVAL '{_STAGING_LEFTOVER_DAYS}' DAY "
+                        "ORDER BY created_at FETCH FIRST :lim ROWS ONLY",
+                        binds,
+                    )
+                    ids = [
+                        str(self._show_id(r[0])) for r in cur.fetchall() if r and r[0]
+                    ]
+        except Exception as e:
+            logger.debug("oracle_add: lookup of leftover staging rows failed: %s", e)
+            return None
+        if not ids:
+            return None
+        more = len(ids) > _STAGING_LEFTOVER_MAX
+        return {
+            "count": f"{_STAGING_LEFTOVER_MAX}+" if more else len(ids),
+            "ids": ids[:_STAGING_LEFTOVER_MAX],
+            "note": _STAGING_LEFTOVER_NOTE,
+        }
+
+    def _add_reply(
+        self,
+        out: dict[str, Any],
+        wrote: dict[str, str],
+        supersedes: list[str] | None = None,
+    ) -> str:
+        """oracle_add's reply for rows it wrote: *out* with the read-back of
+        *wrote* (see _confirm_stored) and, once a session, the staging rows
+        that were left behind. *supersedes*: older rows the one row of
+        *wrote* replaces; they are marked now that it is stored."""
+        out.update(self._confirm_stored(wrote))
+        if supersedes:
+            self._supersede(out, supersedes, next(iter(wrote)))
+        leftovers = self._staging_leftovers()
+        if leftovers:
+            out["staging_leftovers"] = leftovers
+        return json.dumps(out)
+
+    # -- a long row in several windows (#11) -----------------------------------
+
+    def _parts_table(self) -> str:
+        return f"{self._table}{_PARTS_SUFFIX}"
+
+    def _parts_windows(self) -> int:
+        """How many windows this provider embeds a long row in, and reads in
+        a search: the embed_parts setting when the parts table is there, and
+        1 (the row's own vector alone, as before) when it is not."""
+        if self._parts_state != "ok":
+            return 1
+        try:
+            return max(1, min(_EMBED_PARTS_MAX, int(self._tune("embed_parts") or 1)))
+        except (TypeError, ValueError):
+            return 1
+
+    def _parts_bootstrap(self, cur: Any) -> None:
+        """Learn, when the provider starts, whether the parts table is there,
+        and create it when it is not and the schema policy allows. Nothing
+        here fails a start: without the table a long row is embedded by its
+        first window alone, as before, and the log says so once."""
+        self._parts_state = "absent"
+        try:
+            parts = self._parts_table()
+            try:
+                cur.execute(
+                    f"SELECT /*+ NO_PARALLEL */ 1 FROM {parts} WHERE 1 = 0"
+                )  # nosec B608
+                self._parts_state = "ok"
+                return
+            except Exception as e:
+                if "ORA-00942" not in str(e):
+                    raise
+            if int(self._tune("embed_parts") or 1) <= 1:
+                # Switched off in this profile: not created for it. The answer
+                # is shared with the other providers of the pool (see
+                # _bootstrap_schema), so the table is looked for all the same.
+                return
+            policy = self._schema_policy
+            if policy is None:
+                policy = _setting("HERMES_ORACLE_SCHEMA_POLICY").upper()
+            ddl = _parts_ddl(self._table.upper())
+            if policy == "REQUIRE_EXISTING":
+                why = "HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING forbids creating it"
+            else:
+                why = self._run_ddl(cur, ddl)
+                if not why:
+                    logger.info(
+                        "Oracle memory schema: created %s; a long row is now embedded in up to %s windows",
+                        parts.upper(),
+                        self._tune("embed_parts"),
+                    )
+                    self._parts_state = "ok"
+                    return
+            seen = (self._pool_fingerprint, f"parts:{parts.upper()}")
+            level = (
+                logging.DEBUG if seen in _SCHEMA_WARNINGS_LOGGED else logging.WARNING
+            )
+            _SCHEMA_WARNINGS_LOGGED.add(seen)
+            logger.log(
+                level,
+                "Oracle memory schema: no table %s (%s): a long row is embedded by its first window "
+                "alone. Create it: %s",
+                parts.upper(),
+                why,
+                " ".join(ddl.split()),
+            )
+        except Exception as e:
+            logger.debug(
+                "Oracle memory schema: the parts table was not looked up: %s", e
+            )
+
+    def _drop_parts(self, cur: Any, where: str, binds: dict) -> None:
+        """Remove the parts of the memory rows that match *where*, on the
+        caller's cursor and inside its transaction, before the caller deletes
+        those rows. Never fails a delete: parts that stay behind are read by
+        nobody."""
+        if self._parts_state != "ok":
+            return
+        try:
+            cur.execute(
+                f"DELETE /*+ NO_PARALLEL */ FROM {self._parts_table()} "  # nosec B608
+                f"WHERE memory_id IN (SELECT memory_id FROM {self._table} WHERE {where})",
+                binds,
+            )
+        except Exception as e:
+            logger.debug(
+                "oracle parts: the parts of deleted rows were not removed: %s", e
+            )
+
+    def _write_parts(self, mid: str, *, stored: bool = False) -> bool | None:
+        """Embed the windows after the first of row *mid* and keep their
+        vectors: the row is locked, its text is read from the database, the
+        parts it had are removed and the new ones written, in one
+        transaction, so the parts are always those of the text the row holds.
+        *mid* is the caller's own row, or with *stored* the id as the table
+        holds it.
+
+        None: the row needs none (it is gone, is a skill row, has no vector
+        of its own yet, or one window covers it). True: every window was
+        written. False: one or more were not; the others are kept, and the
+        row itself is as it was."""
+        windows = self._parts_windows()
+        if windows <= 1 or not self._onnx_model or self._onnx_in_cooldown():
+            return None
+        if stored:
+            id_sql, id_binds = "memory_id = :id", {"id": mid}
+        else:
+            id_sql, id_binds = self._id_match(mid)
+        parts, win = self._parts_table(), _EMBED_TEXT_CHARS
+        with self._acquire_checked() as conn:
+            with conn.cursor() as cur:
+                _execute_lobs_as_str(
+                    cur,
+                    f"SELECT /*+ NO_PARALLEL */ memory_id, content FROM {self._table} "  # nosec B608
+                    f"WHERE {id_sql} AND embedding IS NOT NULL AND NVL(role, 'fact') <> 'skill' "
+                    "FOR UPDATE",
+                    id_binds,
+                )
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    return None
+                key, text = row[0], _lob_text(row[1])
+                cur.execute(
+                    f"DELETE /*+ NO_PARALLEL */ FROM {parts} WHERE memory_id = :id",  # nosec B608
+                    {"id": key},
+                )
+                starts = _part_starts(len(text), windows)
+                failed: list[Any] = []
+                if starts:
+                    cur.executemany(
+                        f"INSERT /*+ NO_PARALLEL */ INTO {parts} "  # nosec B608
+                        "(memory_id, part_index, embedding, embedding_model, row_stamp) "
+                        f"VALUES (:id, :k, VECTOR_EMBEDDING({self._onnx_model} USING :e AS DATA), :m, "
+                        f"(SELECT {_ROW_STAMP_SQL} FROM {self._table} WHERE memory_id = :id))",
+                        [
+                            {
+                                "id": key,
+                                "k": k,
+                                "e": text[s : s + win],
+                                "m": self._onnx_model,
+                            }
+                            for k, s in enumerate(starts, 1)
+                        ],
+                        batcherrors=True,
+                    )
+                    failed = list(cur.getbatcherrors() or [])
+                now = time.monotonic()
+                if now - self._parts_purged_at >= _PARTS_PURGE_EVERY_SECS:
+                    self._parts_purged_at = now
+                    try:
+                        cur.execute(
+                            f"DELETE /*+ NO_PARALLEL */ FROM {parts} p WHERE NOT EXISTS ("  # nosec B608
+                            f"SELECT 1 FROM {self._table} m WHERE m.memory_id = p.memory_id "
+                            f"AND COALESCE(m.embedding_updated_at, m.created_at) = p.row_stamp)"
+                        )
+                    except Exception as e:
+                        logger.debug("oracle parts: stale parts not removed: %s", e)
+                conn.commit()
+        if failed:
+            first = str(getattr(failed[0], "message", failed[0])).strip().splitlines()
+            logger.warning(
+                "oracle parts: %d of the %d later windows of %s were not embedded (%s); "
+                "text search finds all of the row",
+                len(failed),
+                len(starts),
+                self._show_id(key),
+                (first or ["error"])[0][:200],
+            )
+        return None if not starts else not failed
+
+    def _embed_windows(self, lengths: dict[str, int], *, stored: bool = False) -> int:
+        """After rows were stored: embed the windows after the first of those
+        whose text is longer than one window. *lengths* maps the memory_id of
+        each row just written to the length of its text. Never raises: the
+        rows are stored either way.
+
+        Returns the number of windows the reply's note is to count with: the
+        setting when every long row got its windows, and 1 (the row's own
+        vector alone) when there is no parts table or a window could not be
+        written."""
+        windows = self._parts_windows()
+        if windows <= 1:
+            return 1
+        complete = True
+        for mid, length in lengths.items():
+            if length <= _EMBED_TEXT_CHARS:
+                continue
+            try:
+                if self._write_parts(mid, stored=stored) is not True:
+                    complete = False
+            except Exception as e:
+                complete = False
+                logger.warning(
+                    "oracle parts: the later windows of %s were not embedded (%s); "
+                    "text search finds all of the row",
+                    self._show_id(mid),
+                    _error_line(e),
+                )
+        return windows if complete else 1
+
+    # -- the trash (#11) -------------------------------------------------------
+
+    def _trash_table(self) -> str:
+        return f"{self._table}{_TRASH_SUFFIX}"
+
+    def _trash_days(self) -> int:
+        try:
+            return max(0, int(self._tune("trash_days") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _trash_ready(self, cur: Any, *, create: bool = True) -> bool:
+        """Whether a deleted row can be kept: the trash table is there, or
+        was created just now (*create*). Asked once a provider. The table is
+        not created under REQUIRE_EXISTING, and a database that refuses the
+        statement is said once in the log; deletes are then final.
+
+        An error other than "no such table" is raised: the caller's delete
+        fails, as a delete on a database in that state would."""
+        if self._trash_state is not None:
+            return self._trash_state == "ok"
+        trash = self._trash_table()
+        try:
+            cur.execute(
+                f"SELECT /*+ NO_PARALLEL */ 1 FROM {trash} WHERE 1 = 0"
+            )  # nosec B608
+            self._trash_state = "ok"
+            return True
+        except Exception as e:
+            if "ORA-00942" not in str(e):
+                raise
+        if not create:
+            return False  # not remembered: a delete may still create it
+        policy = self._schema_policy
+        if policy is None:
+            policy = _setting("HERMES_ORACLE_SCHEMA_POLICY").upper()
+        ddl = _trash_ddl(self._table.upper())
+        if policy == "REQUIRE_EXISTING":
+            why = "HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING forbids creating it"
+        else:
+            why = self._run_ddl(cur, ddl)
+            if not why:
+                logger.info(
+                    "Oracle memory schema: created %s; deleted rows are kept there for %d days",
+                    trash.upper(),
+                    self._trash_days(),
+                )
+                self._trash_state = "ok"
+                return True
+        self._trash_state = "absent"
+        seen = (self._pool_fingerprint, f"trash:{trash.upper()}")
+        level = logging.DEBUG if seen in _SCHEMA_WARNINGS_LOGGED else logging.WARNING
+        _SCHEMA_WARNINGS_LOGGED.add(seen)
+        logger.log(
+            level,
+            "Oracle memory schema: no table %s (%s): oracle_delete is final on this database. Create it: %s",
+            trash.upper(),
+            why,
+            " ".join(ddl.split()),
+        )
+        return False
+
+    def _trash_copy(
+        self, cur: Any, src: str, dst: str, where: str, binds: dict
+    ) -> None:
+        """INSERT the memory-row columns of the rows of *src* that match
+        *where* into *dst*, one of which is the memory table and the other
+        its trash. The scope column travels with the row whenever the
+        memory table has one: when this provider binds a scope, and also
+        when it does not but the table was read to have the column at
+        start-up. Another profile may scope the same table, and a row that a
+        session without scoping deletes and restores must come back in the
+        scope it had, not in the shared one. Only for a table without the
+        column (from before scoping) does no statement name it."""
+        cols = ", ".join(_TRASH_ROW_COLUMNS)
+        to_trash = dst == self._trash_table()
+        stamp = (
+            ", deleted_at, deleted_session, deleted_agent, deleted_host, delete_id",
+            ", SYSTIMESTAMP, :dsess, :dagent, :dhost, :did",
+        )
+
+        def sql(scope: bool) -> str:
+            into, what = cols, cols
+            if scope:
+                into, what = cols + ", scope_id", cols + ", scope_id"
+            if to_trash:
+                into, what = into + stamp[0], what + stamp[1]
+            return (
+                f"INSERT /*+ NO_PARALLEL */ INTO {dst} ({into}) "  # nosec B608
+                f"SELECT {what} FROM {src} t WHERE {where}"
+            )
+
+        cur.execute(
+            sql(
+                self._scope_id is not None or "SCOPE_ID" in (self._column_widths or {})
+            ),
+            binds,
+        )
+
+    def _trash_rows(
+        self, cur: Any, where: str, binds: dict, delete_id: str | None = None
+    ) -> bool:
+        """Copy the memory rows that match *where* to the trash, on the
+        caller's cursor and inside its transaction, before the caller deletes
+        them. The rows are locked first, so what is copied is what is
+        deleted. False when deleted rows are not kept here (0 days, or no
+        trash table): the caller's delete is then final."""
+        days = self._trash_days()
+        if days <= 0 or not self._trash_ready(cur):
+            return False
+        trash = self._trash_table()
+        now = time.monotonic()
+        if now - self._trash_purged_at >= _TRASH_PURGE_EVERY_SECS:
+            self._trash_purged_at = now
+            try:
+                cur.execute(
+                    f"DELETE /*+ NO_PARALLEL */ FROM {trash} t "  # nosec B608
+                    "WHERE t.deleted_at < SYSTIMESTAMP - NUMTODSINTERVAL(:tdays, 'DAY')",
+                    {"tdays": days},
+                )
+            except Exception as e:
+                logger.debug("oracle trash: expired copies not removed: %s", e)
+        cur.execute(
+            f"SELECT /*+ NO_PARALLEL */ memory_id FROM {self._table} t WHERE {where} FOR UPDATE",  # nosec B608
+            binds,
+        )
+        cur.fetchall()
+        try:
+            self._trash_copy(
+                cur,
+                self._table,
+                trash,
+                where,
+                {
+                    **binds,
+                    "dsess": (self._session_id or "")[:128] or None,
+                    "dagent": (self._agent_id or "")[:64] or None,
+                    "dhost": get_host_id()[:128],
+                    "did": delete_id,
+                },
+            )
+        except Exception as e:
+            if "ORA-00904" not in str(e):
+                raise
+            # The memory table has no column the copy names: a table of an
+            # older release that no start could bring up to date. Its rows
+            # cannot be kept, and a delete must not fail for that: it is
+            # final, as it was, and the log says why, once.
+            self._trash_state = "absent"
+            logger.warning(
+                "Oracle memory schema: %s lacks a column of the current schema (%s), so deleted rows "
+                "cannot be kept in %s: oracle_delete is final on this table",
+                self._table.upper(),
+                _error_line(e),
+                trash.upper(),
+            )
+            return False
+        return True
+
+    def _restore_rows(
+        self, cond: str, binds: dict, *, dry_run: bool, max_rows: int
+    ) -> dict[str, Any]:
+        """Move the deleted rows that match *cond* (on the trash, alias t)
+        back into the memory table: of each id its last deleted copy, while
+        it can still be restored and the id is not stored again. Returns
+        {"state": "restored" | "dry_run" | "too_many" | "none" | "no_trash",
+        "count": rows, "in_use": copies whose id is stored again}."""
+        days = self._trash_days()
+        trash, table = self._trash_table(), self._table
+        token = uuid.uuid4().hex
+        with self._acquire_checked() as conn:
+            with conn.cursor() as cur:
+                if days <= 0 or not self._trash_ready(cur, create=False):
+                    return {"state": "no_trash", "count": 0, "in_use": 0}
+                live = {**binds, "tdays": days}
+                cur.execute(
+                    f"SELECT /*+ NO_PARALLEL */ COUNT(DISTINCT t.memory_id) FROM {trash} t "  # nosec B608
+                    f"WHERE {cond} AND {_TRASH_LIVE_SQL}",
+                    live,
+                )
+                row = cur.fetchone()
+                found = int(row[0]) if row and row[0] is not None else 0
+                cur.execute(
+                    f"""
+                    UPDATE /*+ NO_PARALLEL */ {trash} t SET t.restore_token = :tok
+                    WHERE {cond} AND {_TRASH_LIVE_SQL}
+                      AND NOT EXISTS (SELECT 1 FROM {table} m WHERE m.memory_id = t.memory_id)
+                      AND t.deleted_at = (SELECT MAX(x.deleted_at) FROM {trash} x
+                                          WHERE x.memory_id = t.memory_id)
+                    """,  # nosec B608
+                    {**live, "tok": token},
+                )
+                n = cur.rowcount
+                out = {"count": n, "in_use": max(0, found - n)}
+                if dry_run or not n or n > max_rows:
+                    conn.rollback()
+                    out["state"] = (
+                        "dry_run" if dry_run else "too_many" if n > max_rows else "none"
+                    )
+                    return out
+                self._trash_copy(
+                    cur, trash, table, "t.restore_token = :tok", {"tok": token}
+                )
+                long_rows: list[str] = []
+                if self._parts_windows() > 1:
+                    # A row's parts went with it when it was deleted.
+                    try:
+                        cur.execute(
+                            f"SELECT /*+ NO_PARALLEL */ t.memory_id FROM {trash} t "  # nosec B608
+                            "WHERE t.restore_token = :tok AND t.embedding IS NOT NULL "
+                            "AND LENGTH(t.content) > :win",
+                            {"tok": token, "win": _EMBED_TEXT_CHARS},
+                        )
+                        long_rows = [str(r[0]) for r in cur.fetchall()]
+                    except Exception as e:
+                        logger.debug("oracle restore: long rows not listed: %s", e)
+                cur.execute(
+                    f"DELETE /*+ NO_PARALLEL */ FROM {trash} t WHERE t.restore_token = :tok",  # nosec B608
+                    {"tok": token},
+                )
+                conn.commit()
+        out["state"] = "restored"
+        if long_rows:
+            now = long_rows[:_RESTORE_PARTS_MAX]
+            self._embed_windows({m: _EMBED_TEXT_CHARS + 1 for m in now}, stored=True)
+            if len(long_rows) > len(now):
+                out["windows_pending"] = len(long_rows) - len(now)
+        return out
+
+    def _tool_restore(self, mid: str, sid: str, by: str, args: dict[str, Any]) -> str:
+        """oracle_delete(restore=true): bring deleted rows back. One of
+        memory_id (that row), session_id (the rows of that session) or
+        deleted_by (everything a session deleted)."""
+        if sum(1 for v in (mid, sid, by) if v) != 1:
+            return tool_error(
+                "restore takes exactly one of memory_id (one row), session_id (the rows of that "
+                "session) or deleted_by (everything that session deleted)"
+            )
+        scope = ""
+        binds: dict[str, Any] = {}
+        if self._scope_id is not None:
+            scope = " AND t.scope_id = :scope"
+            binds["scope"] = self._scope_id
+        if mid:
+            cond, binds = self._id_match(mid)
+            max_rows = len(self._lookup_ids(mid))
+        else:
+            try:
+                max_rows = self._max_rows_arg(args)
+            except ValueError as ve:
+                return tool_error(str(ve))
+            if sid:
+                cond, binds = "t.session_id = :rsid" + scope, {**binds, "rsid": sid}
+            else:
+                cond, binds = "t.deleted_session = :rby" + scope, {**binds, "rby": by}
+        dry_run = _as_bool(args.get("dry_run", False))
+        got = self._restore_rows(cond, binds, dry_run=dry_run, max_rows=max_rows)
+        state, n, in_use = got["state"], got["count"], got["in_use"]
+        days = self._trash_days()
+        if state == "no_trash":
+            return tool_error(
+                "Nothing can be restored: deleted rows are not kept on this database "
+                "(HERMES_ORACLE_TRASH_DAYS is 0, or there is no trash table)"
+            )
+        what = (
+            f"memory_id {mid}"
+            if mid
+            else f"session_id {sid}" if sid else f"deleted_by {by}"
+        )
+        if state == "dry_run":
+            out: dict[str, Any] = {"result": "dry_run", "would_restore": n}
+        elif state == "too_many":
+            return tool_error(
+                f"{n} deleted rows match {what}, more than this call may restore ({max_rows}). "
+                f"Nothing was restored. Repeat with max_rows={n}"
+                if n <= _PURGE_HARD_MAX_ROWS
+                else f"{n} deleted rows match {what}; no single call restores more than "
+                f"{_PURGE_HARD_MAX_ROWS}. Nothing was restored"
+            )
+        elif state == "none":
+            if in_use:
+                return tool_error(
+                    f"Nothing was restored: {what} is stored again under the same id. "
+                    "oracle_get(..., deleted=true) reads the deleted copy"
+                )
+            return tool_error(
+                f"No deleted row matches {what} within the last {days} days. "
+                "oracle_get(..., deleted=true) lists what can be restored"
+            )
+        else:
+            out = {"result": "restored", "restored_count": n}
+            if mid:
+                out = {"result": "restored", "memory_id": mid}
+            if got.get("windows_pending"):
+                out["windows_pending"] = (
+                    f"{got['windows_pending']} long rows have their first embedding window only; "
+                    "scripts/reembed_embeddings.py --mode parts embeds the rest"
+                )
+        if in_use and not mid:
+            out["skipped_id_stored_again"] = in_use
+        return json.dumps(out)
+
+    @staticmethod
+    def _max_rows_arg(args: dict[str, Any]) -> int:
+        """oracle_delete's max_rows: the default, or a whole number within
+        the bounds. Raises ValueError."""
+        raw_max = args.get("max_rows")
+        if raw_max is None or raw_max == "":
+            return _PURGE_DEFAULT_MAX_ROWS
+        ok = isinstance(raw_max, int) and not isinstance(raw_max, bool)
+        if isinstance(raw_max, str) and raw_max.strip().isdigit():
+            raw_max, ok = int(raw_max.strip()), True
+        if not ok or not 1 <= raw_max <= _PURGE_HARD_MAX_ROWS:
+            raise ValueError(f"max_rows must be between 1 and {_PURGE_HARD_MAX_ROWS}")
+        return raw_max
+
+    def _mark_superseded(self, old: str, new_id: str) -> bool:
+        """oracle_add(supersedes=...): mark the caller's own row *old* as
+        replaced by *new_id* (#11: such rows were marked by hand, in their
+        text). The row keeps its text and gets the tag "superseded" and, in
+        its metadata, superseded_by and superseded_at. Recall then leaves it
+        out and a search ranks it lower. False when there is no such row."""
+        id_sql, id_binds = self._id_match(old)
+        with self._acquire_checked() as conn:
+            conn.call_timeout = self._search_ms
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT /*+ NO_PARALLEL */ {self._TAGS_COLUMN} FROM {self._table} "  # nosec B608
+                    f"WHERE {id_sql} AND NVL(role, 'fact') <> 'skill' FOR UPDATE",
+                    id_binds,
+                )
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    return False
+                tags = _metadata_tags(row[0])
+                if _SUPERSEDED_TAG not in tags:
+                    try:
+                        tags = _stored_tags(tags + [_SUPERSEDED_TAG])
+                    except ValueError:
+                        pass  # no room for one more tag: the metadata says it
+                cur.execute(
+                    f"""
+                    UPDATE /*+ NO_PARALLEL */ {self._table}
+                    SET metadata = JSON_TRANSFORM(COALESCE(metadata, JSON('{{}}')),
+                        SET '$.tags' = JSON(:stags),
+                        SET '$.superseded_by' = :sby,
+                        SET '$.superseded_at' = :sat)
+                    WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'
+                    """,  # nosec B608
+                    {
+                        **id_binds,
+                        "stags": json.dumps(list(tags)),
+                        "sby": new_id,
+                        "sat": datetime.now(timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        ),
+                    },
+                )
+                n = cur.rowcount
+                conn.commit()
+        return bool(n)
+
+    def _supersede(self, out: dict[str, Any], old_ids: list[str], new_id: str) -> None:
+        """Mark *old_ids* as replaced by *new_id* and say in the reply *out*
+        which were marked and which were not found. The new row is stored by
+        now: a failure here is said, and does not undo it."""
+        marked: list[str] = []
+        missing: list[str] = []
+        for old in old_ids:
+            try:
+                (marked if self._mark_superseded(old, new_id) else missing).append(old)
+            except Exception as e:
+                code = _ORA_CODE_RE.search(str(e))
+                out["supersedes_error"] = (
+                    f"{old} could not be marked ({code.group(0) if code else type(e).__name__}); "
+                    "the new row is stored"
+                )
+                break
+        if marked:
+            out["superseded"] = marked
+        if missing:
+            out["supersedes_not_found"] = missing
+
+    def _new_session_state(self) -> None:
+        """What a provider knows about one session only, forgotten when it
+        begins to serve another: the topics, and that leftover staging rows
+        were reported."""
+        self._session_topics = set()
+        self._staging_reported = False
+
+    def _note_topics(self, tags: Any) -> None:
+        """Remember the namespaced tags of *tags* as topics of this session
+        (see _TOPIC_BOOST). Called with the tags of a write and with the tag
+        filter of a read. Never raises."""
+        try:
+            for tag in tags or ():
+                if (
+                    isinstance(tag, str)
+                    and ":" in tag
+                    and tag not in _GENERIC_TAGS
+                    and len(self._session_topics) < _SESSION_TOPICS_MAX
+                ):
+                    self._session_topics.add(tag)
+        except Exception as e:  # a topic is a ranking hint, nothing more
+            logger.debug("topics of the session not noted: %s", e)
+
+    def _off_topic(self, row: dict[str, Any]) -> bool:
+        """True when this session has named topics and *row* is none of its
+        own: it shares no topic tag and this session did not write it. A
+        skill row is never off topic."""
+        topics = self._session_topics
+        if not topics or str(row.get("role") or "fact").lower() == "skill":
+            return False
+        if self._session_id and row.get("session_id") == self._session_id:
+            return False
+        return not topics.intersection(row.get("tags") or ())
+
+    def _row_state(self, mid: str) -> dict[str, Any] | None:
+        """{"updated_at", "session_id"} of the caller's own row *mid*, None
+        when there is no such row. One small read; raises what the database
+        raises."""
+        id_sql, id_binds = self._id_match(mid)
+        with self._acquire_checked() as conn:
+            conn.call_timeout = self._search_ms
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT /*+ NO_PARALLEL */ {_ROW_STAMP_SQL}, session_id FROM {self._table} "  # nosec B608
+                    f"WHERE {id_sql} AND NVL(role, 'fact') <> 'skill'",
+                    id_binds,
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        return {"updated_at": row[0], "session_id": row[1]}
+
+    def _append_to_row(
+        self, mid: str, text: str, tags: list[str] | None, since: str | None
+    ) -> str:
+        """oracle_update(append=...): add *text* to the end of the row.
+
+        #11: a living handoff row was rewritten whole, 23 times in one case,
+        and two sessions merging one row could overwrite each other. The row
+        is read, extended and written back on the condition that nobody wrote
+        it in between; when somebody did, it is read again, so two appends
+        from two sessions both land. With *since* the caller asked for the
+        row as it knew it, and a row that moved on is a refusal instead."""
+        for _ in range(_APPEND_RETRIES):
+            own = [
+                r
+                for r in self._get_rows(memory_ids=[mid], limit=2)
+                if str(r.get("role") or "fact").lower() != "skill"
+            ]
+            if not own:
+                if self._is_skill_row(mid):
+                    return tool_error(_SKILL_ROW_READONLY)
+                return tool_error(self._not_found(mid, creates=True))
+            row = own[0]
+            stamp = _stamp_text(row.get("updated_at"))
+            if since is not None and stamp != since:
+                return tool_error(_changed_refusal(mid, row))
+            old = str(row.get("content") or "").rstrip()
+            new = old + _APPEND_SEPARATOR + text if old else text
+            if len(new) > _MAX_FACT_CHARS:
+                return tool_error(
+                    f"{mid} would be {len(new)} characters (max {_MAX_FACT_CHARS}): nothing was "
+                    "appended. Start a new row for what follows, or store long text with oracle_chunk"
+                )
+            shape: dict[str, Any] = {}
+            if self._update_row(
+                mid, new, tags=tags, shape_out=shape, expect_stamp=stamp
+            ):
+                break
+            if since is not None:
+                state = self._row_state(mid)
+                if state is None:
+                    return tool_error(self._not_found(mid, creates=True))
+                return tool_error(_changed_refusal(mid, state))
+        else:
+            return tool_error(
+                f"{mid} was written by others {_APPEND_RETRIES} times while this text was being "
+                "appended. Nothing was appended; try again"
+            )
+        if shape.get("metadata_type"):
+            return tool_error(
+                _metadata_shape_refusal(
+                    mid, str(shape["metadata_type"]), content_stored=True
+                )
+            )
+        out: dict[str, Any] = {
+            "result": "appended",
+            "memory_id": mid,
+            "chars": len(new),
+        }
+        self._add_stamp(out, mid)
+        if tags is not None:
+            out["tags"] = tags
+        note = _embed_window_note_for_lengths(
+            [len(new)], "facts", windows=self._embed_windows({mid: len(new)})
+        )
+        if note:
+            out[_EMBED_WINDOW_FIELD] = note
+        return json.dumps(out, default=_json_default)
+
+    def _add_stamp(self, out: dict[str, Any], mid: str) -> None:
+        """Put the row's new updated_at into the reply *out*, for the next
+        if_unchanged_since. Advisory: the write is done either way."""
+        try:
+            state = self._row_state(mid)
+        except Exception as e:
+            logger.debug("oracle_update: the new updated_at could not be read: %s", e)
+            return
+        if state and state.get("updated_at") is not None:
+            out["updated_at"] = _stamp_text(state["updated_at"])
+
+    def _not_found(self, mid: str, *, creates: bool = False) -> str:
+        """The "not found" reply for *mid*, with the ids that look like it.
+        *creates*: also say which call writes a row under a chosen id."""
+        text = f"Memory not found: {mid}"
+        near = self._near_ids(mid)
+        if near:
+            text += ". Nearest ids: " + ", ".join(near)
+        if creates:
+            text += ". oracle_add(memory_id=...) creates a row under a chosen id"
+        return text
 
     def _similar_reply(
         self, rows: list[dict[str, Any]], text: str
@@ -8619,13 +10324,20 @@ class OracleMemoryProvider(MemoryProvider):
         agent_id: Any = None,
         target: str | None = None,
         limit: int = _GET_DEFAULT_LIMIT,
+        offset: int = 0,
+        deleted: bool = False,
     ) -> list[dict[str, Any]]:
         """Exact lookup by memory_id(s) and/or tags (no embedding, no ONNX): the
-        read side of a handoff. Newest first."""
+        read side of a handoff. Newest first; *offset* skips that many rows,
+        for the next page of a listing. *deleted*: read the trash instead
+        (#11), last deleted first, the copies that can still be restored."""
         if not self._pool:
             raise RuntimeError(self._init_error or "pool not initialized")
         where = ""
         binds: dict[str, Any] = {}
+        if deleted:
+            where += f" AND {_TRASH_LIVE_SQL} "
+            binds["tdays"] = self._trash_days()
         if memory_ids and len(memory_ids) > _GET_MAX_LIMIT:
             raise ValueError(
                 f"oracle_get takes at most {_GET_MAX_LIMIT} memory_ids per call"
@@ -8657,21 +10369,39 @@ class OracleMemoryProvider(MemoryProvider):
         where += tag_sql
         binds.update(tag_binds)
         binds["lim"] = max(1, min(int(limit or _GET_DEFAULT_LIMIT), _GET_MAX_LIMIT))
+        page = "FETCH FIRST :lim ROWS ONLY"
+        if offset and int(offset) > 0:
+            page = "OFFSET :off ROWS FETCH NEXT :lim ROWS ONLY"
+            binds["off"] = int(offset)
         sql = f"""
             SELECT /*+ NO_PARALLEL */ memory_id, session_id, agent_id, role, target, content,
                    metadata, created_at, embedding_updated_at
             FROM {self._table}
             WHERE 1 = 1 {where}
             ORDER BY COALESCE(embedding_updated_at, created_at) DESC, memory_id
-            FETCH FIRST :lim ROWS ONLY
+            {page}
         """  # nosec B608 - table name validated at init; all values are bound
+        if deleted:
+            sql = f"""
+                SELECT /*+ NO_PARALLEL */ memory_id, session_id, agent_id, role, target, content,
+                       metadata, created_at, embedding_updated_at, deleted_at, deleted_session
+                FROM {self._trash_table()} t
+                WHERE 1 = 1 {where}
+                ORDER BY deleted_at DESC, memory_id
+                {page}
+            """  # nosec B608 - table name validated at init; all values are bound
         out: list[dict[str, Any]] = []
         with self._acquire_checked() as conn:
             conn.call_timeout = self._search_ms
             with conn.cursor() as cur:
                 cur.arraysize = max(_FETCH_ARRAYSIZE, binds["lim"] + 1)
                 cur.prefetchrows = cur.arraysize
-                _execute_lobs_as_str(cur, sql, binds)
+                try:
+                    _execute_lobs_as_str(cur, sql, binds)
+                except Exception as e:
+                    if deleted and "ORA-00942" in str(e):
+                        return []  # no trash table: nothing was ever kept
+                    raise
                 for row in cur.fetchall():
                     meta = _metadata_dict(row[6])
                     out.append(
@@ -8688,6 +10418,11 @@ class OracleMemoryProvider(MemoryProvider):
                             "updated_at": row[8] or row[7],
                         }
                     )
+                    if meta.get("superseded_by"):
+                        out[-1]["superseded_by"] = meta["superseded_by"]
+                    if deleted:
+                        out[-1]["deleted_at"] = row[9]
+                        out[-1]["deleted_by"] = row[10]
         return out
 
     def _insert_many(
@@ -8909,8 +10644,84 @@ class OracleMemoryProvider(MemoryProvider):
             FETCH FIRST :k ROWS ONLY
         """  # nosec B608 - table and model names are sanitized at init; values are bound
 
-    def _vector_leg_sql(self, filters: str, *, approx: bool = False) -> str:
+    def _vector_leg_parts_sql(self, filters: str, *, approx: bool) -> str:
+        """The vector leg when long rows are embedded in several windows
+        (#11): each row at the distance of its nearest window, the row's own
+        vector being the first. Same columns, binds and row limit as
+        _vector_leg_sql. A part counts only while its stamp is the row's and
+        its vector is this model's (the name is the one already in the
+        statement, letters, digits and underscores): after a change of model
+        the old parts are of another length, and comparing them would fail
+        the search. Every query block carries NO_PARALLEL, as the legs it
+        replaces do: a parallel plan costs sessions (#112).
+
+        Exact (the default): one pass. The query is embedded once, in a
+        materialized subquery both distances read, and a row's distance is
+        the smaller of its own and its nearest part's.
+
+        *approx*: the approximate leg is kept to the byte, so the vector
+        index serves it as before, the nearest parts are fetched beside it,
+        and of the two answers for one row the nearer is kept. The query is
+        named in both, so the database may embed it twice."""
+        cols, parts = self._SEARCH_COLUMNS, self._parts_table()
+        stamp = "COALESCE(m.embedding_updated_at, m.created_at)"
+        if approx:
+            out_cols = f"{cols}, txt_score, distance, created_at, tags"
+            return f"""
+            SELECT /*+ NO_PARALLEL */ {out_cols}
+            FROM (SELECT /*+ NO_PARALLEL */ v.*,
+                         ROW_NUMBER() OVER (PARTITION BY memory_id ORDER BY distance ASC) AS window_rank
+                  FROM (SELECT /*+ NO_PARALLEL */ {out_cols}
+                        FROM ({self._vector_leg_sql(filters, approx=True, parts=False)})
+                        UNION ALL
+                        SELECT /*+ NO_PARALLEL */ {out_cols} FROM (
+                            SELECT /*+ NO_PARALLEL */ {cols}, 0 AS txt_score, distance, created_at,
+                                   {self._TAGS_COLUMN}
+                            FROM (SELECT /*+ NO_PARALLEL */ m.*, pd.distance
+                                  FROM {self._table} m
+                                  JOIN (SELECT /*+ NO_PARALLEL */ p.memory_id AS part_of, p.row_stamp AS part_stamp,
+                                               MIN(VECTOR_DISTANCE(p.embedding, VECTOR_EMBEDDING({self._onnx_model} USING :qv AS DATA), COSINE)) AS distance
+                                        FROM {parts} p
+                                        WHERE p.embedding_model = '{self._onnx_model}'
+                                        GROUP BY p.memory_id, p.row_stamp) pd
+                                    ON pd.part_of = m.memory_id AND pd.part_stamp = {stamp})
+                            WHERE embedding IS NOT NULL
+                            {filters}
+                            ORDER BY distance ASC
+                            FETCH FIRST :k ROWS ONLY)) v)
+            WHERE window_rank = 1
+            ORDER BY distance ASC
+            FETCH FIRST :k ROWS ONLY
+        """  # nosec B608
+        return f"""
+            SELECT /*+ NO_PARALLEL */ {cols},
+                   0 AS txt_score, distance, created_at, {self._TAGS_COLUMN}
+            FROM (
+                WITH qvec AS (SELECT /*+ MATERIALIZE NO_PARALLEL */ VECTOR_EMBEDDING({self._onnx_model} USING :qv AS DATA) AS v FROM DUAL)
+                SELECT /*+ NO_PARALLEL */ m.*,
+                       LEAST(VECTOR_DISTANCE(m.embedding, q.v, COSINE), NVL(pd.part_distance, 2)) AS distance
+                FROM qvec q CROSS JOIN {self._table} m
+                LEFT JOIN (SELECT /*+ NO_PARALLEL */ p.memory_id AS part_of, p.row_stamp AS part_stamp,
+                                  MIN(VECTOR_DISTANCE(p.embedding, pq.v, COSINE)) AS part_distance
+                           FROM {parts} p CROSS JOIN qvec pq
+                           WHERE p.embedding_model = '{self._onnx_model}'
+                           GROUP BY p.memory_id, p.row_stamp) pd
+                  ON pd.part_of = m.memory_id AND pd.part_stamp = {stamp}
+            )
+            WHERE embedding IS NOT NULL
+            {filters}
+            ORDER BY distance ASC, created_at DESC
+            FETCH FIRST :k ROWS ONLY
+        """  # nosec B608
+
+    def _vector_leg_sql(
+        self, filters: str, *, approx: bool = False, parts: bool | None = None
+    ) -> str:
         """Nearest rows to the query, embedded in the database. Binds :qv, :k.
+
+        *parts* (#11): also read the later windows of long rows; None asks
+        the provider (_parts_windows). Without parts the statement is the
+        one it always was, to the byte.
 
         *approx* (#112, HERMES_ORACLE_APPROX_VECTOR_SEARCH, off by default):
         order by distance alone and fetch approximately, so the optimizer can
@@ -8921,6 +10732,10 @@ class OracleMemoryProvider(MemoryProvider):
         fetch in Python (_vector_tie_break), for the vector rows only. Off:
         the exact scan with the created_at tie-break in the ORDER BY, exactly
         as before."""
+        if parts is None:
+            parts = self._parts_windows() > 1
+        if parts:
+            return self._vector_leg_parts_sql(filters, approx=approx)
         if approx:
             return f"""
             SELECT /*+ NO_PARALLEL DYNAMIC_SAMPLING(4) */ {self._SEARCH_COLUMNS},
@@ -9282,6 +11097,7 @@ class OracleMemoryProvider(MemoryProvider):
             recency_floor = self._tune("recency_floor")
             recency_scale_days = self._tune("recency_scale_days")
             telemetry_weight = self._tune("telemetry_weight")
+            topic_boost = float(self._tune("topic_boost") or 0)
             for r in rows:
                 if not isinstance(r, dict):
                     continue
@@ -9340,8 +11156,21 @@ class OracleMemoryProvider(MemoryProvider):
                 if len(stripped_content) < _WEIGHT_SHORT_CHARS:
                     short_mult = _WEIGHT_SHORT_FACTOR
 
+                # 5. The session's own topic first (#11)
+                topic_mult = 1.0
+                if topic_boost and self._off_topic(r):
+                    topic_mult = 1.0 - topic_boost
+                # 6. A row that was replaced ranks below the one that replaced it
+                if _SUPERSEDED_TAG in (r.get("tags") or ()):
+                    topic_mult *= _SUPERSEDED_WEIGHT
+
                 r["score"] = round(
-                    base_score * recency_mult * role_mult * telemetry_mult * short_mult,
+                    base_score
+                    * recency_mult
+                    * role_mult
+                    * telemetry_mult
+                    * short_mult
+                    * topic_mult,
                     4,
                 )
 
@@ -9675,14 +11504,24 @@ class OracleMemoryProvider(MemoryProvider):
         """Split ranked search rows into what recall shows: up to
         _RECALL_MEMORIES memory rows, and up to _RECALL_SKILLS skills as
         {"name", "description", "score"}. A skill is taken from its meta row
-        only, once per name, and not at all when it is installed locally."""
+        only, once per name, and not at all when it is installed locally.
+        With recall_min_score set, a row that scores below it is left out."""
         memories: list[dict[str, Any]] = []
         skills: list[dict[str, Any]] = []
         seen: set[str] = set()
         local: frozenset[str] | None = None
+        floor = float(self._tune("recall_min_score") or 0)
         for r in rows or []:
             if not isinstance(r, dict):
                 continue
+            if _SUPERSEDED_TAG in (r.get("tags") or ()):
+                continue  # a row that was replaced is not recalled (#11)
+            if floor > 0:
+                try:
+                    if float(r.get("score") or 0) < floor:
+                        continue
+                except (TypeError, ValueError):
+                    continue
             if str(r.get("role") or "").lower() != "skill":
                 if len(memories) < _RECALL_MEMORIES:
                     memories.append(r)
@@ -10176,6 +12015,7 @@ class OracleMemoryProvider(MemoryProvider):
                 _no_memory_forget(new_session_id)
         if reset:
             self._tools_state = None  # a new session resolves its toolsets anew (#71)
+            self._new_session_state()
 
     def _live_provider_for(
         self, session_id: str = "", *, skill_events: bool = False
@@ -11799,6 +13639,7 @@ class OracleMemoryProvider(MemoryProvider):
             search_tags = _normalize_tags(args.get("tags"))
         except ValueError as ve:
             return tool_error(str(ve))
+        self._note_topics(search_tags)
         try:
             rows = self._search(
                 args.get("query") or "",
@@ -11829,7 +13670,9 @@ class OracleMemoryProvider(MemoryProvider):
                     )
                 return json.dumps({"result": "No relevant memories found.", "count": 0})
             return json.dumps(
-                _search_tool_payload(self._show_rows(rows), degraded),
+                _search_tool_payload(
+                    self._show_rows(rows), degraded, self._tune("result_chars")
+                ),
                 default=_json_default,
             )
         except Exception as e:
@@ -11878,8 +13721,16 @@ class OracleMemoryProvider(MemoryProvider):
             req_mid = (
                 _normalize_memory_id(req_mid) if req_mid not in (None, "") else None
             )
+            supersedes = _supersedes_arg(args.get("supersedes"))
         except ValueError as ve:
             return tool_error(str(ve))
+        if supersedes and len(facts_to_add) != 1:
+            return tool_error(
+                "supersedes goes with a single fact: the row that replaces the others"
+            )
+        if supersedes and req_mid in supersedes:
+            return tool_error("a row cannot supersede itself")
+        self._note_topics(add_tags)
         # #133: the writing host's id, under the key and from the source the
         # startup scan's host condition reads (get_host_id()). A fact stored
         # with a NULL embedding -- an ONNX cooldown, or a transient error on
@@ -11903,13 +13754,17 @@ class OracleMemoryProvider(MemoryProvider):
         if req_mid is not None:
             if len(facts_to_add) != 1:
                 return tool_error(
-                    f"memory_id can only be used with a single fact (got {len(facts_to_add)})"
+                    f"memory_id can only be used with a single fact (got {len(facts_to_add)}): "
+                    "send each fact in its own oracle_add call with its own memory_id, or send "
+                    "them together as `facts` without memory_id (each then gets a generated id)"
                 )
             # A caller-chosen id is always written; rows under other ids that
             # say the same are reported with it.
             similar = self._similar_reply(
                 self._similar_rows(
-                    facts_to_add[0], exclude_ids=tuple(self._lookup_ids(req_mid))
+                    facts_to_add[0],
+                    exclude_ids=tuple(self._lookup_ids(req_mid)),
+                    tags=add_tags,
                 ),
                 facts_to_add[0],
             )
@@ -11922,13 +13777,18 @@ class OracleMemoryProvider(MemoryProvider):
             )
             if similar:
                 out["similar"] = similar
-            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+                out["similar_action"] = self._similar_action(similar, req_mid)
+            note = _embed_window_note_for_lengths(
+                [len(facts_to_add[0])],
+                "facts",
+                windows=self._embed_windows({req_mid: len(facts_to_add[0])}),
+            )
             if note:
                 out[_EMBED_WINDOW_FIELD] = note
-            return json.dumps(out)
+            return self._add_reply(out, {req_mid: facts_to_add[0]}, supersedes)
 
         if len(facts_to_add) == 1:
-            near = self._similar_rows(facts_to_add[0])
+            near = self._similar_rows(facts_to_add[0], tags=add_tags)
             copy = self._stored_copy(near, facts_to_add[0], target, add_tags)
             if copy is not None:
                 return json.dumps(
@@ -11956,10 +13816,15 @@ class OracleMemoryProvider(MemoryProvider):
                 out["tags"] = add_tags
             if similar:
                 out["similar"] = similar
-            note = _embed_window_note_for_lengths([len(facts_to_add[0])], "facts")
+                out["similar_action"] = self._similar_action(similar, mid)
+            note = _embed_window_note_for_lengths(
+                [len(facts_to_add[0])],
+                "facts",
+                windows=self._embed_windows({mid: len(facts_to_add[0])}),
+            )
             if note:
                 out[_EMBED_WINDOW_FIELD] = note
-            return json.dumps(out)
+            return self._add_reply(out, {mid: facts_to_add[0]}, supersedes)
         else:
             # One array insert, committed once: either every fact is
             # stored (and its id returned) or none is.
@@ -11985,19 +13850,32 @@ class OracleMemoryProvider(MemoryProvider):
             if add_tags:
                 out["tags"] = add_tags
             note = _embed_window_note_for_lengths(
-                [len(f) for f in facts_to_add], "facts"
+                [len(f) for f in facts_to_add],
+                "facts",
+                windows=self._embed_windows(
+                    {m: len(f) for m, f in zip(mids, facts_to_add)}
+                ),
             )
             if note:
                 out[_EMBED_WINDOW_FIELD] = note
-            return json.dumps(out)
+            return self._add_reply(out, dict(zip(mids, facts_to_add)))
 
     def _tool_update(self, args: dict[str, Any]) -> str:
-        """oracle_update: Replace a row's text and/or tags."""
+        """oracle_update: Replace a row's text and/or tags, or add to its text."""
         mid = str(args.get("memory_id") or "").strip()
         content = (args.get("content") or "").strip()
+        raw_append = args.get("append")
+        append = raw_append.strip() if isinstance(raw_append, str) else ""
         has_tags = args.get("tags") is not None
-        if not mid or (not content and not has_tags):
-            return tool_error("memory_id and content (or tags) required")
+        if not mid or (not content and not append and not has_tags):
+            # The audit of old sessions knows this refusal by its first words.
+            return tool_error(
+                "memory_id and content (or tags) required; append adds to the text instead"
+            )
+        if content and append:
+            return tool_error(
+                "pass content (replaces the text) OR append (adds to its end), not both"
+            )
         if len(content) > _MAX_FACT_CHARS:
             return tool_error(
                 f"content is {len(content)} characters (max {_MAX_FACT_CHARS})"
@@ -12006,19 +13884,29 @@ class OracleMemoryProvider(MemoryProvider):
             return tool_error(_SKILL_ROW_READONLY)
         try:
             upd_tags = _stored_tags(args.get("tags")) if has_tags else None
+            since = _parse_stamp(args.get("if_unchanged_since"))
         except ValueError as ve:
             return tool_error(str(ve))
+        self._note_topics(upd_tags)
+        if append:
+            return self._append_to_row(mid, append, upd_tags, since)
         # #138: a row whose metadata is not a JSON object takes no tags from
         # JSON_TRANSFORM and the server says nothing about it, so the shape is
         # read back and named here instead of being reported as applied. The
         # content of this call, if it carried any, is stored by then and stays
         # stored: only the claim about the tags changes.
         shape: dict[str, Any] = {}
-        n = self._update_row(mid, content or None, tags=upd_tags, shape_out=shape)
+        n = self._update_row(
+            mid, content or None, tags=upd_tags, shape_out=shape, expect_stamp=since
+        )
         if not n:
             if self._is_skill_row(mid):
                 return tool_error(_SKILL_ROW_READONLY)
-            return tool_error(f"Memory not found: {mid}")
+            if since is not None:
+                state = self._row_state(mid)
+                if state is not None:
+                    return tool_error(_changed_refusal(mid, state))
+            return tool_error(self._not_found(mid, creates=True))
         if shape.get("metadata_type"):
             return tool_error(
                 _metadata_shape_refusal(
@@ -12026,11 +13914,17 @@ class OracleMemoryProvider(MemoryProvider):
                 )
             )
         upd_out: dict[str, Any] = {"result": "updated", "memory_id": mid}
+        if since is not None:
+            self._add_stamp(upd_out, mid)
         if upd_tags is not None:
             upd_out["tags"] = upd_tags
         # A content update is re-embedded: say when the vector will not cover
         # all of it (#113). A tags-only update stores no text and says nothing.
-        note = _embed_window_note_for_lengths([len(content)], "facts")
+        note = _embed_window_note_for_lengths(
+            [len(content)],
+            "facts",
+            windows=self._embed_windows({mid: len(content)}) if content else 1,
+        )
         if note:
             upd_out[_EMBED_WINDOW_FIELD] = note
         return json.dumps(upd_out)
@@ -12049,11 +13943,17 @@ class OracleMemoryProvider(MemoryProvider):
             if len(ids) > _GET_MAX_LIMIT:
                 return tool_error(f"too many memory_ids (max {_GET_MAX_LIMIT})")
             get_tags = _normalize_tags(args.get("tags"))
+            self._note_topics(get_tags)
+            deleted = _as_bool(args.get("deleted", False))
             # memory_id is unique, so an id lookup never needs more than len(ids) rows.
             default_limit = len(ids) if ids else _GET_DEFAULT_LIMIT
             eff_limit = max(
                 1, min(int(args.get("limit") or default_limit), _GET_MAX_LIMIT)
             )
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                return tool_error("offset must be a whole number")
             rows = self._get_rows(
                 memory_ids=ids or None,
                 tags=get_tags or None,
@@ -12062,18 +13962,37 @@ class OracleMemoryProvider(MemoryProvider):
                 agent_id=args.get("agent_id"),
                 target=args.get("target"),
                 limit=eff_limit,
+                **({"offset": offset} if offset else {}),
+                **({"deleted": True} if deleted else {}),
             )
         except ValueError as ve:
             return tool_error(str(ve))
         found = {r["memory_id"] for r in rows}
-        got: dict[str, Any] = {"results": rows, "count": len(rows)}
-        if len(rows) >= eff_limit and (not ids or len(ids) > eff_limit):
+        # #11: the rows that fit the budget whole, the rest by id and first line.
+        shown, budget_note, used = _budget_rows(rows, self._tune("result_chars"))
+        got: dict[str, Any] = {"results": shown, "count": len(shown)}
+        if budget_note:
+            got["budget"] = budget_note
+        more = len(rows) >= eff_limit and (not ids or len(ids) > eff_limit)
+        if used < len(rows) or more:
+            # Where the next call goes on. A listing by tags or session is
+            # paged by offset; ids that were asked for are asked for again.
+            got["next_offset"] = offset + used
+        if more:
             # Cut off by `limit`: unreturned ids may exist, so do not call them missing.
             got["truncated"] = True
         else:
             missing = [m for m in ids if m not in found]
             if missing:
                 got["missing"] = missing
+                # #11: a wrong variant of an id is answered with the right one.
+                near = {
+                    m: ids_like
+                    for m in missing[:_NEAR_IDS_MAX]
+                    if (ids_like := self._near_ids(m))
+                }
+                if near:
+                    got["near"] = near
         if not rows:
             got["result"] = "No matching memories."
         return json.dumps(got, default=_json_default)
@@ -12082,6 +14001,11 @@ class OracleMemoryProvider(MemoryProvider):
         """oracle_delete: Delete one row by memory_id, or purge a session (see _purge_session)."""
         mid = str(args.get("memory_id") or "").strip()
         sid = str(args.get("session_id") or "").strip()
+        by = str(args.get("deleted_by") or "").strip()
+        if _as_bool(args.get("restore", False)):
+            return self._tool_restore(mid, sid, by, args)
+        if by:
+            return tool_error("deleted_by goes with restore=true")
         if not mid and not sid:
             return tool_error("memory_id or session_id required")
         if mid and sid:
@@ -12096,18 +14020,10 @@ class OracleMemoryProvider(MemoryProvider):
         if mid and mid.lower().startswith(_SKILL_ID_PREFIX):
             return tool_error(_SKILL_ROW_READONLY)
         if sid:
-            raw_max = args.get("max_rows")
-            if raw_max is None or raw_max == "":
-                max_rows = _PURGE_DEFAULT_MAX_ROWS
-            else:
-                ok = isinstance(raw_max, int) and not isinstance(raw_max, bool)
-                if isinstance(raw_max, str) and raw_max.strip().isdigit():
-                    raw_max, ok = int(raw_max.strip()), True
-                if not ok or not 1 <= raw_max <= _PURGE_HARD_MAX_ROWS:
-                    return tool_error(
-                        f"max_rows must be between 1 and {_PURGE_HARD_MAX_ROWS}"
-                    )
-                max_rows = raw_max
+            try:
+                max_rows = self._max_rows_arg(args)
+            except ValueError as ve:
+                return tool_error(str(ve))
             return self._purge_session(
                 sid, dry_run=_as_bool(args.get("dry_run", False)), max_rows=max_rows
             )
@@ -12115,18 +14031,76 @@ class OracleMemoryProvider(MemoryProvider):
             with conn.cursor() as cur:
                 # Skill-corpus rows (any id) belong to the skill sync, not the generic tools.
                 id_sql, id_binds = self._id_match(mid)
-                query = (
-                    f"DELETE /*+ NO_PARALLEL */ FROM {self._table} WHERE {id_sql}"  # nosec B608
-                    " AND NVL(role, 'fact') <> 'skill'"
-                )
+                where = f"{id_sql} AND NVL(role, 'fact') <> 'skill'"
+                # #11: a staging row that goes with no final row takes its
+                # fact with it. Its text is read first, to look for one.
+                staged = self._staged_text(cur, mid, where, id_binds)
+                # #11: the row is kept in the trash before it goes.
+                kept = self._trash_rows(cur, where, id_binds)
+                self._drop_parts(cur, where, id_binds)
+                query = f"DELETE /*+ NO_PARALLEL */ FROM {self._table} WHERE {where}"  # nosec B608
                 cur.execute(query, id_binds)
                 n = cur.rowcount
-                conn.commit()
+                orphaned = bool(n) and self._no_final_row(cur, staged)
+                if n:
+                    conn.commit()
+                else:
+                    conn.rollback()
         if not n:
             if self._is_skill_row(mid):
                 return tool_error(_SKILL_ROW_READONLY)
-            return tool_error(f"Memory not found: {mid}")
-        return json.dumps({"result": "deleted", "memory_id": mid})
+            return tool_error(self._not_found(mid))
+        out: dict[str, Any] = {
+            "result": "deleted",
+            "memory_id": mid,
+            "restorable_days": self._trash_days() if kept else 0,
+        }
+        if orphaned:
+            out["warning"] = _STAGING_ORPHAN_NOTE + (
+                f" Restore it with oracle_delete(memory_id={mid!r}, restore=true), or store the fact "
+                "with oracle_add."
+                if kept
+                else " This delete is final: store the fact again with oracle_add if it was to be kept."
+            )
+        return json.dumps(out)
+
+    def _staged_text(self, cur: Any, mid: str, where: str, binds: dict) -> str | None:
+        """The text (as CONTENT_TXT holds it) of the write-ahead staging row
+        *mid* that is about to be deleted; None when *mid* is no staging id,
+        the row is not there, or it could not be read. One statement, for
+        staging ids only."""
+        if not _is_staging_row(mid, None):
+            return None
+        try:
+            cur.execute(
+                f"SELECT /*+ NO_PARALLEL */ content_txt FROM {self._table} WHERE {where}",  # nosec B608
+                binds,
+            )
+            row = cur.fetchone()
+            return str(row[0]) if row and row[0] else None
+        except Exception as e:
+            logger.debug("oracle_delete: staging row not read: %s", e)
+            return None
+
+    def _no_final_row(self, cur: Any, staged: str | None) -> bool:
+        """After a staging row was deleted, on the same cursor: whether no
+        row is left that holds its text (*staged*). False when there was no
+        staging row, a row holds the text, or the look failed: the warning is
+        given only for what was seen."""
+        if not staged:
+            return False
+        try:
+            filters, binds = self._row_filters("any")
+            cur.execute(
+                f"SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {self._table} "  # nosec B608
+                f"WHERE content_txt = :staged {filters}",
+                {**binds, "staged": staged},
+            )
+            row = cur.fetchone()
+            return bool(row) and int(row[0] or 0) == 0
+        except Exception as e:
+            logger.debug("oracle_delete: look for the final row failed: %s", e)
+            return False
 
     def _tool_chunk(self, args: dict[str, Any]) -> str:
         """oracle_chunk: Chunk inline text or a file in the database and store the chunks."""
@@ -12370,6 +14344,12 @@ class OracleMemoryProvider(MemoryProvider):
                     )
                 if count > max_rows:
                     return too_many(count)
+                # #11: the rows are kept in the trash before they go.
+                kept = bool(count) and self._trash_rows(
+                    cur, where, binds, delete_id=uuid.uuid4().hex
+                )
+                if count:
+                    self._drop_parts(cur, where, binds)
                 cur.execute(
                     f"DELETE /*+ NO_PARALLEL */ FROM {self._table} WHERE {where}", binds
                 )  # nosec B608
@@ -12379,7 +14359,12 @@ class OracleMemoryProvider(MemoryProvider):
                     return too_many(n)
                 conn.commit()
         return json.dumps(
-            {"result": "thread_deleted", "session_id": sid, "deleted_count": n}
+            {
+                "result": "thread_deleted",
+                "session_id": sid,
+                "deleted_count": n,
+                "restorable_days": self._trash_days() if kept else 0,
+            }
         )
 
     def _chunk_text(self, text: str, max_words: int, overlap: int) -> list:
@@ -12475,8 +14460,7 @@ class OracleMemoryProvider(MemoryProvider):
         # How many stored chunks the vector will not cover in full (#113):
         # counted as the rows are built, from the chunk texts themselves, so
         # the reply's note and the cut in _safe_embed_text read one window.
-        over_window = 0
-        longest_uncovered = 0
+        lengths: dict[str, int] = {}  # memory_id -> characters of its chunk
         # #133: the writing host, resolved once for the whole call, under the
         # key and from the source the startup scan's host condition reads. A
         # chunk stored with a NULL embedding is claimed by this host's next
@@ -12491,11 +14475,7 @@ class OracleMemoryProvider(MemoryProvider):
             turn_id = (turn.get("turn_id") or f"t{t_index:05d}")[:64]
             for c_index, ch in enumerate(self._chunk_text(text, max_words, overlap)):
                 mid = f"chk_{uuid.uuid4().hex[:16]}"
-                if len(ch) > _EMBED_TEXT_CHARS:
-                    over_window += 1
-                    longest_uncovered = max(
-                        longest_uncovered, len(ch) - _EMBED_TEXT_CHARS
-                    )
+                lengths[mid] = len(ch)
                 rows.append(
                     {
                         "memory_id": mid,
@@ -12520,10 +14500,17 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 ids.append(mid)
 
+        windows = 1
         if rows:
             self._insert_many(rows)
+            windows = self._embed_windows(lengths)  # #11: a chunk over the window
+        uncovered = [n - _windows_cover(n, windows) for n in lengths.values()]
+        uncovered = [n for n in uncovered if n > 0]
         return _ChunkIds(
-            ids, over_window=over_window, longest_uncovered=longest_uncovered
+            ids,
+            over_window=len(uncovered),
+            longest_uncovered=max(uncovered, default=0),
+            windows=windows,
         )
 
     def sync_skills(

@@ -26,6 +26,14 @@ def _provider(rowcount=1, fetch=None):
     cur.fetchall.return_value = fetch or []
     p._pool = MagicMock()
     p._pool.acquire.return_value = conn
+    # The tests here read statements by position: leave out the lookup of
+    # ids that look like a missing one (tests/test_issue11.py covers it).
+    p._near_ids = MagicMock(return_value=[])
+    # oracle_add reads back what it wrote and, once a session, looks for
+    # staging rows that were left behind (tests/test_issue11.py covers both).
+    # The tests here count and read the write's own statements.
+    p._confirm_stored = MagicMock(return_value={"confirmed": True})
+    p._staging_leftovers = MagicMock(return_value=None)
     return p, conn, cur
 
 

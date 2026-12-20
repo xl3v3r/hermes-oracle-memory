@@ -11,6 +11,10 @@ Two checks, both cheap:
 The turn, session and skill-use rows the provider stores without an embedding
 on purpose (no search reads them) are counted apart and are not a problem.
 
+It also says, without judging it, how many rows are longer than one embedding
+window and how many of those are embedded in several windows (1.1.501):
+`reembed_embeddings.py --mode parts` embeds the rest.
+
 Prints one verdict line plus detail only when something is wrong, so it is safe
 to run from cron: silence means healthy.
 
@@ -75,6 +79,39 @@ def recent_unstamped(cur: Any, table: str) -> int:
               AND created_at > (SELECT /*+ NO_PARALLEL */ MAX(created_at) FROM {table} WHERE embedding_model IS NOT NULL)"""
     )  # nosec B608
     return int(cur.fetchone()[0] or 0)
+
+
+def long_rows(
+    cur: Any, table: str, window: int, model: str
+) -> tuple[int, int, int] | None:
+    """(rows longer than the window, of those embedded in several windows by
+    *model*, parts no row reads any more), or None when there is no parts
+    table. No inference."""
+    model = "".join(ch for ch in model if ch.isalnum() or ch == "_")
+    parts = f"{table}_PARTS"
+    stamp = "COALESCE(m.embedding_updated_at, m.created_at)"
+    try:
+        cur.execute(
+            f"""SELECT /*+ NO_PARALLEL */ COUNT(*),
+                       NVL(SUM(CASE WHEN EXISTS (SELECT 1 FROM {parts} p WHERE p.memory_id = m.memory_id
+                                            AND p.row_stamp = {stamp}
+                                            AND p.embedding_model = '{model}') THEN 1 ELSE 0 END), 0)
+                FROM {table} m
+                WHERE m.embedding IS NOT NULL AND NVL(m.role, 'fact') <> 'skill'
+                  AND LENGTH(m.content) > :win""",  # nosec B608
+            {"win": window},
+        )
+        total, covered = cur.fetchone()
+        cur.execute(
+            f"""SELECT /*+ NO_PARALLEL */ COUNT(*) FROM {parts} p WHERE NOT EXISTS (
+                    SELECT 1 FROM {table} m WHERE m.memory_id = p.memory_id AND {stamp} = p.row_stamp)"""  # nosec B608
+        )
+        stale = cur.fetchone()[0]
+    except Exception as e:
+        if "ORA-00942" in str(e):
+            return None
+        raise
+    return int(total or 0), int(covered or 0), int(stale or 0)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -142,6 +179,37 @@ def run(args: argparse.Namespace) -> int:
             f"{recent_null:,} rows written after provenance began still have NULL "
             "embedding_model - the deployed plugin may not be restarted yet"
         )
+
+    # ---- long rows (information, never a problem) -----------------------------
+    if common.embed_parts() > 1:
+        found = long_rows(cur, table, window, args.expected_model)
+        if found is None:
+            logger.info(
+                "audit: no table %s_PARTS: a row longer than %d characters is embedded by its first "
+                "window alone",
+                table,
+                window,
+            )
+        else:
+            long_total, in_windows, stale_parts = found
+            logger.info(
+                "audit: %s rows longer than one embedding window (%d characters): %s embedded in "
+                "several windows, %s by the first alone%s",
+                f"{long_total:,}",
+                window,
+                f"{in_windows:,}",
+                f"{long_total - in_windows:,}",
+                (
+                    " (scripts/reembed_embeddings.py --mode parts embeds the rest)"
+                    if long_total > in_windows
+                    else ""
+                ),
+            )
+            if stale_parts:
+                logger.info(
+                    "audit: %s parts of a text their row no longer holds (removed at the next write of parts)",
+                    f"{stale_parts:,}",
+                )
 
     # ---- check 2: random recompute sample ------------------------------------
     cur.execute(f"""SELECT /*+ NO_PARALLEL */ memory_id FROM (

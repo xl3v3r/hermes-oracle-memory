@@ -1239,7 +1239,9 @@ class TestIdLifecycle(_AuditCase):
             with self.subTest(label=label, fragment=fragment):
                 self.assertIn(fragment, source)
         self.assertIn(f'_SKILL_ID_PREFIX = "{self.mod.RESERVED_ID_PREFIX}"', source)
-        self.assertIn(f"prefixed with {self.mod.STAGING_ID_PREFIX} ", source)
+        # The plugin no longer tells a model to stage a write; it still knows
+        # a staging row by this prefix, and so does the audit.
+        self.assertIn(f'_STAGING_ID_PREFIX = "{self.mod.STAGING_ID_PREFIX}"', source)
 
     def test_an_error_that_is_not_a_refusal_stays_a_gap(self):
         def build(conn):

@@ -941,7 +941,7 @@ class TestRulesAndSwitches(unittest.TestCase):
         for raw, shown in (
             ("oracle_only", "oracle_only"),
             ("confidence-tags, oracle_only", "oracle_only, confidence_tags"),
-            ("all", "oracle_only, write_ahead, confidence_tags"),
+            ("all", "oracle_only, confidence_tags"),
             ("none", "none"),
             ("no_such_rule", "none"),
         ):
@@ -977,7 +977,7 @@ class TestRulesAndSwitches(unittest.TestCase):
             _, out, _ = run_doctor(argv=["--env-file", str(env_file)])
         self.assertEqual(
             line_of(out, "optional rules in force: "),
-            "optional rules in force: write_ahead",
+            "optional rules in force: none (write_ahead is retired and adds no rule)",
         )
 
     def test_rules_that_cannot_be_read_are_not_checked(self):
@@ -1161,7 +1161,7 @@ class TestRunAsAScript(unittest.TestCase):
         proc = self._run(HERMES_ORACLE_OPTIONAL_RULES="oracle_only,write_ahead")
         self.assertEqual(
             line_of(proc.stdout, "optional rules in force: "),
-            "optional rules in force: oracle_only, write_ahead",
+            "optional rules in force: oracle_only (write_ahead is retired and adds no rule)",
         )
 
 

@@ -162,6 +162,18 @@ class TestInstallCorrections(unittest.TestCase):
     def test_embeddings_are_described_as_in_database_only(self):
         self.assertIn("VECTOR_EMBEDDING", INSTALL)
 
+    def test_the_statements_of_the_two_side_tables_are_the_providers(self):
+        # #11: an administrator who creates them by hand creates what the
+        # provider would have created.
+        import tests.conftest  # noqa: F401
+        import __init__ as oracle_plugin
+
+        for ddl in (
+            oracle_plugin._parts_ddl("HERMES_AGENT_MEMORY"),
+            oracle_plugin._trash_ddl("HERMES_AGENT_MEMORY"),
+        ):
+            self.assertIn(ddl + ";", INSTALL)
+
 
 if __name__ == "__main__":
     unittest.main()

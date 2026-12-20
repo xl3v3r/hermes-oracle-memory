@@ -111,7 +111,7 @@ class TestSimilarRows(unittest.TestCase):
         self.assertIn("memory_id NOT LIKE", sql)  # the junk filter every search uses
         self.assertEqual((binds["x0"], binds["x1"]), ("handoff:x", "s.abc:handoff:x"))
         self.assertEqual(binds["qv"], "some new fact")
-        self.assertEqual(binds["k"], oracle_plugin._ADD_SIMILAR_MAX)
+        self.assertEqual(binds["k"], oracle_plugin._ADD_SIMILAR_POOL)
         self.assertNotIn("scope", binds)
 
     def test_scoped_session_only_sees_its_own_rows(self):
@@ -309,7 +309,7 @@ class TestAddReportsSimilar(unittest.TestCase):
             ],
         )
         p._insert.assert_called_once()
-        p._similar_rows.assert_called_once_with("The export runs nightly")
+        p._similar_rows.assert_called_once_with("The export runs nightly", tags=[])
 
     def test_no_similar_key_when_nothing_is_close(self):
         p, _, _ = _provider()
@@ -418,7 +418,9 @@ class TestAddReportsSimilar(unittest.TestCase):
         self.assertEqual(out["memory_id"], "handoff:x")
         self.assertEqual(out["similar"][0]["memory_id"], "fact_aaaaaaaaaaaaaaaa")
         self.assertTrue(out["similar"][0]["identical"])
-        p._similar_rows.assert_called_once_with("State one", exclude_ids=("handoff:x",))
+        p._similar_rows.assert_called_once_with(
+            "State one", exclude_ids=("handoff:x",), tags=[]
+        )
 
     def test_upsert_in_a_scoped_session_excludes_the_stored_id(self):
         p, _, _ = _provider()
@@ -435,7 +437,7 @@ class TestAddReportsSimilar(unittest.TestCase):
         _add(p, content="State one", memory_id="handoff:x")
         # The row may be stored under the id as given or under the scope's prefix.
         p._similar_rows.assert_called_once_with(
-            "State one", exclude_ids=("handoff:x", p._store_id("handoff:x"))
+            "State one", exclude_ids=("handoff:x", p._store_id("handoff:x")), tags=[]
         )
 
     def test_batch_is_not_looked_up_and_echoes_tags(self):

@@ -302,12 +302,19 @@ def _report_rules(plugin: Any, found: _Findings) -> None:
         plugin = plugin if hasattr(plugin, "_read_tuning") else common.load_plugin()
         in_force = plugin._read_tuning()["optional_rules"]
         names = [rule for rule in plugin._OPTIONAL_RULES if rule in in_force]
-        unset = not plugin._setting("HERMES_ORACLE_OPTIONAL_RULES")
+        raw = plugin._setting("HERMES_ORACLE_OPTIONAL_RULES")
+        unset = not raw
+        asked = set(raw.lower().replace("-", "_").replace(",", " ").split())
+        retired = [r for r in getattr(plugin, "_RETIRED_RULES", ()) if r in asked]
     except Exception as exc:  # noqa: BLE001
         print(f"optional rules in force: NOT READ ({type(exc).__name__})")
         found.not_checked.append("the optional rules")
         return
     note = " (HERMES_ORACLE_OPTIONAL_RULES is not set here)" if unset else ""
+    if retired:
+        # A profile may still name a group that no longer exists: say so, or
+        # "none" reads as a setting that was not picked up.
+        note += f" ({', '.join(retired)} is retired and adds no rule)"
     print(f"optional rules in force: {', '.join(names) if names else 'none'}{note}")
 
 

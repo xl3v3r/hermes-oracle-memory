@@ -39,6 +39,11 @@ def _provider(scope=None, key="", rowcount=1):
     cur.fetchone.return_value = (0,)
     p._pool = MagicMock()
     p._pool.acquire.return_value = conn
+    if scope is not None:
+        # These tests read the statements of a delete on the memory table: the
+        # provider is one whose database keeps no deleted rows, so a delete is the
+        # one statement it always was (tests/test_issue11.py covers the trash).
+        p._trash_state = "absent"
     return p, conn, cur
 
 

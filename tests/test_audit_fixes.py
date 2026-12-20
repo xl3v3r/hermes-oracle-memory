@@ -27,6 +27,10 @@ def _provider(rowcount=1):
     cur.rowcount = rowcount
     p._pool = MagicMock()
     p._pool.acquire.return_value = conn
+    # These tests read the statements of a delete on the memory table: the
+    # provider is one whose database keeps no deleted rows, so a delete is the
+    # one statement it always was (tests/test_issue11.py covers the trash).
+    p._trash_state = "absent"
     return p, cur
 
 
@@ -282,6 +286,7 @@ class TestSessionPurgeLimits(unittest.TestCase):
                 "result": "thread_deleted",
                 "session_id": "thread-1",
                 "deleted_count": 200,
+                "restorable_days": 0,
             },
         )
         self.assertEqual(stmts, ["SELECT", "DELETE"])
@@ -341,7 +346,9 @@ class TestSessionPurgeLimits(unittest.TestCase):
             )
         )
         # dry_run is a session-purge option; one row by id is deleted as before.
-        self.assertEqual(out, {"result": "deleted", "memory_id": "fact_1"})
+        self.assertEqual(
+            out, {"result": "deleted", "memory_id": "fact_1", "restorable_days": 0}
+        )
 
     def test_schema_documents_the_options(self):
         schema = next(
