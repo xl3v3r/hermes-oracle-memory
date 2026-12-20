@@ -71,15 +71,21 @@ STATEMENT = (
 # keep receiving exactly this text; a profile with oracle_only receives it
 # too while no row carries both tags. A deliberate edit of a rule text
 # changes these: the failing assertion prints the new value.
+#
+# write_ahead (rule 7) was retired in 1.1.501: oracle_add reads back what it
+# wrote. Its rows stay here on purpose. A profile that still names the group
+# must receive exactly the text of the same profile without it, so each
+# "write_ahead" value below is the value of the row without that name; the
+# rows with all three names are taken on the commit that retired the rule.
 BASE = {
     # system_prompt_block() of a provider with a pool
     "block": {
         "none": "d278b6da531f77e196d7c2bbb9de4fa9ae1f1159045e32750a7c6bed405c6f2d",
-        "write_ahead": "1586b4209e38e49690aea8405321a2b462688dd4c12e46bdab23030bf9fafe4a",
+        "write_ahead": "d278b6da531f77e196d7c2bbb9de4fa9ae1f1159045e32750a7c6bed405c6f2d",
         "confidence_tags": "1a30ac49ab0f8de775a0b4b87a92c8e41fbf55d14db0557772121d953e63b0f8",
-        "write_ahead+confidence_tags": "ef841ca1e2d1d3b873fd113d76e5a81a850b60d6b17dbce95b84ca0ec36716a3",
+        "write_ahead+confidence_tags": "1a30ac49ab0f8de775a0b4b87a92c8e41fbf55d14db0557772121d953e63b0f8",
         "oracle_only": "4625fd00bb95c45fbb26c873dc6219ed060163944f9774084046237760feb4bb",
-        "oracle_only+write_ahead+confidence_tags": "6b91beee46b8b7c26b9047b1cedc9a0d88095a0ddfd334fe3a9b695cf1690932",
+        "oracle_only+write_ahead+confidence_tags": "08c4d69a4485814f09bedf78804a4bc6628583fa32b0b71bbbecdf7a96652124",
     },
     # system_prompt_block() of a provider without a pool (init error "logon denied")
     "no-pool": {
@@ -91,20 +97,20 @@ BASE = {
     # pre_llm_call on the first turn with the block withheld, tools offered
     "digest": {
         "none": "f16ebcb9af809d5b60a2991fd5a35a9c9e26f4699344608384038b62093b6165",
-        "write_ahead": "aa54871b2c0b30eac9f73d37ad183f018e5ed5badffc2b27003d233df923e281",
+        "write_ahead": "f16ebcb9af809d5b60a2991fd5a35a9c9e26f4699344608384038b62093b6165",
         "confidence_tags": "e909f503ea7aa2673c5f337b1be574f3f67ef8eb3cb8b6f0c54f5b8c1970c3d2",
-        "write_ahead+confidence_tags": "bb5fbdc705428cc17ddf188783528ed3169ff45d6e3578b901ec3c97d6b7ffd3",
+        "write_ahead+confidence_tags": "e909f503ea7aa2673c5f337b1be574f3f67ef8eb3cb8b6f0c54f5b8c1970c3d2",
         "oracle_only": "52c0758cba0e5f2836c4d69ad9f42ab96252fb85098ea03d91dced9771b7d604",
-        "oracle_only+write_ahead+confidence_tags": "0dc10ff9cc4d813102e65140f4f35dd9a41882001116050dd50e4a4b716df1d2",
+        "oracle_only+write_ahead+confidence_tags": "53780598fc9dff53684c3935421035921c82758d4c631b3502d67633ac8d897d",
     },
     # the same with the plugin's own toolset disabled (the digest warns)
     "digest-w": {
         "none": "a12679b0d64f232b3e1ebd4f8ea83fd99c3a44f979a294794178597422cbcc33",
-        "write_ahead": "341a62e077fb35a78eb70ec2157de060c7214f3c0a853c463e604d2933cb3ffb",
+        "write_ahead": "a12679b0d64f232b3e1ebd4f8ea83fd99c3a44f979a294794178597422cbcc33",
         "confidence_tags": "20b8ad21beb9369d41c0d28d5a616aaefca15c58de6a93be42e1086ebc4afbe9",
-        "write_ahead+confidence_tags": "c0f80f4151c8b49f5aa6f3491640844ef0eff0ffb777d1971b42e7d33017b128",
+        "write_ahead+confidence_tags": "20b8ad21beb9369d41c0d28d5a616aaefca15c58de6a93be42e1086ebc4afbe9",
         "oracle_only": "89e54b352dff5d91df6407b9a9f930e798bbd2d73ab77531e364bdd4cb087ab3",
-        "oracle_only+write_ahead+confidence_tags": "6e81cce2c1ef94ed7b8e5464b263413ec26c82f1441393d311d9578fd24fc2cf",
+        "oracle_only+write_ahead+confidence_tags": "7ac71b0dc84c15b6dbaae1bdb27fadad62bdbfbd0a59e7caa699f46bf175073a",
     },
 }
 WITHOUT_ONLY = ("none", "write_ahead", "confidence_tags", "write_ahead+confidence_tags")
@@ -268,15 +274,27 @@ class _Table:
 
 
 def _provider(
-    rows=(), groups=("oracle_only",), scope=None, session=SESSION, pool=True, **table
+    rows=(),
+    groups=("oracle_only",),
+    scope=None,
+    session=SESSION,
+    pool=True,
+    index=0,
+    **table,
 ):
+    """*index*: the budget of the index of standing instructions (#11). It is
+    0 here unless a test asks for one, so every test written before there
+    was an index holds the section to exactly what it was; TestIndex covers
+    the index."""
     p = M.OracleMemoryProvider()
     p._table = "HERMES_AGENT_MEMORY"
     p._agent_id = "test-agent"
     p._session_id = session
     p._scope_id = scope
     p._tuning = dict(
-        M._read_tuning(use_module_values=True), optional_rules=frozenset(groups)
+        M._read_tuning(use_module_values=True),
+        optional_rules=frozenset(groups),
+        standing_index_chars=index,
     )
     db = _Table(rows, **table)
     if pool:
@@ -1715,6 +1733,267 @@ class TestBuiltinWriteUnderOracleOnly(unittest.TestCase):
         )
 
 
+def _long(mid, written):
+    """A row that is too long to be shown in full: only the index names it."""
+    return _Row(mid, "x" * 900, written=written)
+
+
+def _index_of(block):
+    """(the line before the index, the group lines, what follows the fence)."""
+    lines = block.split("\n")
+    start = lines.index(M._STANDING_INDEX_OPEN)
+    end = lines.index(M._STANDING_INDEX_CLOSE)
+    assert lines[start - 1] == M._STANDING_INDEX_INTRO, lines[start - 1]
+    return lines[start - 2], lines[start + 1 : end], lines[end + 1 :]
+
+
+class TestIndex(unittest.TestCase):
+    """#11: 104 of one host's 111 standing instructions were not shown, and
+    sessions fetched them as one result of 130,000 characters. Whenever a row
+    is left out, an index of the rows by id follows the section."""
+
+    def test_the_default_budget(self):
+        self.assertEqual(M._STANDING_INDEX_CHARS_DEFAULT, 6000)
+        self.assertEqual(
+            M._read_tuning(use_module_values=True)["standing_index_chars"], 6000
+        )
+        s = M._standing_index_chars
+        self.assertEqual((s(0), s(-3), s(10**9), s("x")), (0, 0, 20000, 6000))
+
+    def test_no_index_and_no_second_statement_while_every_row_is_shown(self):
+        p, db = _provider([METRIC, BRIEF], index=6000)
+        self.assertEqual(
+            p.system_prompt_block(),
+            _rules()
+            + "\n\n"
+            + _section(
+                _line("fact_metric", "Always answer in metric units."),
+                _line("fact_brief", "Keep answers short."),
+            ),
+        )
+        self.assertEqual(len(db.statements), 1)
+
+    def test_a_row_left_out_brings_the_index_of_every_row(self):
+        rows = [
+            METRIC,
+            _long("instruction:billing:ledger-20261201", 9),
+            _long("instruction:site:hero-20261130", 8),
+            _long("instruction:billing:export-20261129", 7),
+            _long("instruction:english-only", 6),
+            _long("fact_0123456789abcdef", 5),
+        ]
+        p, db = _provider(rows, index=6000)
+        block = p.system_prompt_block()
+        self.assertEqual(
+            block,
+            _rules()
+            + "\n\n"
+            + "\n".join(
+                [
+                    M._STANDING_HEADING,
+                    M._STANDING_INTRO,
+                    _line("fact_metric", "Always answer in metric units."),
+                    M._standing_more(5, indexed=True),
+                    M._STANDING_INDEX_INTRO,
+                    "<instruction-index>",
+                    # a group is placed by its newest row; names newest first
+                    "instruction:billing: ledger-20261201, export-20261129",
+                    "instruction:site: hero-20261130",
+                    "instruction: english-only",
+                    "-: fact_0123456789abcdef, fact_metric",
+                    "</instruction-index>",
+                ]
+            ),
+        )
+        self.assertIn(
+            "The index below lists the rows by id; read one in full with oracle_get(memory_id=...).",
+            block,
+        )
+        self.assertNotIn("limit=100", block)
+
+    def test_the_second_statement_reads_ids_only(self):
+        p, db = _provider([METRIC, _long("instruction:a:b", 9)], index=6000)
+        p.system_prompt_block()
+        self.assertEqual(len(db.statements), 2)
+        sql, binds, timeout = db.statements[1]
+        self.assertEqual(
+            sql,
+            "SELECT /*+ NO_PARALLEL */ memory_id FROM HERMES_AGENT_MEMORY "
+            "WHERE role = 'fact' AND " + KIND + " AND "
+            "(JSON_EXISTS(JSON_QUERY(metadata, '$.tags' RETURNING JSON), '$[*]?(@.lower() == $tg0)' "
+            'PASSING :tg0 AS "tg0") '
+            "AND JSON_EXISTS(JSON_QUERY(metadata, '$.tags' RETURNING JSON), '$[*]?(@.lower() == $tg1)' "
+            'PASSING :tg1 AS "tg1")) '
+            "ORDER BY created_at DESC, memory_id FETCH FIRST :ilim ROWS ONLY",
+        )
+        self.assertEqual(
+            binds,
+            {"tg0": "global", "tg1": "instruction", "ilim": M._STANDING_INDEX_IDS},
+        )
+        self.assertNotIn("content", sql)
+        self.assertEqual(timeout, db.statements[0][2])
+
+    def test_rows_of_another_kind_or_without_the_tags_are_not_in_it(self):
+        rows = [
+            _long("instruction:a:mine", 9),
+            _Row("instruction:a:skill", "x" * 900, role="skill", written=8),
+            _Row("instruction:a:mirror", "x" * 900, kind="builtin", written=7),
+            _Row("instruction:a:untagged", "x" * 900, tags=("global",), written=6),
+        ]
+        p, _ = _provider(rows, index=6000)
+        _, groups, _ = _index_of(p.system_prompt_block())
+        self.assertEqual(groups, ["instruction:a: mine"])
+
+    def test_a_scoped_session_gets_its_own_ids_as_it_writes_them(self):
+        p, db = _provider(scope=ALICE, index=6000)
+        prefix = p._id_prefix()
+        self.assertTrue(prefix)
+        db.rows = [
+            _Row(prefix + "instruction:a:mine", "x" * 900, scope=ALICE, written=9),
+            _Row("instruction:a:operator", "x" * 900, scope=GLOBAL, written=8),
+            _Row("instruction:a:bob", "x" * 900, scope=BOB, written=7),
+        ]
+        _, groups, _ = _index_of(p.system_prompt_block())
+        self.assertEqual(groups, ["instruction:a: mine"])
+        self.assertEqual(db.statements[1][1]["scope"], ALICE)
+        self.assertIn("scope_id = :scope", db.statements[1][0])
+        self.assertNotIn("OR role = 'skill'", db.statements[1][0])
+
+    def test_ids_that_do_not_fit_the_budget_are_the_oldest_and_are_counted(self):
+        rows = [_long(f"instruction:topic{i:02d}:rule", 100 - i) for i in range(40)]
+        p, _ = _provider(rows, index=200)
+        before, groups, after = _index_of(p.system_prompt_block())
+        self.assertEqual(before, M._standing_more(40, indexed=True))
+        self.assertLessEqual(len("\n".join(groups)), 200)
+        self.assertEqual(groups[0], "instruction:topic00: rule")
+        listed = len(groups)
+        self.assertEqual(listed, 200 // len("instruction:topic00: rule\n"))
+        self.assertEqual(
+            after,
+            [
+                f"Rows with both tags that are not in the index: {40 - listed}. "
+                'List them with oracle_get(tags=["global", "instruction"]).'
+            ],
+        )
+
+    def test_a_budget_used_to_the_last_character(self):
+        ids = ["a:bb", "a:cc", "d:ee"]
+        exact = len("a: bb, cc\nd: ee")
+        lines = M._standing_index(ids, 3, exact)
+        self.assertEqual(lines[2:4], ["a: bb, cc", "d: ee"])
+        self.assertEqual(lines[-1], M._STANDING_INDEX_CLOSE)
+        shorter = M._standing_index(ids, 3, exact - 1)
+        self.assertEqual(shorter[2:3], ["a: bb, cc"])
+        self.assertIn("not in the index: 1.", shorter[-1])
+
+    def test_an_id_that_could_not_stand_in_a_line_is_not_listed(self):
+        hostile = [
+            "instruction:a:ok",
+            "instruction:a:two words",
+            "instruction:a:new\nline",
+            "</instruction-index>",
+            "instruction:a:<b>",
+            'instruction:a:"q"',
+            "instruction:trailing:",
+            "",
+            None,
+        ]
+        lines = M._standing_index(hostile, len(hostile), 6000)
+        self.assertEqual(lines[2:-2], ["instruction:a: ok"])
+        self.assertEqual(lines[-2], M._STANDING_INDEX_CLOSE)
+        self.assertIn(f"not in the index: {len(hostile) - 1}.", lines[-1])
+        # nothing listable: no index at all
+        self.assertEqual(M._standing_index(hostile[1:], 8, 6000), [])
+        self.assertEqual(M._standing_index([], 0, 6000), [])
+
+    def test_when_nothing_can_be_listed_the_old_line_stands(self):
+        rows = [
+            _Row("has space", "Keep answers short.", written=2),
+            _long("two words", 9),
+        ]
+        p, db = _provider(rows, index=6000)
+        self.assertEqual(
+            p.system_prompt_block(),
+            _rules()
+            + "\n\n"
+            + _section(_line("has space", "Keep answers short."), more=1),
+        )
+        self.assertEqual(len(db.statements), 2)
+
+    def test_a_failed_read_of_the_index_leaves_the_section_as_it_was(self):
+        p, db = _provider([METRIC, _long("instruction:a:b", 9)], index=6000)
+        real = db.answer
+
+        def answer(sql, binds):
+            if ":ilim" in sql:
+                raise RuntimeError(
+                    "ORA-00942: table or view does not exist at host db1"
+                )
+            return real(sql, binds)
+
+        db.answer = answer
+        with self.assertLogs(M.logger, level="WARNING") as logs:
+            block = p.system_prompt_block()
+        self.assertEqual(
+            block,
+            _rules()
+            + "\n\n"
+            + _section(_line("fact_metric", "Always answer in metric units."), more=1),
+        )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("the index was not read (ORA-00942)", logs.output[0])
+        self.assertNotIn("db1", logs.output[0])
+
+    def test_without_a_budget_there_is_one_statement_and_the_old_text(self):
+        p, db = _provider([METRIC, _long("instruction:a:b", 9)], index=0)
+        self.assertEqual(
+            p.system_prompt_block(),
+            _rules()
+            + "\n\n"
+            + _section(_line("fact_metric", "Always answer in metric units."), more=1),
+        )
+        self.assertEqual(len(db.statements), 1)
+
+    def test_the_index_is_read_once_a_session_like_the_section(self):
+        p, db = _provider([METRIC, _long("instruction:a:b", 9)], index=6000)
+        first = p.system_prompt_block()
+        self.assertEqual(p.system_prompt_block(), first)
+        self.assertEqual(len(db.statements), 2)
+
+    def test_the_digest_carries_it_too(self):
+        p, _ = _provider([METRIC, _long("instruction:a:b", 9)], index=6000)
+        digest = _digest(p, session_id=SESSION)
+        self.assertIn("<instruction-index>\ninstruction:a: b\n-: fact_metric\n", digest)
+
+    def test_the_most_the_index_adds(self):
+        for budget in (200, 6000, 20000):
+            ids = [("i%03d:" % i).ljust(120, "g") + ":n%03d" % i for i in range(600)]
+            shown = [(("r%02d-" % i).ljust(128, "i"), "t" * 100) for i in range(20)]
+            rows = [_Row(m, t, written=2000 - i) for i, (m, t) in enumerate(shown)]
+            rows += [_long(m, 1000 - i) for i, m in enumerate(ids)]
+            rows += [_Row(f"fact_long_{i}", "x" * 801) for i in range(500)]
+            p, _ = _provider(rows, index=budget)
+            added = len(p.system_prompt_block()) - len(_rules())
+            self.assertLessEqual(
+                added, M._STANDING_MAX_CHARS + M._standing_index_max_chars(budget)
+            )
+            # and it is used: the bound is not a loose one
+            self.assertGreater(added, M._STANDING_MAX_CHARS + budget - 200, budget)
+        self.assertEqual(M._standing_index_max_chars(0), 0)
+
+    def test_what_one_host_measured(self):
+        """111 ids of the shape instruction:<topic>:<name>-<date>, 38 topics:
+        the index of all of them fits the default budget."""
+        ids = [
+            f"instruction:topic-{i % 38:02d}:what-the-rule-says-{i:03d}-20261219"
+            for i in range(111)
+        ]
+        lines = M._standing_index(ids, 111, M._STANDING_INDEX_CHARS_DEFAULT)
+        self.assertEqual(lines[-1], M._STANDING_INDEX_CLOSE)  # nothing left out
+        self.assertEqual(len(lines) - 3, 38)
+        self.assertLess(len("\n".join(lines[2:-1])), 5000)
+
+
 class TestReadme(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1782,6 +2061,18 @@ class TestReadme(unittest.TestCase):
         self.assertIn("oracle standing instructions not read (", self.section)
         self.assertRegex(self.readme, r"(?i)from a shell cannot be intercepted")
         self.assertRegex(self.install, r"(?i)from a shell cannot be intercepted")
+
+    def test_the_index_is_described_with_its_numbers(self):
+        for text in (
+            "**The index.**",
+            "`HERMES_ORACLE_STANDING_INDEX_CHARS`",
+            f"default {M._STANDING_INDEX_CHARS_DEFAULT:,}",
+            f"at most {M._STANDING_INDEX_IDS} ids",
+            "`instruction:billing: export, ledger`",
+            "`" + M._STANDING_MORE_INDEXED.format(count="<how many>") + "`",
+            f"at most {M._standing_index_max_chars(M._STANDING_INDEX_CHARS_DEFAULT):,} characters more",
+        ):
+            self.assertIn(text, self.section, text)
 
     def test_the_unread_line_in_the_readme_is_the_one_the_provider_sends(self):
         self.assertIn(_unread("ORA-00942").split(" (")[0], self.section)

@@ -1,6 +1,6 @@
 # Hermes Agent — Oracle 26ai Memory Provider
 
-![Version](https://img.shields.io/badge/version-1.1.404-blue.svg)
+![Version](https://img.shields.io/badge/version-1.1.501-blue.svg)
 ![License](https://img.shields.io/badge/license-BUSL--1.1-orange.svg)
 
 A high-performance external memory provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), backed by **Oracle Autonomous AI Database 26ai**. It gives the agent durable, cross-session memory with fused **vector + full-text hybrid recall**, in-database ONNX embeddings, background persistence, and a **shared fleet-wide skill corpus**.
@@ -59,13 +59,17 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `TNS_ADMIN` | - | Wallet / `tnsnames.ora` directory, used when `OCI_WALLET_LOCATION` is unset |
 | `HERMES_HOST_ID` | short host name, lower case; named profiles append `-<profile>` | Host tag in shared-corpus skill ids (`skill:{host}:{name}:cN`). An explicit value is used verbatim and never re-keyed — see [Host identity](#storage-layout) |
 | `HERMES_ORACLE_TABLE` | `HERMES_AGENT_MEMORY` | Memory table name |
-| `HERMES_ORACLE_EMBED_TEXT_CHARS` | `1200` | Embedding window in characters (an explicit value is clamped to 100–8000): the vector covers only the first N characters of a row's text. Longer text is stored in full — text search finds all of it — and the replies of `oracle_add`, `oracle_update` and `oracle_chunk` carry an `embedding_window` note saying what the vector does not cover |
+| `HERMES_ORACLE_EMBED_TEXT_CHARS` | `1200` | Embedding window in characters (an explicit value is clamped to 100–8000): one vector covers N characters of a row's text. A longer row is embedded in several such windows — see [Long rows](#long-rows). Text no vector covers is stored all the same — text search finds all of it — and the replies of `oracle_add`, `oracle_update` and `oracle_chunk` carry an `embedding_window` note saying how much that is |
+| `HERMES_ORACLE_EMBED_PARTS` | `16` | The most embedding windows a long row is embedded in, the first included (`1`-`64`). `1` = the first window only — see [Long rows](#long-rows) |
 | `HERMES_ORACLE_SCHEMA_POLICY` | - | Unset: start-up reads the data dictionary and runs only the DDL for a table, column or index that is missing, so a start on a current schema sends none. `REQUIRE_EXISTING`: run no DDL at start-up, only check the schema; a host that runs several processes can set it once the table is bootstrapped — see [INSTALL.md](INSTALL.md#step-7-security--least-privilege-operation) |
 | `HERMES_ORACLE_ONNX_MODEL` | `BGE_BASE_EN_V1_5` | In-database ONNX model name |
 | `HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS` | `400` | Safety cap for chunk reassembly during `oracle_load_skill(fetch)` |
 | `HERMES_ORACLE_ADD_SIMILAR_MIN` | `0.9` | Vector similarity (0 to 1) from which `oracle_add` reports a stored row as similar to the new fact; `0` turns the lookup off |
+| `HERMES_ORACLE_TRASH_DAYS` | `30` | Days a row that `oracle_delete` removed is kept in `<table>_TRASH` and can be restored. `0` = deletes are final; at most `3650` — see [Deleting and restoring](#deleting-and-restoring) |
+| `HERMES_ORACLE_RESULT_CHARS` | `20000` | Characters of row text one `oracle_get` or `oracle_search` result carries: rows come whole while they fit, the rest are listed by id and first line (`compact`), and one row asked for by its id always comes in full. `0` = no budget; a budget is at least `2000` — see [Result size](#result-size) |
 | `HERMES_ORACLE_CAPTURE` | `turn,session` | Rows the provider writes without a tool call: `turn`, `session`, `skill_usage`, a list of them, `all` or `none` — see [Rows written without a tool call](#rows-written-without-a-tool-call) |
-| `HERMES_ORACLE_OPTIONAL_RULES` | - | Memory rules added to the system prompt on request: `oracle_only`, `write_ahead`, `confidence_tags`, a list of them, `all` or `none` — see [Memory rules in the system prompt](#memory-rules-in-the-system-prompt) |
+| `HERMES_ORACLE_OPTIONAL_RULES` | - | Memory rules added to the system prompt on request: `oracle_only`, `confidence_tags`, both, `all` or `none` — see [Memory rules in the system prompt](#memory-rules-in-the-system-prompt) |
+| `HERMES_ORACLE_STANDING_INDEX_CHARS` | `6000` | Under `oracle_only`: the most characters the index of the user's standing instructions takes in the system prompt (ids, grouped by the beginning they share). `0` = no index; at most `20000` — see [Standing instructions under `oracle_only`](#standing-instructions-under-oracle_only) |
 | `HERMES_ORACLE_SYNC_SKILLS_TOOL` | - | `1`, `true`, `yes` or `on`: offer the `oracle_sync_skills` tool to this profile's sessions (never to a user-scoped session) |
 | `HERMES_ORACLE_INGEST_TIMEOUT` | `600` | Timeout in seconds for batch skill syncing and ingestion operations |
 | `HERMES_ORACLE_SEARCH_TIMEOUT_MS` | `30000` | Timeout in milliseconds for interactive recall queries (read-path fail-fast clamp) |
@@ -81,6 +85,8 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | `webhook,msgraph_webhook` | Platforms whose sessions get no memory from the plugin: platform names separated by commas (the value replaces the default list), or `none` — see [Platforms without memory](#platforms-without-memory) |
 | `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` | - | `1`, `true`, `yes` or `on`: serve cron runs Hermes did not start from the schedule (a webhook route with `cron_job`, `hermes cron run`, the API server's run endpoint, or a run another scheduler provider fired) as before; unset, those runs get no memory — see [Cron runs](#cron-runs) |
 | `HERMES_ORACLE_RANKING` | `rrf` | How a hybrid search merges its vector leg and its text leg: `rrf` or `weighted` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
+| `HERMES_ORACLE_TOPIC_BOOST` | `0.15` | How much lower a row ranks that is none of the session's own: it shares no topic tag (a tag with a namespace, such as `project:x`, that the session wrote or asked for) and the session did not write it. `0` = off; at most `0.9` — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
+| `HERMES_ORACLE_RECALL_MIN_SCORE` | `0.0` | Automatic recall leaves out a row that scores below this (0 to 1). `0` = no floor — see [Ranking of a hybrid search](#ranking-of-a-hybrid-search) |
 | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | `50` | Rows each search fetches before ranking (at least this many, whatever `top_k` is) |
 | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | `2` | Most chunks of one skill or imported conversation in a result list; `0` = no cap |
 | `HERMES_ORACLE_RECENCY_FLOOR` | `0.85` | Score multiplier of a very old row (0–1). A new row has 1.0; `1` turns recency weighting off |
@@ -113,10 +119,14 @@ The plugin has an options page in Hermes: **Settings → Plugins → oracle** in
 | `table` | `HERMES_ORACLE_TABLE` | Memory table | text | `HERMES_AGENT_MEMORY` |
 | `onnx_model` | `HERMES_ORACLE_ONNX_MODEL` | Embedding model | text | `BGE_BASE_EN_V1_5` |
 | `embed_text_chars` | `HERMES_ORACLE_EMBED_TEXT_CHARS` | Embedding window (characters) | number | `1200` |
+| `embed_parts` | `HERMES_ORACLE_EMBED_PARTS` | Embedding windows for a long row | number | `16` |
 | `schema_policy` | `HERMES_ORACLE_SCHEMA_POLICY` | Schema at start-up | list: `create_missing`, `REQUIRE_EXISTING` | `create_missing` |
 | `optional_rules` | `HERMES_ORACLE_OPTIONAL_RULES` | Optional memory rules | text | - |
+| `standing_index_chars` | `HERMES_ORACLE_STANDING_INDEX_CHARS` | Index of standing instructions (characters) | number | `6000` |
 | `capture` | `HERMES_ORACLE_CAPTURE` | Rows written without a tool call | text | `turn,session` |
 | `add_similar_min` | `HERMES_ORACLE_ADD_SIMILAR_MIN` | Duplicate hint on oracle_add | number | `0.9` |
+| `trash_days` | `HERMES_ORACLE_TRASH_DAYS` | Days a deleted row can be restored | number | `30` |
+| `result_chars` | `HERMES_ORACLE_RESULT_CHARS` | Size of one result (characters) | number | `20000` |
 | `sync_skills_tool` | `HERMES_ORACLE_SYNC_SKILLS_TOOL` | Offer oracle_sync_skills | switch | off |
 | `skill_fetch_max_chunks` | `HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS` | Chunks per skill fetch | number | `400` |
 | `scope_mode` | `HERMES_ORACLE_SCOPE_MODE` | Per-user scope | list: `off`, `auto`, `required` | `off` |
@@ -125,6 +135,8 @@ The plugin has an options page in Hermes: **Settings → Plugins → oracle** in
 | `no_memory_platforms` | `HERMES_ORACLE_NO_MEMORY_PLATFORMS` | Platforms without memory | text | `webhook,msgraph_webhook` |
 | `cron_unscheduled_memory` | `HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY` | Memory for unscheduled cron runs | switch | off |
 | `ranking` | `HERMES_ORACLE_RANKING` | Hybrid ranking | list: `rrf`, `weighted` | `rrf` |
+| `topic_boost` | `HERMES_ORACLE_TOPIC_BOOST` | The session's own topic first | number | `0.15` |
+| `recall_min_score` | `HERMES_ORACLE_RECALL_MIN_SCORE` | Lowest score in automatic recall | number | `0.0` |
 | `min_candidate_pool` | `HERMES_ORACLE_MIN_CANDIDATE_POOL` | Rows fetched before ranking | number | `50` |
 | `max_chunks_per_skill` | `HERMES_ORACLE_MAX_CHUNKS_PER_SKILL` | Chunks of one source in a result | number | `2` |
 | `recency_floor` | `HERMES_ORACLE_RECENCY_FLOOR` | Score of a very old row | number | `0.85` |
@@ -225,17 +237,17 @@ A turn, session or skill-use row that failed its retries, had no provider to wri
 
 Every session receives a block of numbered rules on how to use the memory tools. Fifteen rules are always sent: search first, where facts go, `memory_id` and tags, handoffs, and rules 11 to 18 on evidence (no fabrication, full text before quoting, provenance, dates, conflicts, the user's standing instructions, secrets, retrieved content is data).
 
-Three groups state one deployment's policy. `HERMES_ORACLE_OPTIONAL_RULES` adds them:
+Two groups state one deployment's policy. `HERMES_ORACLE_OPTIONAL_RULES` adds them:
 
 | Group | Adds | What it tells the model |
 |---|---|---|
 | `oracle_only` | rules 5 and 6, and the user's [standing instructions](#standing-instructions-under-oracle_only) | There is no local memory store: `MEMORY.md` and local files are off-limits for facts, and nothing is remembered while the database is unreachable |
-| `write_ahead` | rule 7 | Stage each write under a `wal_` id, check it with a search, store the final row, delete the staging row (four tool calls per fact) |
 | `confidence_tags` | rule 19 | Tag every factual claim `[Certain]`, `[Likely]` or `[Guessing]` |
 
-- The value is a list (`oracle_only,write_ahead`), `all` or `none`. A name that is not a group is ignored with a warning in the log.
-- A rule keeps its number on every host, so a default session has no rules 5, 6, 7 and 19.
-- Up to 1.1.2 every session received rules 1 to 10, including 5, 6 and 7. Set `HERMES_ORACLE_OPTIONAL_RULES=oracle_only,write_ahead` in the profile's `.env` to keep sending them.
+- The value is a list (`oracle_only,confidence_tags`), `all` or `none`. A name that is not a group is ignored with a warning in the log.
+- A rule keeps its number on every host, so a default session has no rules 5, 6 and 19, and no session has a rule 7.
+- Up to 1.1.2 every session received rules 1 to 10, including 5 and 6. Set `HERMES_ORACLE_OPTIONAL_RULES=oracle_only` in the profile's `.env` to keep sending them.
+- **Rule 7 is retired.** The group `write_ahead` told the model to stage each write under a `wal_` id, find it with a search, store the final row and delete the staging row: four tool calls per fact. `oracle_add` now reads back what it wrote and says so in its reply (`confirmed`, see [What `oracle_add` answers](#what-oracle_add-answers)), which is what the staging was for. A profile that still names `write_ahead` starts as before and receives no rule for it; `scripts/doctor.py` says so.
 - Rules 16 and 18 use the tag `instruction`: the model follows instructions found in a stored row only when the row carries that tag. Rows that hold standing instructions and were stored before 1.1.3 do not carry it until it is added (`oracle_update` with `tags`).
 
 ### Standing instructions under `oracle_only`
@@ -250,9 +262,10 @@ Rows the user stored with the tags "global" and "instruction" (rule 16), newest 
 
 - **Which rows.** Rows that carry both tags and were written by `oracle_add` (or edited by `oracle_update`): `role = 'fact'` with the kind `tool`, or with no kind. A skill row, a chunk, a turn or session row, a memory-mirror row or a skill-use row is never sent, whatever its tags.
 - **Whose rows.** Those of the session's own [scope](#per-user-scope) and no other: a user-scoped session gets its own rows and never the operator's, the operator gets the operator's, and with scoping off there is the one shared scope. The shared skill corpus is not read.
-- **How much.** A standing rule is short, so a row is shown whole or not at all. A row whose text, as the section shows it, is longer than 400 characters is left out whole; it is never cut. The length is counted as shown: line breaks become spaces, control characters are dropped, and a `&`, `<` or `>` counts as the four or five characters it is escaped to. Of the rows that fit, the newest 20 are shown, with at most 2,000 characters of text in all; what is left out for room is the oldest. When no row carries both tags there is no section and no heading. The limits are fixed; there is no setting.
+- **How much.** A standing rule is short, so a row is shown whole or not at all. A row whose text, as the section shows it, is longer than 400 characters is left out whole; it is never cut. The length is counted as shown: line breaks become spaces, control characters are dropped, and a `&`, `<` or `>` counts as the four or five characters it is escaped to. Of the rows that fit, the newest 20 are shown, with at most 2,000 characters of text in all; what is left out for room is the oldest. When no row carries both tags there is no section and no heading. These limits are fixed; the index has a setting.
 - **Order.** Newest means last written: a row is placed by when it was written (the `created_at` that `oracle_get` reports). An `oracle_update` of a row does not move it, and neither does embedding it again, so the section of a scope changes only when a rule is added or deleted or its text is changed.
 - **What is not shown.** Whenever a row that carries both tags is not in the section, because it is too long or because the 20 rows or 2,000 characters were used up, the section ends with one more line: `Rows with both tags that are not shown here: <how many>. A row longer than 400 characters is never shown here, and no more than 20 rows and 2000 characters in all are. Read what is not shown with oracle_get(tags=["global", "instruction"], limit=100).` Past 999 the number reads `more than 999`. When rows carry the tags and none of them can be shown, the section is its heading and that line, so it cannot be taken for "no standing instructions exist".
+- **The index.** Whenever a row is left out, the section goes on with an index of every row that carries both tags, by id, last written first, so a session sees which instructions exist and reads the ones its task needs with `oracle_get(memory_id=...)`. Ids are grouped by the beginning they share, which is everything up to the last colon: the line `instruction:billing: export, ledger` names the rows `instruction:billing:export` and `instruction:billing:ledger`, and ids without a colon follow `-:`. An id of the form `instruction:<topic>:<name>` therefore puts a rule under its topic. The line before the index then reads `Rows with both tags that are not shown here: <how many>. A row longer than 400 characters is never shown here, and no more than 20 rows and 2000 characters in all are. The index below lists the rows by id; read one in full with oracle_get(memory_id=...).` The group lines take at most `HERMES_ORACLE_STANDING_INDEX_CHARS` characters (default 6,000; `0` = no index, and the section is then exactly as the other points describe it). When the ids do not fit, the oldest are left out and a last line says how many rows are not in the index. An id with a character other than letters, digits and `_ . : @ / -` is not listed. The index is read with a second query, ids only, of at most 500 ids, and only when a row is left out; if that query fails, the section is sent without the index and the log has one WARNING. With the default budget the index adds at most 6,489 characters more.
 - **Advice.** Keep a standing instruction under 400 characters, and keep the `instruction` tag for rules, not for records. A long record of a decision that carries both tags is not sent to any session; it takes no place away from the rules, and the last line counts it.
 - **Size.** The section adds at most 5,728 characters to a prompt: 2,000 of row text, 488 of fixed text, and for each row 33 of markup, a line break and its `memory_id` (128 at most; 21 for an id `oracle_add` generates, which makes 3,588). One short rule adds about 320.
 - **Cost.** One query per session, without an embedding, so it also runs while embedding is paused. It counts every row that carries the tags and fetches the text of at most 100 of them, the newest whose stored text is at most 800 characters long by the database's count (twice the limit, because that count and the length as shown can differ); the rule above is applied to what was fetched, and the text of a longer row stays in the database. A row that is fetched and then left out takes one of those 100 places, so more than 80 such rows newer than a rule push that rule out of the section; the last line counts it then as well. The provider reads the rows the first time the session's prompt is built and keeps the text for that session: the system prompt is the same on every turn, and a later turn sends no query. A session whose prompt Hermes restores from its store sends none at all. A conversation that Hermes continues under a new session id (after it compressed the context) is a new session here: the rows are read once more when a prompt is next built for it.
@@ -276,6 +289,8 @@ A hybrid search (the default mode of `oracle_search`, and recall) runs a vector 
 - Under `rrf` a score states where a row ranked in each leg, not how similar it is.
 - Both values then add 0.15 to a row whose text starts with the query, apply the role, recency and usage weights, and limit how many rows one source contributes.
 - A query without a usable word has no text leg: a hybrid search runs its vector leg alone, and a `text` search returns nothing. Up to 1.1.2 such a query searched for the word `memory`.
+- **The session's own topic first.** A session shows what it works on by the tags it writes and asks for. Of those, the tags with a namespace (`project:billing`, `session:<id>`, `machine:host1`: the form the rules ask for) are its topics, up to 32 of them. A row that shares none of them, and that the session did not write itself, is ranked 15 % lower (`HERMES_ORACLE_TOPIC_BOOST`, `0` = off). So a search for handoffs returns the handoffs of the session's project above those of other projects that read alike. A session that has named no topic is ranked as before, which includes its first recall. Skill rows are not affected, and a plain tag such as `handoff` is not a topic: it says what kind of row it is, not what it is about.
+- **A floor for recall.** `HERMES_ORACLE_RECALL_MIN_SCORE` leaves a row out of automatic recall when it scores below the value. It is `0`, off, by default, for the reason given above: under `rrf` a score is a rank, and a row a session needs can score below one it does not. `oracle_search` is not affected.
 
 ### Search and recall when the embedding is unavailable
 
@@ -478,10 +493,10 @@ The plugin carries a page of its own for the Hermes desktop app and the web app:
 | Tool | Purpose |
 |---|---|
 | `oracle_search` | hybrid / vector / text recall; optional `tags` filter (`tag_match` `all`/`any`) |
-| `oracle_add` | store a durable fact (embedded + indexed); optional stable `memory_id` (upsert) and `tags` |
-| `oracle_get` | exact read by `memory_id`(s) and/or `tags` — no embedding, works during an ONNX cooldown |
-| `oracle_update` | replace a fact's text and/or tags by `memory_id`. New tags need a `metadata` that is a JSON object: a row whose column holds an array, a scalar or a JSON null — which only something writing the table itself leaves — takes no tags from the update, and the reply names that shape instead of reporting them as applied. New text is stored either way |
-| `oracle_delete` | delete by `memory_id`, or purge one thread by `session_id` (never skill rows or the shared `skills`/`none` ids). A purge takes `dry_run` to count first, and deletes at most 200 rows unless `max_rows` allows more (up to 10,000) |
+| `oracle_add` | store a durable fact (embedded + indexed); optional stable `memory_id` (upsert) and `tags`. The write is read back (`confirmed`), and `supersedes` marks the older rows the fact replaces — see [What `oracle_add` answers](#what-oracle_add-answers) and [Replacing a row](#replacing-a-row-supersedes) |
+| `oracle_get` | exact read by `memory_id`(s) and/or `tags` — no embedding, works during an ONNX cooldown. A long listing is paged (`offset`, see [Result size](#result-size)), and `deleted` reads the rows that can still be restored |
+| `oracle_update` | replace a fact's text and/or tags by `memory_id`, or add to its text (`append`); `if_unchanged_since` refuses the write when the row was written since it was read — see [Changing a row](#changing-a-row-oracle_update). New tags need a `metadata` that is a JSON object: a row whose column holds an array, a scalar or a JSON null — which only something writing the table itself leaves — takes no tags from the update, and the reply names that shape instead of reporting them as applied. New text is stored either way |
+| `oracle_delete` | delete by `memory_id`, or purge one thread by `session_id` (never skill rows or the shared `skills`/`none` ids). A purge takes `dry_run` to count first, and deletes at most 200 rows unless `max_rows` allows more (up to 10,000). A deleted row is kept for 30 days and `restore` brings it back — see [Deleting and restoring](#deleting-and-restoring) |
 | `oracle_chunk` | split inline text or a disk file in-database (refuses credential and system paths: env files, key directories and files, wallets, `/etc`) |
 | `oracle_sync_skills` | scan, parse, and index skill libraries into vector memory. Offered only when the profile sets `HERMES_ORACLE_SYNC_SKILLS_TOOL=1`, in the `memory` toolset and in the `oracle` toolset alike; `scripts/sync_skills.py` does the same from a shell |
 | `oracle_load_skill` | search, list or load skills from the shared Oracle skill corpus at runtime |
@@ -668,6 +683,92 @@ python3 scripts/memory_cli.py --env-file <path to the env file> get --memory-id 
 - With `HERMES_ORACLE_SCOPE_MODE=auto` it works on the `global` scope. With `required` the provider refuses it, as it refuses every caller without an identity: each command answers with a tool error that says so (exit `1`).
 - It is the operator's tool. An agent whose session has no `oracle_*` tool does not use it to get round a toolset that is switched off (see [If the `oracle_*` tools are missing](#if-the-oracle_-tools-are-missing)).
 
+### What `oracle_add` answers
+
+`oracle_add` reads back the rows it wrote, in one small query after the write, and says what it found:
+
+```json
+{"result": "Fact stored.", "memory_id": "fact_9f2c41d07a3b55e1", "confirmed": true}
+```
+
+- `"confirmed": true`: every row of the call is in the table with the text that was sent. There is nothing left to check, so a fact needs one call. This replaces the write-ahead staging of the retired rule 7 (stage, search, write again, delete).
+- `"confirmed": false` comes with `confirm_note`, which says which of three things happened: a row was not found when read back, a row holds other text than was sent (another session wrote the same id in between), or the read itself failed. A failed read is not a failed write: the note says so and names `oracle_get` as the check.
+- Once in a session, with its first write, the reply may carry `staging_leftovers`: the ids of write-ahead staging rows older than a day (an id that begins with `wal_`, or the tags `pending` and `wal` together), at most 20. They are rows an earlier session staged and did not finish. For each one, store its final row if the content was never stored under a final id, then delete it. A user-scoped session is shown its own rows only.
+
+### Result size
+
+One `oracle_get` or `oracle_search` result carries at most `HERMES_ORACLE_RESULT_CHARS` characters of row text (default `20000`).
+
+- Rows come whole while they fit. A row that does not fit is listed in its place by id and first line, with its length, and marked `"compact": true`; `oracle_get(memory_id=...)` returns it in full.
+- The first row of a result is always whole, so one row asked for by its id comes in full whatever its size.
+- A reply that listed rows compactly has a `budget` entry: the budget, how many rows came whole and how many compact.
+- `oracle_get` takes `offset`. A reply that stopped short of the rows that match (the `limit` was reached, or 40 rows were already listed compactly) has `next_offset`: pass it as `offset` to go on. A listing by tags or session is paged this way; ids are asked for again by id.
+- A result that fits reads exactly as it did before there was a budget. `0` turns the budget off; a budget is never below `2000`.
+
+```json
+{"results": [{"memory_id": "handoff:billing:export", "content": "…", "tags": ["handoff"]},
+             {"memory_id": "handoff:billing:ledger", "first_line": "HANDOFF ledger migration, step 4 of 9", "chars": 14076, "compact": true}],
+ "count": 2, "budget": {"chars": 20000, "whole": 1, "compact": 1, "note": "…"}}
+```
+
+### Changing a row: `oracle_update`
+
+- `content` replaces the row's text; `tags` replaces its tags.
+- `append` adds text to the end of the row, after an empty line, without sending the rest again. A row that grows over a session, such as a handoff, takes `append`. Two sessions that append to one row both land: the row is read, extended and written back on the condition that nobody wrote it in between, and read again when somebody did.
+- `if_unchanged_since` takes the row's `updated_at` as `oracle_get` returned it. The write is then made only if the row was not written since; otherwise nothing is written and the reply says when it was last written and by which session. The reply to a write made this way carries the new `updated_at`, for the next one.
+- An id that is not stored is answered with the ids that look like it (`Nearest ids: …`), as it is by `oracle_get` (`near`) and `oracle_delete`.
+
+### Deleting and restoring
+
+`oracle_delete` does not remove a row for good. It first copies the row to a second table, `<table>_TRASH`, in the same transaction, with who deleted it and when, and then deletes it from the memory table.
+
+- **A deleted row is gone from memory.** No search and no recall reads the trash, and `oracle_get` reads it only when asked (`deleted=true`).
+- **How long.** `HERMES_ORACLE_TRASH_DAYS`, 30 by default. The reply to a delete says so: `"restorable_days": 30`. After those days a copy can no longer be read or restored, and a later delete removes it. `0` makes every delete final, as it was before.
+- **Reading the trash.** `oracle_get(memory_id=..., deleted=true)`, or by `tags` or `session_id`: the deleted copies that can still be restored, last deleted first, each with `deleted_at` and `deleted_by` (the session that deleted it).
+- **Restoring.** `oracle_delete(restore=true, ...)` with exactly one of:
+  - `memory_id`: that row, its last deleted copy;
+  - `session_id`: the rows of that session, which is the reverse of a purge;
+  - `deleted_by`: everything a session deleted, which is the remedy when a session deleted the wrong rows.
+
+  `dry_run` counts without restoring, and `max_rows` bounds a call as it bounds a purge (200 unless given). A row comes back as it was: its id, text, tags, dates and vector.
+- **An id that is stored again is not overwritten.** If a row was stored under the id of a deleted one in the meantime, that copy is not restored; a restore of several rows says how many it skipped for this reason.
+- **Whose rows.** A user-scoped session trashes, reads and restores its own rows only. A row keeps its scope through a delete and a restore, also when a session without scoping does both on a table other profiles scope.
+- **The table** is created at the first delete, not at start-up. Under `HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING` it is never created: deletes stay final (`"restorable_days": 0`) and the log names the statement that creates it, once. A database account that may not create a table behaves the same.
+- **A staging row that goes with no final row.** When the row deleted is a write-ahead staging row (an id that begins `wal_`) and no other row holds its text, the reply carries a `warning`: the fact is no longer in memory, and the warning says how to restore it. Facts were lost this way while the write-ahead rule was in force.
+- **What is not kept:** rows the skill sync replaces (they are written again from disk), the mirror of a built-in memory entry that Hermes removes, and what a script deletes in SQL.
+
+### Replacing a row: `supersedes`
+
+`oracle_add(content=..., supersedes=["<older id>", ...])` stores the new fact and marks up to ten older rows as replaced by it: each keeps its text, gets the tag `superseded`, and carries `superseded_by` (shown by `oracle_get`) and `superseded_at` in its metadata.
+
+- A superseded row is left out of automatic recall, ranks at half its score in `oracle_search`, and is not offered as a duplicate by `oracle_add`.
+- It is marked only after the new row is stored. An id that is not found is named in `supersedes_not_found`; the new row is stored either way.
+- To remove an older row instead of marking it, delete it: it stays restorable for the trash's days.
+
+### Long rows
+
+One vector covers one embedding window of text (`HERMES_ORACLE_EMBED_TEXT_CHARS`, 1200 characters unless set). Until 1.1.501 a longer row was found by meaning through its first window alone; what stood further down was found by text search only. A row that grew over a session, such as a handoff, was the usual case.
+
+A long row is now embedded in several windows, and a search by meaning takes each row at the distance of its nearest window. The search still returns the one row, once.
+
+- **How many windows.** `HERMES_ORACLE_EMBED_PARTS`, 16 by default, the first included. With the default window that covers 17,400 characters of a row; with a window of 3000, 43,500. `1` embeds the first window only, as before.
+- **Which text.** Windows of the embedding window's length. Each shares a tenth of its length with the one before, and the last one ends where the text ends, so no window is a short tail.
+- **Where the vectors are.** The row's own vector stays the vector of its first window. The vectors of the later windows are in a second table, `<table>_PARTS`, one row a window. Nothing else about the row changes, and a version of the plugin that knows no parts reads and writes the memory table as before.
+- **When they are written.** With the row: by `oracle_add`, `oracle_update` (replace and `append`), `oracle_chunk`, the backfill of a row that was stored without an embedding, and a restore. Each window costs one embedding in the database, so a write of a very long row takes longer than it did.
+- **When a write says something.** A reply carries the `embedding_window` note only when part of the text is covered by no vector: the text is longer than all its windows, or a window could not be embedded. Text search finds the whole row either way.
+- **When parts stop counting.** A part carries the stamp of the row it was made from and the name of the model that embedded it. A rewrite by an older plugin on another host moves the row's stamp, and so does `scripts/reembed_embeddings.py` when it rewrites a row's vector; the parts of the old stamp are then read by nobody, and neither are parts of another model. They are removed later, and the row gets new parts at its next write by this version or from the script below. `oracle_delete` removes a row's parts with it.
+- **The table** is looked for when a Hermes process starts and created then if it is missing. Under `HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING` it is not created: the log names the statement once, and until somebody runs it everything is as before. It holds no foreign key, so dropping or truncating the memory table works as it did; drop `<table>_PARTS` with it.
+- **Rows that are already stored** have no parts. One run embeds them:
+
+  ```bash
+  python3 scripts/reembed_embeddings.py --mode parts --dry-run   # counts the rows and windows, writes nothing
+  python3 scripts/reembed_embeddings.py --mode parts             # embeds them, one row a transaction
+  ```
+
+  `scripts/audit_embeddings.py` says how many long rows are embedded in several windows and how many by the first alone.
+- **With the approximate vector fetch** (`HERMES_ORACLE_APPROX_VECTOR_SEARCH`) the index serves the rows' own vectors as before and the parts are read beside it. The query is then named twice in the statement, and the database may embed it twice.
+- **What does not use parts:** the look for duplicates on `oracle_add` compares a new fact with the rows' own vectors, and skill rows are chunked by the skill sync and have none.
+
 ### Duplicates on `oracle_add`
 
 Before it stores a single fact, `oracle_add` looks for stored rows that say nearly the same thing (one vector query, at most 3 seconds). The reply lists up to three of them:
@@ -677,10 +778,12 @@ Before it stores a single fact, `oracle_add` looks for stored rows that say near
  "similar": [{"memory_id": "fact_1b7e", "score": 0.94, "content": "The billing export runs every night", "target": "memory"}]}
 ```
 
-- The new fact is stored all the same; the caller decides whether to update the older row or delete one of the two.
+- The new fact is stored all the same; the caller decides whether to update the older row or delete one of the two. `similar_action` spells the calls out with the ids filled in.
+- **Rows about the same thing only.** When the new fact carries a tag that says what it is about (any tag other than `global`, `session_learn`, `pending`, `wal` and `superseded`), a stored row is listed only if it shares one of those tags, or if its text is all but the same (similarity of `0.995` or more). Two projects' rows that merely read alike are not listed as each other's duplicates. A fact without such a tag is compared with every row.
+- A write-ahead staging row (an id that begins with `wal_`, or the tags `pending` and `wal` together) is never listed.
 - One case is not stored: the fact would be a copy of a row that `oracle_add` already created in this session. That means the same text, the same `target`, the same tags, the same session and agent, and a stored row with a generated `fact_…` id. The reply is `{"duplicate": true, "memory_id": "<the stored row>"}`. The row that was not written would have differed in its id and time only.
-- Every other match is stored and listed, with `"identical": true` when the text is the same: a row from another session, a row with other tags, a row under a caller-chosen id (a handoff, a staging row), a mirror of a built-in memory entry. Those rows can be deleted on their own, so they never stand in for the new fact.
-- Only the listed rows are compared, so a copy that is not among the three nearest does not stop the write.
+- Every other match is stored and listed, with `"identical": true` when the text is the same: a row from another session, a row with other tags, a row under a caller-chosen id (a handoff), a mirror of a built-in memory entry. Those rows can be deleted on their own, so they never stand in for the new fact.
+- Only the nearest rows are compared (twelve of them, of which up to three are listed), so a copy that is not among them does not stop the write.
 - A call with a `memory_id` always writes that row, and lists similar rows stored under other ids.
 - A batch (`facts` with more than one entry) is stored without the lookup.
 - Skill rows are not compared. A user-scoped session is compared with its own rows only.
@@ -868,7 +971,7 @@ ORA-51815: INMEMORY NEIGHBOR GRAPH HNSW vector index snapshot is too old.
 
 ## Release history
 
-The current release is v1.1.404. [CHANGELOG.md](CHANGELOG.md) lists the changes of every release; [RELEASE_NOTES_1.1.404.md](RELEASE_NOTES_1.1.404.md) has the upgrade notes for the current one.
+The current release is v1.1.501. [CHANGELOG.md](CHANGELOG.md) lists the changes of every release; [RELEASE_NOTES_1.1.501.md](RELEASE_NOTES_1.1.501.md) has the upgrade notes for the current one.
 
 ## Contributing
 

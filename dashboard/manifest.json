@@ -2,7 +2,7 @@
   "name": "oracle",
   "label": "Oracle Memory",
   "description": "Read-only routes of the memory view: the facts and skills this store holds, as a graph.",
-  "version": "1.1.404",
+  "version": "1.1.501",
   "tab": { "path": "/oracle-memory", "hidden": true },
   "api": "plugin_api.py"
 }

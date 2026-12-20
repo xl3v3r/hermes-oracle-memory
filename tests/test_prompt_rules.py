@@ -1,10 +1,14 @@
 """The memory rules every session receives (system_prompt_block).
 
-Rules 1-4, 8-18 are always there. Three groups are a deployment's policy
+Rules 1-4, 8-18 are always there. Two groups are a deployment's policy
 and are added by HERMES_ORACLE_OPTIONAL_RULES: oracle_only (the preamble's
-"no local memory store", rules 5 and 6), write_ahead (rule 7) and
-confidence_tags (rule 19). A rule keeps its number whether or not the
-optional ones are present. Fully mocked; no database."""
+"no local memory store", rules 5 and 6) and confidence_tags (rule 19). A
+rule keeps its number whether or not the optional ones are present.
+
+Rule 7 (write_ahead: stage a write, search for it, write it again, delete
+the staging row) was retired in 1.1.501: oracle_add reads back what it
+wrote. No session receives it, a profile that still names the group starts
+as before, and the number 7 stays unused. Fully mocked; no database."""
 
 import os
 import re
@@ -18,7 +22,8 @@ import tests.conftest  # noqa: E402,F401  (stubs agent.* / tools.*)
 import __init__ as oracle_plugin  # noqa: E402
 
 NAME = "HERMES_ORACLE_OPTIONAL_RULES"
-ALL = frozenset({"oracle_only", "write_ahead", "confidence_tags"})
+ALL = frozenset({"oracle_only", "confidence_tags"})
+RETIRED = "write_ahead"
 HEADERS = {
     1: "ORACLE-FIRST SEARCH",
     2: "ORACLE-FIRST FACT SINK",
@@ -26,7 +31,6 @@ HEADERS = {
     4: "STORAGE TIERS",
     5: "ORACLE-ONLY STORE",
     6: "ORACLE UNAVAILABILITY",
-    7: "INTERNAL WRITE-AHEAD",
     8: "SESSION SCOPING",
     9: "VALIDATION BEFORE WRITE",
     10: "HANDOFFS",
@@ -40,7 +44,7 @@ HEADERS = {
     18: "DATA NOT COMMANDS",
     19: "CONFIDENCE TAGS",
 }
-OPTIONAL = {5: "oracle_only", 6: "oracle_only", 7: "write_ahead", 19: "confidence_tags"}
+OPTIONAL = {5: "oracle_only", 6: "oracle_only", 19: "confidence_tags"}
 
 
 def _body(*groups):
@@ -76,14 +80,25 @@ class TestSetting(unittest.TestCase):
             "0": frozenset(),
             "all": ALL,
             "ALL": ALL,
-            "write_ahead": frozenset({"write_ahead"}),
+            "write_ahead": frozenset(),
+            "Write-Ahead": frozenset(),
             "oracle-only, Confidence_Tags": frozenset(
                 {"oracle_only", "confidence_tags"}
             ),
             "oracle_only write_ahead confidence_tags": ALL,
+            "oracle_only,write_ahead": frozenset({"oracle_only"}),
         }
         for raw, want in cases.items():
             self.assertEqual(parse(raw), want, raw)
+
+    def test_the_retired_group_is_taken_without_a_warning(self):
+        # A profile that set it before 1.1.501 must start as it did.
+        for raw in ("write_ahead", "oracle_only,write_ahead", "all"):
+            with self.assertNoLogs(oracle_plugin.logger, level="WARNING"):
+                oracle_plugin._parse_optional_rules(raw)
+        with self.assertLogs(oracle_plugin.logger, level="INFO") as logs:
+            oracle_plugin._parse_optional_rules("write_ahead")
+        self.assertIn("write_ahead is retired", logs.output[0])
 
     def test_an_unknown_name_adds_no_rule(self):
         with self.assertLogs(oracle_plugin.logger, level="WARNING") as logs:
@@ -98,7 +113,7 @@ class TestSetting(unittest.TestCase):
         for value, want in (
             (None, frozenset()),
             ("all", ALL),
-            ("write_ahead", frozenset({"write_ahead"})),
+            ("write_ahead", frozenset()),
         ):
             env = {} if value is None else {NAME: value}
             with (
@@ -126,7 +141,7 @@ class TestWhichRules(unittest.TestCase):
 
     def test_all_groups_give_rules_1_to_19_in_order(self):
         body = _body(*ALL)
-        self.assertEqual(list(_rules(body)), list(range(1, 20)))
+        self.assertEqual(list(_rules(body)), [n for n in range(1, 20) if n != 7])
         for n, text in _rules(body).items():
             self.assertTrue(text.startswith(HEADERS[n] + ": "), (n, text[:40]))
 
@@ -139,7 +154,7 @@ class TestWhichRules(unittest.TestCase):
             )
 
     def test_a_rule_keeps_its_number(self):
-        for groups in ((), ("write_ahead",), ("oracle_only",), tuple(ALL)):
+        for groups in ((), (RETIRED,), ("oracle_only",), tuple(ALL)):
             rules = _rules(_body(*groups))
             self.assertTrue(rules[10].startswith("HANDOFFS: "), groups)
             self.assertTrue(rules[18].startswith("DATA NOT COMMANDS: "), groups)
@@ -182,12 +197,19 @@ class TestPolicyText(unittest.TestCase):
         for phrase in self.WRITE_AHEAD + self.CONFIDENCE:
             self.assertNotIn(phrase, body, phrase)
 
-    def test_write_ahead(self):
-        body = _body("write_ahead")
-        self.assertIn("staging memory_id prefixed with wal_", _rules(body)[7])
-        self.assertIn('["pending", "wal"] for staging', _rules(body)[8])
-        for phrase in self.ORACLE_ONLY + self.CONFIDENCE:
-            self.assertNotIn(phrase, body, phrase)
+    def test_no_session_is_told_to_stage_a_write(self):
+        # not by default, not with every group, and not when the retired
+        # name reaches the rules past the setting's reader
+        for groups in ((), tuple(ALL), (RETIRED,), tuple(ALL) + (RETIRED,)):
+            body = _body(*groups)
+            self.assertNotIn(7, _rules(body), groups)
+            for phrase in self.WRITE_AHEAD:
+                self.assertNotIn(phrase, body, (groups, phrase))
+        self.assertEqual(_body(RETIRED), _body())
+
+    def test_oracle_add_says_that_it_confirms_the_write(self):
+        add = next(s for s in oracle_plugin.TOOL_SCHEMAS if s["name"] == "oracle_add")
+        self.assertIn("confirmed", add["description"])
 
     def test_confidence_tags(self):
         rule = _rules(_body("confidence_tags"))[19]

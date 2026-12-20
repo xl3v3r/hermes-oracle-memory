@@ -48,6 +48,11 @@ def _provider(**tuning):
     cur.connection.cursor.return_value.__enter__.return_value = cur
     p._pool = MagicMock()
     p._pool.acquire.return_value = conn
+    # oracle_add reads back what it wrote and, once a session, looks for
+    # staging rows that were left behind (tests/test_issue11.py covers both).
+    # The tests here count and read the write's own statements.
+    p._confirm_stored = MagicMock(return_value={"confirmed": True})
+    p._staging_leftovers = MagicMock(return_value=None)
     return p, conn, cur
 
 

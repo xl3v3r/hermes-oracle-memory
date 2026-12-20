@@ -286,7 +286,7 @@ class TestPresentWhileACountIsAboveZero(unittest.TestCase):
             [
                 "Unknown tool: oracle_nope",
                 "ORA-03113: end-of-file",
-                "memory_id and content (or tags) required",
+                "memory_id and content (or tags) required; append adds to the text instead",
                 "refused: other caller",
             ],
         )

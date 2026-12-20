@@ -192,6 +192,8 @@ class _AuditCursor:
         return [("m1",)] if "DBMS_RANDOM" in self._last else []
 
     def fetchone(self):
+        if "LENGTH(m.content) > :win" in self._last:
+            return (0, 0)  # the long rows, and those in several windows (#11)
         return (0.0,) if "VECTOR_DISTANCE" in self._last else (0,)
 
 

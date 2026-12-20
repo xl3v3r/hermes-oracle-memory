@@ -28,6 +28,12 @@ Modes
   stale    recomputes and rewrites only rows whose stored vector differs (MERGE)
   reembed  blind rewrite of every row in range (use only for a model migration)
   nulls    backfills and stamps rows missing embeddings or model provenance
+  parts    embeds the windows after the first of rows longer than one
+           embedding window (the provider does this for every row it writes
+           since 1.1.501; this mode is for the rows that were stored before,
+           and for rows another host's older plugin rewrote). One session,
+           one row a transaction. --dry-run counts and writes nothing;
+           --rewrite also embeds the rows whose windows are current.
 
 The turn, session and skill-use rows the provider stores without an embedding
 on purpose (no search reads them) are left as they are by nulls and reembed.
@@ -348,6 +354,154 @@ def run_worker(
         conn.close()
 
 
+def run_parts(args: argparse.Namespace, table: str, model: str) -> int:
+    """--mode parts: the windows after the first, for long rows that have
+    none that count. What is written is what the provider writes
+    (_write_parts): the row is locked, its text read, its old parts removed
+    and the new ones stored with the row's stamp, one row a transaction.
+    Returns 0, 1 when a window could not be embedded, 2 when it cannot run."""
+    win, windows = _embed_window_chars(), common.embed_parts()
+    if windows <= 1:
+        logger.error(
+            "not started: HERMES_ORACLE_EMBED_PARTS is 1, so a long row is embedded by its first window alone"
+        )
+        return 2
+    parts = f"{table}_PARTS"
+    stamp = "COALESCE(m.embedding_updated_at, m.created_at)"
+    conn = connect()
+    cur = conn.cursor()
+    guard_serial(cur)
+    try:
+        cur.execute(
+            f"SELECT /*+ NO_PARALLEL */ 1 FROM {parts} WHERE 1 = 0"
+        )  # nosec B608
+        have_table = True
+    except Exception as e:
+        if "ORA-00942" not in str(e):
+            raise
+        have_table = False
+    where = "m.embedding IS NOT NULL AND NVL(m.role, 'fact') <> 'skill' AND LENGTH(m.content) > :win"
+    if have_table and not getattr(args, "rewrite", False):
+        where += (
+            f" AND NOT EXISTS (SELECT 1 FROM {parts} p "
+            f"WHERE p.memory_id = m.memory_id AND p.row_stamp = {stamp} "
+            f"AND p.embedding_model = '{model}')"
+        )
+    cur.execute(
+        f"SELECT /*+ NO_PARALLEL */ m.memory_id, LENGTH(m.content) FROM {table} m "  # nosec B608
+        f"WHERE {where} ORDER BY m.memory_id",
+        {"win": win},
+    )
+    todo = [(str(m), int(n or 0)) for m, n in cur.fetchall()]
+    if getattr(args, "limit", None):
+        todo = todo[: int(args.limit)]
+    planned = sum(len(common.part_starts(n, windows, win)) for _, n in todo)
+    logger.info(
+        "parts: %d long row(s) to embed in %d more window(s) (window %d characters, at most %d windows a row)",
+        len(todo),
+        planned,
+        win,
+        windows,
+    )
+    if getattr(args, "dry_run", False):
+        logger.info("parts: dry run, nothing written")
+        conn.close()
+        return 0
+    if not todo:
+        conn.close()
+        return 0
+    if not have_table:
+        ddl = common.parts_ddl(table)
+        if (
+            os.environ.get("HERMES_ORACLE_SCHEMA_POLICY", "").strip().upper()
+            == "REQUIRE_EXISTING"
+        ):
+            logger.error(
+                "not started: no table %s, and HERMES_ORACLE_SCHEMA_POLICY=REQUIRE_EXISTING forbids "
+                "creating it. Create it: %s",
+                parts,
+                " ".join(ddl.split()),
+            )
+            conn.close()
+            return 2
+        cur.execute(ddl)
+        logger.info("parts: created %s", parts)
+    insert = (
+        f"INSERT /*+ NO_PARALLEL */ INTO {parts} "  # nosec B608
+        "(memory_id, part_index, embedding, embedding_model, row_stamp) "
+        f"VALUES (:id, :k, VECTOR_EMBEDDING({model} USING :e AS DATA), :m, "
+        f"(SELECT COALESCE(embedding_updated_at, created_at) FROM {table} WHERE memory_id = :id))"
+    )
+    rows = written = failed = 0
+    t0 = time.time()
+    for mid, _ in todo:
+        cur.execute(
+            f"SELECT /*+ NO_PARALLEL */ content FROM {table} "  # nosec B608
+            "WHERE memory_id = :id AND embedding IS NOT NULL AND NVL(role, 'fact') <> 'skill' FOR UPDATE",
+            {"id": mid},
+        )
+        row = cur.fetchone()
+        if not row:  # deleted, or without a vector, since the list was read
+            conn.rollback()
+            continue
+        text = row[0].read() if hasattr(row[0], "read") else str(row[0] or "")
+        cur.execute(
+            f"DELETE /*+ NO_PARALLEL */ FROM {parts} WHERE memory_id = :id",
+            {"id": mid},  # nosec B608
+        )
+        starts = common.part_starts(len(text), windows, win)
+        if starts:
+            cur.executemany(
+                insert,
+                [
+                    {"id": mid, "k": k, "e": text[s : s + win], "m": model}
+                    for k, s in enumerate(starts, 1)
+                ],
+                batcherrors=True,
+            )
+            errors = list(cur.getbatcherrors() or [])
+            if errors:
+                failed += len(errors)
+                first = (
+                    str(getattr(errors[0], "message", errors[0])).strip().splitlines()
+                )
+                logger.warning(
+                    "parts: %d of the %d later windows of %s were not embedded (%s)",
+                    len(errors),
+                    len(starts),
+                    mid,
+                    (first or ["error"])[0][:200],
+                )
+            written += len(starts) - len(errors)
+        conn.commit()
+        rows += 1
+        if rows % 25 == 0:
+            logger.info(
+                "parts: %d/%d rows, %d windows, %.1f windows/s",
+                rows,
+                len(todo),
+                written,
+                written / max(0.001, time.time() - t0),
+            )
+    # Parts of a text a row no longer holds, or of a row that is gone.
+    cur.execute(
+        f"DELETE /*+ NO_PARALLEL */ FROM {parts} p WHERE NOT EXISTS ("  # nosec B608
+        f"SELECT 1 FROM {table} m WHERE m.memory_id = p.memory_id AND {stamp} = p.row_stamp)"
+    )
+    stale = cur.rowcount
+    conn.commit()
+    conn.close()
+    logger.info(
+        "parts: done. %d row(s), %d window(s) embedded, %d not embedded, %d stale part(s) removed, %.0fs",
+        rows,
+        written,
+        failed,
+        stale,
+        time.time() - t0,
+    )
+    return 1 if failed else 0
+
+
 def eta_text(total_rows: int, scanned: int, rate: float) -> str:
     """ETA for the progress line. The row count comes from --total-rows; without
     one (or before the first row) there is nothing to estimate from."""
@@ -398,6 +552,8 @@ def run(args: argparse.Namespace) -> int:
     model = re.sub(r"[^A-Za-z0-9_]", "", args.onnx_model or "")
     if not model:
         raise ValueError("Invalid ONNX model name")
+    if getattr(args, "mode", "verify") == "parts":
+        return run_parts(args, table, model)
 
     checkpoint = Path(args.checkpoint).expanduser() if args.checkpoint else None
     saved: dict[str, Any] = {}
@@ -511,6 +667,13 @@ def run(args: argparse.Namespace) -> int:
     el = time.time() - t_start
     logger.info("done: %s", snap)
     logger.info("elapsed %.1f min (%.2f h)", el / 60, el / 3600)
+    if snap["written"] and common.embed_parts() > 1:
+        # A row whose vector was written has a new stamp, and the later
+        # windows of a long row count only under the row's stamp.
+        logger.info(
+            "%d row(s) were rewritten: run --mode parts to embed the later windows of the long ones again",
+            snap["written"],
+        )
     return 1 if snap["failed"] else 0
 
 
@@ -524,7 +687,19 @@ def main() -> None:
         help=f"memory table (default: HERMES_ORACLE_TABLE, else {_DEFAULT_TABLE})",
     )
     p.add_argument(
-        "--mode", choices=("verify", "stale", "reembed", "nulls"), default="verify"
+        "--mode",
+        choices=("verify", "stale", "reembed", "nulls", "parts"),
+        default="verify",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="--mode parts: count the rows and windows, write nothing",
+    )
+    p.add_argument(
+        "--rewrite",
+        action="store_true",
+        help="--mode parts: also embed the rows whose windows are current",
     )
     p.add_argument(
         "--onnx-model",

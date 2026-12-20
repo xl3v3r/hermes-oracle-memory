@@ -161,10 +161,25 @@ class TestProviderLive(unittest.TestCase):
                 mid = added.get("memory_id")
                 self.assertTrue(mid, added)
                 note = added.get(plugin._EMBED_WINDOW_FIELD)
-                self.assertTrue(note, added)
-                self.assertIn(str(len(text)), note)
-                self.assertIn(str(len(text) - window), note)
-                self.assertIn("found by text search", note)
+                windows = provider._parts_windows()
+                if windows > 1:
+                    # #11: the windows after the first are embedded too, so
+                    # this fact has nothing a vector does not cover.
+                    self.assertIsNone(note, added)
+                    with provider._pool.acquire() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {provider._parts_table()} WHERE memory_id = :mid",  # nosec B608
+                            {"mid": mid},
+                        )
+                        self.assertEqual(
+                            cur.fetchone()[0],
+                            len(plugin._part_starts(len(text), windows)),
+                        )
+                else:
+                    self.assertTrue(note, added)
+                    self.assertIn(str(len(text)), note)
+                    self.assertIn(str(len(text) - window), note)
+                    self.assertIn("found by text search", note)
                 table = provider._table
                 with provider._pool.acquire() as conn, conn.cursor() as cur:
                     # Stored whole: the full length is there and the term past
@@ -610,6 +625,18 @@ class TestProviderLive(unittest.TestCase):
                     left = self._session_rows(provider, session_id, delete=True)
                     provider.shutdown()
                     self.assertEqual(left, [])
+
+    @staticmethod
+    def _drop_side_tables(plugin, cur, table):
+        """The parts and trash tables a provider created beside a table a
+        test made for itself (#11). They hold no key into it, so the table
+        itself drops as before."""
+        for suffix in (plugin._PARTS_SUFFIX, plugin._TRASH_SUFFIX):
+            try:
+                cur.execute(f"DROP TABLE {table}{suffix} PURGE")
+            except Exception as e:
+                if "ORA-00942" not in str(e):
+                    raise
 
     def _session_rows(self, provider, session_id, delete=False):
         with provider._pool.acquire() as conn, conn.cursor() as cur:
@@ -1252,6 +1279,7 @@ class TestProviderLive(unittest.TestCase):
             if created:
                 with admin.cursor() as cur:
                     cur.execute(f"DROP TABLE {table} PURGE")
+                    self._drop_side_tables(plugin, cur, table)
             admin.close()
 
     def _search_reply(self, provider, query, mode, session_id):
@@ -2394,7 +2422,22 @@ class TestProviderLive(unittest.TestCase):
                         f'<instruction id="{late}">{tagged_later[1]}</instruction>',
                     ],
                 )
-                self.assertEqual(last_line(operator), plugin._standing_more(2))
+                # #11: two rows are left out, so the line points to the index
+                # that follows it, and the index names them by id.
+                lines = operator.system_prompt_block().splitlines()
+                at = lines.index(plugin._standing_more(2, indexed=True))
+                self.assertEqual(
+                    (lines[at + 1], lines[at + 2], last_line(operator)),
+                    (
+                        plugin._STANDING_INDEX_INTRO,
+                        plugin._STANDING_INDEX_OPEN,
+                        plugin._STANDING_INDEX_CLOSE,
+                    ),
+                )
+                index = "\n".join(lines[at + 3 : -1])
+                for left_out in (medium, long):
+                    self.assertIn(left_out, index)
+                self.assertIn(f"rule: {marker}", index)
                 # Every row of the user is shown: no line after it.
                 self.assertEqual(
                     section(user),
@@ -2407,15 +2450,75 @@ class TestProviderLive(unittest.TestCase):
                     )
                 # The second user's only tagged row is too long: the heading and the line.
                 self.assertEqual(section(other), [])
-                self.assertTrue(
-                    other.system_prompt_block().endswith(
-                        "\n\n"
-                        + plugin._STANDING_HEADING
-                        + "\n"
-                        + plugin._standing_more(1)
-                    ),
-                    other.system_prompt_block()[-400:],
+                self.assertEqual(
+                    other.system_prompt_block()
+                    .split("\n\n" + plugin._STANDING_HEADING + "\n", 1)[1]
+                    .splitlines(),
+                    [
+                        plugin._standing_more(1, indexed=True),
+                        plugin._STANDING_INDEX_INTRO,
+                        plugin._STANDING_INDEX_OPEN,
+                        f"{plugin._STANDING_INDEX_NO_GROUP}: {theirs}",
+                        plugin._STANDING_INDEX_CLOSE,
+                    ],
+                    other.system_prompt_block()[-600:],
                 )
+
+                # #11: a row keeps its scope through a delete and a restore,
+                # whoever does them. The session without scoping deletes the
+                # second user's row and restores it: it comes back as that
+                # user's, and no other user reads it.
+                held = theirs  # an id the provider made is held as it is
+                scope_of = (
+                    f"SELECT scope_id FROM {table} WHERE memory_id = :m"  # nosec B608
+                )
+                self.assertEqual(
+                    tool(unscoped, "oracle_delete", memory_id=held)["restorable_days"],
+                    30,
+                )
+                self.assertEqual(
+                    tool(other, "oracle_get", memory_id=theirs)["count"], 0
+                )
+                self.assertEqual(
+                    tool(unscoped, "oracle_delete", memory_id=held, restore=True)[
+                        "result"
+                    ],
+                    "restored",
+                )
+                with admin.cursor() as cur:
+                    cur.execute(scope_of, {"m": held})
+                    self.assertEqual(cur.fetchone()[0], f"u:relay:{marker}-b")
+                self.assertEqual(
+                    tool(other, "oracle_get", memory_id=theirs)["count"], 1
+                )
+                self.assertEqual(tool(user, "oracle_get", memory_id=theirs)["count"], 0)
+                # A user deletes and restores its own row; the operator's row
+                # of the same name is not touched, and the user's trash is its own.
+                tool(user, "oracle_delete", memory_id=f"rule:{marker}")
+                self.assertEqual(
+                    tool(operator, "oracle_get", memory_id=f"rule:{marker}")["count"], 1
+                )
+                self.assertEqual(
+                    tool(other, "oracle_get", memory_id=f"rule:{marker}", deleted=True)[
+                        "count"
+                    ],
+                    0,
+                )
+                self.assertEqual(
+                    tool(user, "oracle_get", memory_id=f"rule:{marker}", deleted=True)[
+                        "count"
+                    ],
+                    1,
+                )
+                self.assertEqual(
+                    tool(
+                        user, "oracle_delete", memory_id=f"rule:{marker}", restore=True
+                    )["result"],
+                    "restored",
+                )
+                with admin.cursor() as cur:
+                    cur.execute(scope_of, {"m": user._store_id(f"rule:{marker}")})
+                    self.assertEqual(cur.fetchone()[0], f"u:relay:{marker}-a")
         finally:
             for provider in providers.values():
                 if provider._pool is not None:
@@ -2435,6 +2538,7 @@ class TestProviderLive(unittest.TestCase):
                     cur.execute(f"SELECT COUNT(*) FROM {table}")  # nosec B608
                     left = cur.fetchone()[0]
                     cur.execute(f"DROP TABLE {table} PURGE")
+                    self._drop_side_tables(plugin, cur, table)
                 cur.execute(
                     "SELECT COUNT(*) FROM user_tables WHERE table_name = :t",
                     {"t": table},
@@ -2732,6 +2836,332 @@ class TestProviderLive(unittest.TestCase):
                     self.assertEqual(left, [])
 
 
+class TestIssue11Live(unittest.TestCase):
+    """#11 on a real database: the trash and restore, supersedes, the
+    unchanged check and append, and a long row in several windows. Every
+    test removes its rows, from the memory table and from the trash."""
+
+    def setUp(self):
+        if os.environ.get("HERMES_ORACLE_LIVE_TESTS") != "1":
+            self.skipTest(_SKIP)
+        from scripts import _common as common
+
+        self.plugin = common.load_plugin()
+        self.marker = uuid.uuid4().hex[:12]
+        self.session_id = f"verify-11-{self.marker}"
+        patcher = patch.object(self.plugin, "get_secret", _env_secret)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.provider = self.plugin.OracleMemoryProvider()
+        self.provider.initialize(self.session_id)
+        self.addCleanup(self._clean_up)
+        self.assertIsNotNone(self.provider._pool, self.provider._init_error)
+
+    def _clean_up(self):
+        p = self.provider
+        if p._pool is None:
+            return
+        with p._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"DELETE FROM {p._table} WHERE session_id = :sid",  # nosec B608
+                {"sid": self.session_id},
+            )
+            if p._trash_state == "ok":
+                cur.execute(
+                    f"DELETE FROM {p._trash_table()} WHERE session_id = :sid "  # nosec B608
+                    "OR deleted_session = :sid",
+                    {"sid": self.session_id},
+                )
+            conn.commit()
+        p.shutdown()
+
+    def _call(self, tool, **args):
+        return json.loads(self.provider.handle_tool_call(tool, args))
+
+    def _sql(self, sql, binds=None, fetch=True):
+        with self.provider._pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(sql, binds or {})
+            rows = cur.fetchall() if fetch else None
+            conn.commit()
+        return rows
+
+    def _parts(self, mid):
+        """(parts that count, parts of an older text) of row *mid*."""
+        p = self.provider
+        return self._sql(
+            f"SELECT NVL(SUM(CASE WHEN m.memory_id IS NOT NULL THEN 1 ELSE 0 END), 0), "  # nosec B608
+            f"NVL(SUM(CASE WHEN m.memory_id IS NULL THEN 1 ELSE 0 END), 0) FROM {p._parts_table()} x "
+            f"LEFT JOIN {p._table} m ON m.memory_id = x.memory_id "
+            "AND COALESCE(m.embedding_updated_at, m.created_at) = x.row_stamp "
+            "WHERE x.memory_id = :mid",
+            {"mid": mid},
+        )[0]
+
+    def test_a_deleted_row_is_kept_and_comes_back_as_it_was(self):
+        mid = f"verify11:{self.marker}:kept"
+        text = f"The harbor relay {self.marker} is restarted on Sundays."
+        added = self._call(
+            "oracle_add", content=text, memory_id=mid, tags=["verify", "project:harbor"]
+        )
+        self.assertTrue(added.get("confirmed"), added)
+        before = self._call("oracle_get", memory_id=mid)["results"][0]
+
+        deleted = self._call("oracle_delete", memory_id=mid)
+        self.assertEqual(deleted["result"], "deleted")
+        self.assertEqual(deleted["restorable_days"], 30)
+        self.assertEqual(self.provider._trash_state, "ok")
+        self.assertEqual(self._call("oracle_get", memory_id=mid)["count"], 0)
+        found = self._call(
+            "oracle_search", query=text, mode="vector", session_id=self.session_id
+        )
+        self.assertNotIn(mid, [r["memory_id"] for r in found.get("results") or []])
+
+        in_trash = self._call("oracle_get", memory_id=mid, deleted=True)
+        self.assertEqual(in_trash["count"], 1, in_trash)
+        copy = in_trash["results"][0]
+        self.assertEqual(copy["content"], text)
+        self.assertEqual(copy["deleted_by"], self.session_id)
+        self.assertTrue(copy["deleted_at"])
+
+        restored = self._call("oracle_delete", memory_id=mid, restore=True)
+        self.assertEqual(restored, {"result": "restored", "memory_id": mid})
+        after = self._call("oracle_get", memory_id=mid)["results"][0]
+        self.assertEqual(after, before)
+        self.assertEqual(
+            self._call("oracle_get", memory_id=mid, deleted=True)["count"], 0
+        )
+        # its vector came back with it
+        self.assertEqual(
+            self._sql(
+                f"SELECT COUNT(*) FROM {self.provider._table} WHERE memory_id = :m "  # nosec B608
+                "AND embedding IS NOT NULL",
+                {"m": mid},
+            )[0][0],
+            1,
+        )
+
+        # an id that is stored again is not overwritten by a restore
+        self._call("oracle_delete", memory_id=mid)
+        self._call("oracle_add", content="Another fact under the id.", memory_id=mid)
+        refused = self.provider.handle_tool_call(
+            "oracle_delete", {"memory_id": mid, "restore": True}
+        )
+        self.assertIn("is stored again under the same id", refused)
+        self.assertEqual(
+            self._call("oracle_get", memory_id=mid)["results"][0]["content"],
+            "Another fact under the id.",
+        )
+
+    def test_a_staging_row_deleted_with_no_final_row_is_warned_about(self):
+        staged = f"wal_{self.marker}_relay"
+        text = f"The relay {self.marker} is restarted at 03:00."
+        self._call(
+            "oracle_add", content=text, memory_id=staged, tags=["pending", "wal"]
+        )
+        lost = self._call("oracle_delete", memory_id=staged)
+        self.assertIn("no other row holds its text", lost["warning"])
+        self.assertIn(
+            f"oracle_delete(memory_id='{staged}', restore=true)", lost["warning"]
+        )
+        self.assertEqual(
+            self._call("oracle_delete", memory_id=staged, restore=True)["result"],
+            "restored",
+        )
+        # with the final row stored, the staging row goes without a word
+        self._call("oracle_add", content=text, tags=["verify"])
+        done = self._call("oracle_delete", memory_id=staged)
+        self.assertEqual(done["result"], "deleted")
+        self.assertNotIn("warning", done)
+
+    def test_a_purged_session_comes_back_by_session_and_by_who_deleted_it(self):
+        ids = self._call(
+            "oracle_add",
+            facts=[f"Purge fact {self.marker} number {i}." for i in range(3)],
+        )["memory_ids"]
+        count = self._call("oracle_delete", session_id=self.session_id, dry_run=True)[
+            "would_delete"
+        ]
+        self.assertGreaterEqual(count, 3)
+        purged = self._call("oracle_delete", session_id=self.session_id)
+        self.assertEqual(purged["deleted_count"], count)
+        self.assertEqual(purged["restorable_days"], 30)
+        self.assertEqual(self._call("oracle_get", memory_ids=ids)["count"], 0)
+
+        dry = self._call(
+            "oracle_delete", session_id=self.session_id, restore=True, dry_run=True
+        )
+        self.assertEqual(dry, {"result": "dry_run", "would_restore": count})
+        self.assertEqual(self._call("oracle_get", memory_ids=ids)["count"], 0)
+        back = self._call("oracle_delete", session_id=self.session_id, restore=True)
+        self.assertEqual(back, {"result": "restored", "restored_count": count})
+        self.assertEqual(self._call("oracle_get", memory_ids=ids)["count"], 3)
+
+        self._call("oracle_delete", memory_id=ids[0])
+        self._call("oracle_delete", memory_id=ids[1])
+        by = self._call("oracle_delete", deleted_by=self.session_id, restore=True)
+        self.assertEqual(by, {"result": "restored", "restored_count": 2})
+        self.assertEqual(self._call("oracle_get", memory_ids=ids)["count"], 3)
+
+    def test_supersedes_marks_the_older_row_and_recall_leaves_it_out(self):
+        old = self._call(
+            "oracle_add",
+            content=f"The relay {self.marker} restarts on Sundays.",
+            tags=["verify"],
+        )
+        new = self._call(
+            "oracle_add",
+            content=f"The relay {self.marker} restarts nightly at 03:00.",
+            tags=["verify"],
+            supersedes=[old["memory_id"], "fact_that_is_not_there"],
+        )
+        self.assertEqual(new["superseded"], [old["memory_id"]])
+        self.assertEqual(new["supersedes_not_found"], ["fact_that_is_not_there"])
+        row = self._call("oracle_get", memory_id=old["memory_id"])["results"][0]
+        self.assertEqual(row["tags"], ["verify", "superseded"])
+        self.assertEqual(row["superseded_by"], new["memory_id"])
+        self.assertIn("Sundays", row["content"])
+
+    def test_the_unchanged_check_and_append_compare_stamps_in_the_database(self):
+        mid = f"verify11:{self.marker}:handoff"
+        self._call("oracle_add", content="State one.", memory_id=mid)
+        first = self._call("oracle_get", memory_id=mid)["results"][0]["updated_at"]
+        time.sleep(0.05)
+        second = self._call(
+            "oracle_update",
+            memory_id=mid,
+            content="State two.",
+            if_unchanged_since=first,
+        )
+        self.assertEqual(second["result"], "updated", second)
+        self.assertNotEqual(second["updated_at"], first)
+        self.assertEqual(
+            second["updated_at"],
+            self._call("oracle_get", memory_id=mid)["results"][0]["updated_at"],
+        )
+        # the stamp of the first read no longer matches: nothing is written
+        stale = self.provider.handle_tool_call(
+            "oracle_update",
+            {"memory_id": mid, "content": "Lost update.", "if_unchanged_since": first},
+        )
+        self.assertIn("changed since you read it", stale)
+        self.assertEqual(
+            self._call("oracle_get", memory_id=mid)["results"][0]["content"],
+            "State two.",
+        )
+        time.sleep(0.05)
+        appended = self._call("oracle_update", memory_id=mid, append="Step three done.")
+        self.assertEqual(appended["result"], "appended", appended)
+        row = self._call("oracle_get", memory_id=mid)["results"][0]
+        self.assertEqual(row["content"], "State two.\n\nStep three done.")
+        self.assertEqual(appended["chars"], len(row["content"]))
+        self.assertEqual(appended["updated_at"], row["updated_at"])
+        # a tags-only update leaves the stamp, so the check still passes
+        self._call("oracle_update", memory_id=mid, tags=["verify"])
+        again = self._call(
+            "oracle_update",
+            memory_id=mid,
+            append="Step four.",
+            if_unchanged_since=appended["updated_at"],
+        )
+        self.assertEqual(again["result"], "appended", again)
+
+    def test_a_long_row_is_found_by_a_later_window(self):
+        p, plugin = self.provider, self.plugin
+        windows = p._parts_windows()
+        if windows <= 1:
+            self.skipTest(
+                "this database has no parts table (REQUIRE_EXISTING, or embed_parts=1)"
+            )
+        win = plugin._EMBED_TEXT_CHARS
+        mid = f"verify11:{self.marker}:long"
+        # surrogate pairs across a window boundary: the cut is made in Python
+        text = (
+            ("harbor relay notes. " * (win // 20))
+            + ("\U0001f6a2" * 40)
+            + (" tide table entry." * (win // 9))
+        )
+        expected = len(plugin._part_starts(len(text), windows))
+        self.assertGreaterEqual(expected, 2)
+        added = self._call("oracle_add", content=text, memory_id=mid, tags=["verify"])
+        self.assertNotIn(plugin._EMBED_WINDOW_FIELD, added)
+        self.assertEqual(self._parts(mid), (expected, 0))
+
+        def score():
+            found = self._call(
+                "oracle_search",
+                query="tide table entry",
+                mode="vector",
+                session_id=self.session_id,
+                top_k=5,
+            )
+            hit = [r for r in found.get("results") or [] if r["memory_id"] == mid]
+            self.assertEqual(len(hit), 1, found)  # one row, however many windows match
+            return hit[0]["score"]
+
+        # Move the row's own vector away from every query, leaving its stamp:
+        # the row is then found by its later windows alone.
+        vec = self._sql(
+            f"SELECT embedding FROM {p._table} WHERE memory_id = :m",
+            {"m": mid},  # nosec B608
+        )[0][0]
+        import array
+
+        self._sql(
+            f"UPDATE {p._table} SET embedding = :v WHERE memory_id = :m",  # nosec B608
+            {"v": array.array("f", [-x for x in vec]), "m": mid},
+            fetch=False,
+        )
+        with_parts = score()
+        self.assertEqual(self._parts(mid), (expected, 0))
+        self._sql(
+            f"DELETE FROM {p._parts_table()} WHERE memory_id = :m",
+            {"m": mid},
+            fetch=False,  # nosec B608
+        )
+        without_parts = score()
+        self.assertGreater(with_parts, without_parts)
+
+        # A rewrite by a version that knows no parts moves the stamp: what
+        # parts the row had are read by nobody. This provider writes new ones.
+        self.assertIs(p._write_parts(mid), True)
+        self._sql(
+            f"UPDATE {p._table} SET content = :c, embedding_updated_at = SYSTIMESTAMP "  # nosec B608
+            "WHERE memory_id = :m",
+            {"c": text + " One more line.", "m": mid},
+            fetch=False,
+        )
+        self.assertEqual(self._parts(mid), (0, expected))
+        updated = self._call(
+            "oracle_update", memory_id=mid, content=text + " Rewritten."
+        )
+        self.assertNotIn(plugin._EMBED_WINDOW_FIELD, updated)
+        counted = len(plugin._part_starts(len(text + " Rewritten."), windows))
+        self.assertEqual(self._parts(mid), (counted, 0))
+        self._call("oracle_update", memory_id=mid, tags=["verify", "kept"])
+        self.assertEqual(self._parts(mid), (counted, 0))  # tags do not move the stamp
+
+        # past the cap the reply says how much no vector covers
+        reach = plugin._windows_cover(10**9, windows)
+        capped = self._call("oracle_update", memory_id=mid, content="z" * (reach + 300))
+        self.assertIn(
+            "the last 300 are not covered", capped[plugin._EMBED_WINDOW_FIELD]
+        )
+        self.assertEqual(self._parts(mid), (windows - 1, 0))
+
+        # the parts go with the row, and come back with it
+        self._call("oracle_delete", memory_id=mid)
+        self.assertEqual(self._parts(mid), (0, 0))
+        self._call("oracle_delete", memory_id=mid, restore=True)
+        self.assertEqual(self._parts(mid), (windows - 1, 0))
+
+        # an appended row gets the windows of its new text
+        self._call("oracle_update", memory_id=mid, content=text)
+        grown = self._call("oracle_update", memory_id=mid, append="x" * win)
+        self.assertEqual(
+            self._parts(mid), (len(plugin._part_starts(grown["chars"], windows)), 0)
+        )
+
+
 class TestOperatorScriptsLive(unittest.TestCase):
     """#73: the two scripts an operator runs from a shell, started as an
     operator starts them (a process of their own, the settings in the
@@ -2843,6 +3273,88 @@ class TestOperatorScriptsLive(unittest.TestCase):
                 self._run(
                     home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete"
                 )
+
+    def test_reembed_parts_embeds_the_windows_of_a_row_stored_before(self):
+        """#11: a long row that has no parts -- a row stored before 1.1.501,
+        or rewritten by an older plugin on another host -- gets them from
+        `reembed_embeddings.py --mode parts`. A dry run counts and writes
+        nothing, and a second run finds nothing left to do."""
+        import oracledb
+
+        from scripts import _common as common
+
+        plugin = common.load_plugin()
+        memory_id = f"cli-parts-{uuid.uuid4().hex[:16]}"
+        text = (
+            f"The quay crane {memory_id} log. "
+            + "Bearing inspected and greased. " * 150
+        )
+        expected = len(plugin._part_starts(len(text), plugin._EMBED_PARTS_DEFAULT))
+        self.assertGreaterEqual(expected, 2)
+        table = os.environ.get("HERMES_ORACLE_TABLE") or "HERMES_AGENT_MEMORY"
+        parts_table = f"{table}{plugin._PARTS_SUFFIX}"
+        admin = oracledb.connect(
+            user=os.environ["OCI_DB_USER"],
+            password=os.environ["OCI_DB_PASSWORD"],
+            dsn=os.environ["OCI_DB_DSN"],
+        )
+
+        def parts():
+            with admin.cursor() as cur:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM {parts_table} WHERE memory_id = :m",  # nosec B608
+                    {"m": memory_id},
+                )
+                return cur.fetchone()[0]
+
+        with tempfile.TemporaryDirectory() as home:
+            try:
+                added = self._run(
+                    home, "memory_cli.py", "add", text, "--memory-id", memory_id
+                )
+                self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                self.assertEqual(parts(), expected)  # the provider wrote them
+                with admin.cursor() as cur:  # as a row stored before would be
+                    cur.execute(
+                        f"DELETE FROM {parts_table} WHERE memory_id = :m",  # nosec B608
+                        {"m": memory_id},
+                    )
+                admin.commit()
+
+                dry = self._run(
+                    home, "reembed_embeddings.py", "--mode", "parts", "--dry-run"
+                )
+                self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                self.assertRegex(
+                    dry.stderr, r"parts: [1-9]\d* long row\(s\) to embed in"
+                )
+                self.assertIn("dry run, nothing written", dry.stderr)
+                self.assertEqual(parts(), 0)
+
+                ran = self._run(home, "reembed_embeddings.py", "--mode", "parts")
+                self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+                self.assertRegex(ran.stderr, r"parts: done\. [1-9]\d* row\(s\)")
+                self.assertEqual(parts(), expected)
+
+                again = self._run(home, "reembed_embeddings.py", "--mode", "parts")
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertIn(
+                    "parts: 0 long row(s) to embed in 0 more window(s)", again.stderr
+                )
+
+                audit = self._run(home, "audit_embeddings.py", "--sample", "5")
+                self.assertRegex(
+                    audit.stdout + audit.stderr,
+                    r"rows longer than one embedding window \(\d+ characters\): "
+                    r"[\d,]+ embedded in several windows, 0 by the first alone",
+                )
+            finally:
+                self._run(
+                    home, "memory_cli.py", "get", "--memory-id", memory_id, "--delete"
+                )
+                left = parts()
+                admin.close()
+        self.assertEqual(left, 0)  # the delete took the row's parts along
 
 
 if __name__ == "__main__":

@@ -59,10 +59,14 @@ SETTING_KEYS: dict[str, str] = {
     "HERMES_ORACLE_TABLE": "table",
     "HERMES_ORACLE_ONNX_MODEL": "onnx_model",
     "HERMES_ORACLE_EMBED_TEXT_CHARS": "embed_text_chars",
+    "HERMES_ORACLE_EMBED_PARTS": "embed_parts",
     "HERMES_ORACLE_SCHEMA_POLICY": "schema_policy",
     "HERMES_ORACLE_OPTIONAL_RULES": "optional_rules",
+    "HERMES_ORACLE_STANDING_INDEX_CHARS": "standing_index_chars",
     "HERMES_ORACLE_CAPTURE": "capture",
     "HERMES_ORACLE_ADD_SIMILAR_MIN": "add_similar_min",
+    "HERMES_ORACLE_TRASH_DAYS": "trash_days",
+    "HERMES_ORACLE_RESULT_CHARS": "result_chars",
     "HERMES_ORACLE_SYNC_SKILLS_TOOL": "sync_skills_tool",
     "HERMES_ORACLE_SKILL_FETCH_MAX_CHUNKS": "skill_fetch_max_chunks",
     "HERMES_ORACLE_SCOPE_MODE": "scope_mode",
@@ -71,6 +75,8 @@ SETTING_KEYS: dict[str, str] = {
     "HERMES_ORACLE_NO_MEMORY_PLATFORMS": "no_memory_platforms",
     "HERMES_ORACLE_CRON_UNSCHEDULED_MEMORY": "cron_unscheduled_memory",
     "HERMES_ORACLE_RANKING": "ranking",
+    "HERMES_ORACLE_TOPIC_BOOST": "topic_boost",
+    "HERMES_ORACLE_RECALL_MIN_SCORE": "recall_min_score",
     "HERMES_ORACLE_MIN_CANDIDATE_POOL": "min_candidate_pool",
     "HERMES_ORACLE_MAX_CHUNKS_PER_SKILL": "max_chunks_per_skill",
     "HERMES_ORACLE_RECENCY_FLOOR": "recency_floor",
@@ -200,6 +206,51 @@ def embed_window_chars() -> int:
     if not math.isfinite(value) or value <= 0:
         return 1200
     return int(max(100.0, min(8000.0, value)))
+
+
+def embed_parts() -> int:
+    """How many embedding windows the provider embeds a long row in, the
+    first included (HERMES_ORACLE_EMBED_PARTS, 1-64, default 16), read the
+    way embed_window_chars reads the window. 1: the first window only."""
+    raw = os.environ.get("HERMES_ORACLE_EMBED_PARTS", "").strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        return 16
+    return int(max(1.0, min(64.0, value)))
+
+
+def part_starts(length: int, windows: int, window: int | None = None) -> list[int]:
+    """Where the windows after the first begin in a text of *length*
+    characters, counted from 0: the provider's _part_starts, for a script
+    that must cut the windows the provider cuts. Windows share a tenth of
+    their length, and the last one ends where the text ends."""
+    win = window or embed_window_chars()
+    step = win - win // 10
+    starts: list[int] = []
+    for k in range(1, max(1, int(windows))):
+        if (k - 1) * step + win >= length:
+            break
+        starts.append(min(k * step, length - win))
+    return starts
+
+
+def parts_ddl(table: str) -> str:
+    """CREATE TABLE for the parts of memory table *table*: the provider's
+    _parts_ddl, to the byte (tests/test_issue11.py compares them)."""
+    parts = f"{table}_PARTS"
+    return (
+        f"CREATE TABLE {parts} (\n"
+        "    memory_id VARCHAR2(128) NOT NULL,\n"
+        "    part_index NUMBER(5) NOT NULL,\n"
+        "    embedding VECTOR,\n"
+        "    embedding_model VARCHAR2(64),\n"
+        "    row_stamp TIMESTAMP(6),\n"
+        f"    CONSTRAINT {parts}_PK PRIMARY KEY (memory_id, part_index)\n"
+        ")"
+    )
 
 
 def hermes_home() -> Path:
