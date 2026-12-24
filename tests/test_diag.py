@@ -731,6 +731,13 @@ class TestTheLog(unittest.TestCase):
             log["codes"]["ORA-03113"]["by_day"], {"2026-12-20": 4, "2026-12-21": 10}
         )
 
+    def test_the_readme_names_how_much_of_the_log_is_read(self):
+        # 1.1.502 shipped with "8 MB" here while the script read 24.
+        megabytes, rest = divmod(diag.LOG_BYTES, 1024 * 1024)
+        self.assertEqual(rest, 0)
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"the newest {megabytes} MB of the agent log", readme)
+
 
 class TestHowItIsInstalled(unittest.TestCase):
     def _record(self, record, **manifest):
