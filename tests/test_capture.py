@@ -52,12 +52,16 @@ class TestParse(unittest.TestCase):
     def test_values(self):
         parse = oracle_plugin._parse_capture
         both = frozenset({"turn", "session"})
+        unset = frozenset({"turn", "session", "host_report"})
+        every = frozenset({"turn", "session", "skill_usage", "host_report"})
         cases = {
-            "": both,
-            None: both,
-            "   ": both,
-            "all": frozenset({"turn", "session", "skill_usage"}),
-            "ALL": frozenset({"turn", "session", "skill_usage"}),
+            "": unset,
+            None: unset,
+            "   ": unset,
+            "all": every,
+            "ALL": every,
+            "host_report": frozenset({"host_report"}),
+            "turn,host-report": frozenset({"turn", "host_report"}),
             "none": frozenset(),
             "off": frozenset(),
             "0": frozenset(),
@@ -81,9 +85,9 @@ class TestParse(unittest.TestCase):
 
     def test_setting_is_read_per_profile(self):
         for value, want in (
-            (None, {"turn", "session"}),
+            (None, {"turn", "session", "host_report"}),
             ("none", set()),
-            ("all", {"turn", "session", "skill_usage"}),
+            ("all", {"turn", "session", "skill_usage", "host_report"}),
         ):
             env = {} if value is None else {NAME: value}
             with (
@@ -112,8 +116,11 @@ class TestWhatIsWritten(unittest.TestCase):
             _all_three(_provider({"turn", "session"})),
             [("turn", "turn"), ("session", "session_end")],
         )
+        # The third default kind, host_report, is no row of the memory
+        # table (tests/test_diag.py).
         self.assertEqual(
-            oracle_plugin._parse_capture(""), frozenset({"turn", "session"})
+            oracle_plugin._parse_capture(""),
+            frozenset({"turn", "session", "host_report"}),
         )
 
     def test_nothing(self):

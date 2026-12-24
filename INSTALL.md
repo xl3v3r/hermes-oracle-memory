@@ -297,9 +297,40 @@ A correct answer does not show which store answered: the built-in memory can ans
 python3 scripts/memory_cli.py --env-file <path to the env file> search "preferred deployment target"
 ```
 
+### 6. Export a Diagnostic Report
+
+```bash
+hermes oracle diag                                             # inside Hermes
+python3 scripts/diag.py --env-file "$HERMES_HOME/.env"         # from any shell
+```
+
+Either writes one JSON file under `$HERMES_HOME/oracle-diag/` and prints a summary: the installed version and what it follows, the settings in force, whether the database, the model and the tables are there, and what the log counts. It holds no password, no connection string and no line of a log, so it can be sent as it is; `--public` also leaves out the host name and paths. `hermes oracle diag --fleet` compares the hosts of one database. The README section "Sending a diagnostic report" describes every part.
+
 ---
 
 ## Step 6: Upgrades & Embedding Maintenance
+
+### Following releases
+
+Hermes updates plugins by itself. A gateway checks when it starts and then once a day, and applies what it finds; `hermes plugins auto-update` shows the switch and `hermes plugins auto-update off` turns it off (`plugins.auto_apply`, and `plugins.auto_update_check_hours` for the interval). `hermes plugins check-updates` and `hermes plugins update oracle` do the same by hand. What an install of this plugin follows is decided when it is installed:
+
+| Installed with | Hermes records | The install follows |
+|---|---|---|
+| `hermes plugins install xl3v3r/hermes-oracle-memory` (Step 1) | `pinned: false` and the `update_url` of `plugin.yaml` | the release feed: the one commit that `release-feed.yml` on the public copy's `master` names |
+| the same with `--ref <commit>` | `pinned: true` | nothing. It stays on that commit until it is installed again |
+| a clone or a copy made by hand | nothing | nothing |
+
+`hermes oracle diag` says which of the three a host is (`updates: follows ...`).
+
+- **The feed is the roll-out.** `release-feed.yml` names one release and its commit. It is changed in a merge request of its own, after the release is tagged. A release therefore reaches the hosts when that merge request is merged, not when the release is made: it can run on one host first. A host is moved to exactly the commit the feed names, forward or back. Until the first roll-out the feed names 1.1.501 and no commit, which moves no host.
+- **Holding a host on one commit.** Install with `--ref <commit>`. Hermes skips it at every check (`pinned @ <commit>`).
+- **Moving a pinned host to the feed.** Hermes has no command that unpins, and `install --force` without `--ref` over a pinned install leaves it pinned. `hermes plugins remove oracle` followed by the command of Step 1 does it. `remove` also empties `memory.provider`; `--enable` sets it again. `.env` is not touched. Restart the gateway afterwards. Between the two commands new sessions on that host run without this plugin.
+- **A host has to be on 1.1.502 or later before it can follow.** An older release names no feed, so an install of it records none.
+- **What no unattended update accepts.** A release that adds a tool, a hook, a Python requirement or a host capability; a release whose `min_hermes` is above the host's Hermes; and a plugin folder with local changes. Such a host changes nothing, shows the update as one that needs a review, and waits for `hermes plugins update oracle` at a terminal. The release notes say at their top when a release is of that kind.
+- **A running gateway keeps the code it has loaded.** An update changes the files of the plugin. A process that had loaded the provider before goes on running that code, for sessions that start later too, until it is restarted. `hermes oracle diag --fleet` names the hosts whose files are newer than the code they run.
+- **If a later release names another feed address,** Hermes refuses every update of the install until `hermes plugins trust-update-url oracle` is run on that host. The release notes say so when it happens.
+- **A step in the database is never taken by an update.** A release that needs one names it in its notes and runs correctly on a host that was updated before the step was taken.
+- **What an update does not reach:** the copy of the plugin's page on a machine that runs the desktop app against another host (README, "Memory view").
 
 > **Upgrade note — webhook sessions get no memory.** Hermes treats what a webhook delivers as untrusted third-party content and gives that platform no `memory` toolset. The plugin now follows that: a session of the platforms `webhook` and `msgraph_webhook` (Microsoft Graph change notifications), and any agent such a session starts, gets no recall, no capture of its turns and no `oracle_*` tool that works. Before this change such a session was served like any other. An install that relies on memory in these sessions has to switch it back on in the profile's `.env` and restart Hermes:
 >
@@ -510,6 +541,26 @@ CREATE TABLE HERMES_AGENT_MEMORY_TRASH (
 - **`HERMES_AGENT_MEMORY_TRASH`** holds deleted rows for `HERMES_ORACLE_TRASH_DAYS` days (README, "Deleting and restoring"). Without the setting the provider creates it at the first `oracle_delete`. Without the table a delete is final, as before 1.1.501.
 - Neither holds a foreign key into the memory table, so dropping or truncating the memory table works as before. Drop the two with it.
 - The account needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on both, as on the memory table.
+
+#### The table of the hosts' reports (from 1.1.502)
+
+Not needed to run. It holds the diagnostic report of each host of the database, one row a host (README, "Sending a diagnostic report").
+
+```sql
+CREATE TABLE HERMES_AGENT_MEMORY_HOSTS (
+    host_id VARCHAR2(128) NOT NULL,
+    updated_at TIMESTAMP(6) DEFAULT SYSTIMESTAMP NOT NULL,
+    plugin_version VARCHAR2(64),
+    report CLOB,
+    CONSTRAINT HERMES_AGENT_MEMORY_HOSTS_PK PRIMARY KEY (host_id),
+    CONSTRAINT HERMES_AGENT_MEMORY_HOSTS_JSON CHECK (report IS JSON)
+);
+```
+
+- Without the setting the provider creates it when it stores its first report, and so does `scripts/diag.py --store`. Under `REQUIRE_EXISTING` neither does: the provider says once a day in the log that the table is missing, and the script prints the statement.
+- Without the table nothing else changes: `hermes oracle diag` writes its file, and `--fleet` finds no host.
+- The account needs `SELECT`, `INSERT` and `UPDATE` on it. No statement that reads memory names this table.
+- To have no host write a report by itself, set `HERMES_ORACLE_CAPTURE` to a list without `host_report` (`turn,session`).
 
 #### Text index left `FAILED` by 1.1.1 to 1.1.1.5
 

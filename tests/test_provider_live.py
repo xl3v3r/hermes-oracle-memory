@@ -3173,10 +3173,11 @@ class TestOperatorScriptsLive(unittest.TestCase):
         if os.environ.get("HERMES_ORACLE_LIVE_TESTS") != "1":
             self.skipTest(_SKIP)
 
-    def _run(self, home, script, *args):
+    def _run(self, home, script, *args, extra=None):
         import subprocess
 
         env = dict(os.environ, HERMES_HOME=home, PYTHONDONTWRITEBYTECODE="1")
+        env.update(extra or {})
         proc = subprocess.run(
             [sys.executable, str(self.REPO / "scripts" / script), *args],
             env=env,
@@ -3355,6 +3356,191 @@ class TestOperatorScriptsLive(unittest.TestCase):
                 left = parts()
                 admin.close()
         self.assertEqual(left, 0)  # the delete took the row's parts along
+
+    def _names_nothing_of_the_database(self, proc):
+        text = (proc.stdout + proc.stderr).lower()
+        self.assertNotIn(os.environ["OCI_DB_DSN"].lower(), text)
+        self.assertNotIn(os.environ["OCI_DB_USER"].lower(), text)
+
+    def test_diag_reports_a_real_database_and_names_nothing_of_it(self):
+        """#19: the report against a real database. It reaches it, finds the
+        model, and holds neither the password, the connect string nor the
+        name of the database user."""
+        with tempfile.TemporaryDirectory() as home:
+            proc = self._run(home, "diag.py", "--stdout")
+            self.assertEqual(os.listdir(home), [], "--stdout wrote a file")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self._names_nothing_of_the_database(proc)
+        report = json.loads(proc.stdout)
+        database = report["database"]
+        self.assertTrue(database["reached"], database)
+        self.assertEqual(database["through"], "a connection of the report's own")
+        self.assertIsInstance(database["model"]["dimensions"], int, database["model"])
+        self.assertRegex(database["identity"]["database"], r"^[0-9a-f]{12}$")
+        self.assertEqual(
+            sorted(database["tables"]), ["hosts", "memory", "parts", "trash"]
+        )
+        self.assertEqual(
+            report["settings"]["credentials"]["OCI_DB_PASSWORD"], "set", report
+        )
+        self.assertEqual(report["running"]["provider"], "none")
+
+    def test_diag_keeps_one_row_a_host_and_compares_the_hosts(self):
+        """#19: --store keeps the report as the host's row and replaces it;
+        --fleet reads every host's and names the columns that differ."""
+        from scripts import _common as common
+        import oracledb
+
+        plugin = common.load_plugin()
+        diag = plugin._diag_module()
+        marker = uuid.uuid4().hex[:10]
+        host_a, host_b = f"diag-live-a-{marker}", f"diag-live-b-{marker}"
+        hosts_table = f"{diag._table_name(plugin)}{diag.HOSTS_SUFFIX}"
+
+        def mine():
+            with (
+                oracledb.connect(**common.connect_kwargs()) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    f"SELECT host_id FROM {hosts_table} WHERE host_id IN (:a, :b) "  # nosec B608
+                    "ORDER BY host_id",
+                    {"a": host_a, "b": host_b},
+                )
+                return [row[0] for row in cur.fetchall()]
+
+        with tempfile.TemporaryDirectory() as home:
+            try:
+                for host, window in (
+                    (host_a, "1200"),
+                    (host_a, "3000"),
+                    (host_b, "1200"),
+                ):
+                    stored = self._run(
+                        home,
+                        "diag.py",
+                        "--store",
+                        extra={
+                            "HERMES_HOST_ID": host,
+                            "HERMES_ORACLE_EMBED_TEXT_CHARS": window,
+                        },
+                    )
+                    self.assertEqual(
+                        stored.returncode, 0, stored.stdout + stored.stderr
+                    )
+                    self.assertIn(f"stored: row {host} of ", stored.stdout)
+                    self._names_nothing_of_the_database(stored)
+                self.assertEqual(mine(), [host_a, host_b])  # replaced, not added
+
+                fleet = self._run(home, "diag.py", "--fleet", "--stdout")
+                self.assertEqual(fleet.returncode, 0, fleet.stdout + fleet.stderr)
+                by_host = {e["host_id"]: e for e in json.loads(fleet.stdout)}
+                window = lambda h: by_host[h]["report"]["settings"][
+                    "in_force"
+                ][  # noqa: E731
+                    "embed_window_chars"
+                ]
+                self.assertEqual((window(host_a), window(host_b)), (3000, 1200))
+                self.assertTrue(by_host[host_a]["report"]["database"]["reached"])
+
+                table = self._run(home, "diag.py", "--fleet")
+                self.assertEqual(table.returncode, 0, table.stdout + table.stderr)
+                self.assertRegex(table.stdout, rf"(?m)^{host_a}\s+\d{{4}}-\d\d-\d\dT")
+                self.assertRegex(table.stdout, r"The hosts differ in: .*\bwindow\b")
+            finally:
+                with (
+                    oracledb.connect(**common.connect_kwargs()) as conn,
+                    conn.cursor() as cur,
+                ):
+                    try:
+                        cur.execute(
+                            f"DELETE FROM {hosts_table} WHERE host_id IN (:a, :b)",  # nosec B608
+                            {"a": host_a, "b": host_b},
+                        )
+                        conn.commit()
+                    except Exception as e:
+                        if "ORA-00942" not in str(e):
+                            raise
+        self.assertEqual(mine(), [])
+
+
+class TestHostReportLive(unittest.TestCase):
+    """#19: a provider keeps its host's report current, through its own
+    pool, on a real database."""
+
+    def setUp(self):
+        if os.environ.get("HERMES_ORACLE_LIVE_TESTS") != "1":
+            self.skipTest(_SKIP)
+        from scripts import _common as common
+
+        self.plugin = common.load_plugin()
+        self.diag = self.plugin._diag_module()
+        self.host = f"diag-live-p-{uuid.uuid4().hex[:10]}"
+        for patcher in (
+            patch.object(self.plugin, "get_secret", _env_secret),
+            patch.dict(os.environ, {"HERMES_HOST_ID": self.host}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.provider = self.plugin.OracleMemoryProvider()
+        self.provider.initialize(f"verify-19-{self.host}")
+        self.addCleanup(self._clean_up)
+        self.assertIsNotNone(self.provider._pool, self.provider._init_error)
+
+    def _clean_up(self):
+        p = self.provider
+        if p._pool is None:
+            return
+        with p._pool.acquire() as conn, conn.cursor() as cur:
+            try:
+                cur.execute(
+                    f"DELETE FROM {p._table}{self.diag.HOSTS_SUFFIX} WHERE host_id = :h",  # nosec B608
+                    {"h": self.host},
+                )
+                conn.commit()
+            except Exception as e:
+                if "ORA-00942" not in str(e):
+                    raise
+        p.shutdown()
+
+    def _stored(self):
+        with self.provider._pool.acquire() as conn:
+            return [
+                entry
+                for entry in self.diag.fleet_reports(conn, self.provider._table)
+                if entry["host_id"] == self.host
+            ]
+
+    def test_stored_through_the_providers_pool_then_not_due(self):
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            self.assertEqual(
+                self.diag.refresh(self.plugin, self.provider, home), "stored"
+            )
+            (entry,) = self._stored()
+            report = entry["report"]
+            self.assertEqual(entry["plugin_version"], self.plugin.__version__)
+            self.assertEqual(report["install"]["host_id"], self.host)
+            self.assertEqual(report["database"]["through"], "the provider's pool")
+            self.assertTrue(report["database"]["reached"])
+            self.assertTrue(report["database"]["tables"]["memory"]["exists"])
+            self.assertEqual(report["running"]["provider"], "live")
+            self.assertTrue(report["running"]["pool"])
+            text = json.dumps(report).lower()
+            for name in ("OCI_DB_PASSWORD", "OCI_DB_DSN", "OCI_DB_USER"):
+                self.assertNotIn(os.environ[name].lower(), text, name)
+
+            self.assertEqual(
+                self.diag.refresh(self.plugin, self.provider, home), "not due"
+            )
+            self.assertEqual(len(self._stored()), 1)
+            # The report is no row of the memory table: no tool reads it.
+            got = json.loads(
+                self.provider.handle_tool_call(
+                    "oracle_search", {"query": self.host, "mode": "text"}
+                )
+            )
+            self.assertNotIn(self.host, json.dumps(got.get("results", [])))
 
 
 if __name__ == "__main__":

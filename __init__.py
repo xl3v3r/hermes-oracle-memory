@@ -2383,6 +2383,34 @@ def _sync_skills_module() -> Any:
         return mod
 
 
+_DIAG_MOD_NAME = "hermes_oracle_diag"
+# The host's report in <table>_HOSTS. A process looks whether one is due once
+# for each pool configuration, table and Hermes home, and then again at most
+# this often; what "due" means is the report module's (refresh_due): a day,
+# or another version of the plugin. -inf, not 0.0: time.monotonic() starts
+# near zero on a freshly booted machine.
+_HOST_REPORT_CHECK_SECS = 3600.0
+_DIAG_MODULE: Any = None
+_HOST_REPORT_LOCK = threading.Lock()
+_HOST_REPORT_NEXT: dict[tuple[str, str, str], float] = {}
+
+
+def _diag_module() -> Any:
+    """scripts/diag.py, loaded by file path as the skill sync is
+    (_sync_skills_module says why not by import), and kept by this copy of
+    the provider module. Hermes loads a new copy of the provider after an
+    update of the plugin; that copy loads the file as it is then, and never
+    takes the module an older copy left in sys.modules."""
+    global _DIAG_MODULE
+    with _SYNC_MOD_LOCK:
+        if _DIAG_MODULE is None:
+            path = Path(__file__).resolve().parent / "scripts" / "diag.py"
+            if not path.exists():
+                raise ImportError(f"Cannot find the report script at {path}")
+            _DIAG_MODULE = _load_module_from_path(_DIAG_MOD_NAME, path)
+        return _DIAG_MODULE
+
+
 # Skill names as stored in ids (skill:<host>:<name>:c<N>) and accepted from hooks/tools.
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -3898,8 +3926,14 @@ _APPROX_VECTOR_SEARCH = _as_bool(_setting("HERMES_ORACLE_APPROX_VECTOR_SEARCH"))
 # oracle_get reads them by id, session or tag. They are stored without an
 # embedding (#28): one that no search reads would cost an in-database
 # inference and a vector-index entry per row.
-_CAPTURE_KINDS = ("turn", "session", "skill_usage")
-_CAPTURE_DEFAULT = frozenset({"turn", "session"})
+#
+# host_report is not a row of the memory table: it is this host's diagnostic
+# report (scripts/diag.py), kept as one row of <table>_HOSTS and replaced when
+# it is a day old or the plugin's version changed. It is a write without a
+# tool call all the same, so the setting that names those names it too.
+_CAPTURE_ROW_KINDS = ("turn", "session", "skill_usage")
+_CAPTURE_KINDS = (*_CAPTURE_ROW_KINDS, "host_report")
+_CAPTURE_DEFAULT = frozenset({"turn", "session", "host_report"})
 
 
 def _parse_kinds(
@@ -3930,7 +3964,7 @@ def _parse_kinds(
 
 def _parse_capture(raw: Any) -> frozenset[str]:
     """HERMES_ORACLE_CAPTURE as a set of _CAPTURE_KINDS; unset is turn and
-    session rows."""
+    session rows and the host's report."""
     return _parse_kinds("HERMES_ORACLE_CAPTURE", raw, _CAPTURE_KINDS, _CAPTURE_DEFAULT)
 
 
@@ -5436,6 +5470,7 @@ class OracleMemoryProvider(MemoryProvider):
         self._embed_attempts: dict[str, int] = {}
         self._embed_worker: threading.Thread | None = None
         self._backfill_scan_thread: threading.Thread | None = None
+        self._host_report_thread: threading.Thread | None = None
         self._pool_lock = threading.RLock()
         self._onnx_failed_at: float | None = None
         self._lock = threading.Lock()
@@ -6316,6 +6351,7 @@ class OracleMemoryProvider(MemoryProvider):
                 )
                 old_pool = old_ref = None
             self._start_backfill_scan()
+            self._start_host_report()
         except Exception as e:
             err_msg = str(e)
             if password and password in err_msg:
@@ -8536,6 +8572,50 @@ class OracleMemoryProvider(MemoryProvider):
 
         t = _spawn_thread(_run, name="oracle-backfill-scan")
         self._backfill_scan_thread = t
+        t.start()
+
+    def _start_host_report(self) -> None:
+        """Keep this host's diagnostic report in <table>_HOSTS current, in
+        the background (HERMES_ORACLE_CAPTURE, kind host_report). Primary
+        agents only, never for a user-scoped session (the report is the
+        operator's), and only for a session of Hermes: shutdown() waits for
+        it. Whether one is due is looked up at most once an hour for
+        each pool configuration, table and Hermes home of the process, and
+        the report module decides it (scripts/diag.py, refresh_due): the
+        last one is a day old, or another version of the plugin made it.
+        Never blocks initialize(), and nothing it does can fail a session:
+        what happened is one DEBUG line, or one INFO line when the database
+        would not take the row."""
+        if self._agent_context != "primary" or self._user_scoped():
+            return
+        # A session of Hermes names its platform. A provider that one of the
+        # plugin's scripts started for a single command names none, and
+        # stores no report by itself (scripts/diag.py --store is its way).
+        if not self._platform:
+            return
+        if "host_report" not in self._tune("capture"):
+            return
+        home = self._hermes_home
+        if home is None or not self._pool_fingerprint:
+            return
+        key = (self._pool_fingerprint, self._table.upper(), str(home))
+        now = time.monotonic()
+        with _HOST_REPORT_LOCK:
+            if _HOST_REPORT_NEXT.get(key, float("-inf")) > now:
+                return
+            _HOST_REPORT_NEXT[key] = now + _HOST_REPORT_CHECK_SECS
+        plugin = sys.modules.get(type(self).__module__)
+
+        def _run() -> None:
+            try:
+                done = _diag_module().refresh(plugin, self, home)
+            except Exception as e:
+                done = f"not stored ({type(e).__name__})"
+            level = logging.DEBUG if done in ("stored", "not due") else logging.INFO
+            logger.log(level, "Oracle memory host report: %s", done)
+
+        t = _spawn_thread(_run, name="oracle-host-report")
+        self._host_report_thread = t
         t.start()
 
     def _contains_query(self, query: str) -> str:
@@ -14609,6 +14689,12 @@ class OracleMemoryProvider(MemoryProvider):
         for rt in (self._prefetch_thread, self._backfill_scan_thread):
             if rt and rt.is_alive():
                 rt.join(timeout=3.0)
+        # The host's report reads through the pool and writes one row: it gets
+        # the time a report takes. A process that ends while a thread is
+        # inside the driver can die in it instead of exiting.
+        ht = self._host_report_thread
+        if ht and ht.is_alive():
+            ht.join(timeout=10.0)
         # After the drain: the rows the writers failed on their way out are in
         # the counts this states (#64). Silent at zero, and for counts the end
         # of the session already stated.

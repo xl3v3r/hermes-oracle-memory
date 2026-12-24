@@ -1,0 +1,23 @@
+# The release that installs of this plugin follow.
+#
+# Hermes's plugin updater reads this file from the default branch of the
+# public copy (plugin.yaml, update_url) on every host that installed the
+# plugin without --ref: when a gateway starts and once a day, and for
+# `hermes plugins check-updates` and `hermes plugins update`. A host whose
+# installed commit is not artifacts.git is moved to that commit.
+#
+# So a change of this file is the roll-out of a release. It has a merge
+# request of its own, after the release is tagged:
+#
+#   version: "1.1.502"
+#   min_hermes: ">=0.21.6"
+#   artifacts:
+#     git: "<the 40-character commit of the tag>"
+#   notes_url: "https://github.com/xl3v3r/hermes-oracle-memory/blob/master/RELEASE_NOTES_1.1.502.md"
+#
+# min_hermes is the requires_hermes of that release's plugin.yaml. Every
+# value is in double quotes. Until the first roll-out the file names the
+# release before the feed existed, and no commit: such a feed moves no host.
+# tests/check_release_feed.py holds the rules, and INSTALL.md, "Following
+# releases", has the procedure.
+version: "1.1.501"

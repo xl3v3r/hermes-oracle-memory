@@ -470,6 +470,24 @@ def _plugin_copies():
 
 
 @_pytest.fixture(autouse=True)
+def _no_host_report_on_its_own(monkeypatch):
+    """A provider that starts keeps its host's diagnostic report current on a
+    background thread (HERMES_ORACLE_CAPTURE, kind host_report). In the suite
+    that thread would send statements of its own through the mocked pool of
+    whichever test started a provider, and tests count statements. So no
+    provider starts it here; a test of the feature calls the real method,
+    which stays reachable as `_start_host_report_for_tests`."""
+    for module in _plugin_copies():
+        provider = getattr(module, "OracleMemoryProvider", None)
+        real = getattr(provider, "_start_host_report", None)
+        if provider is None or real is None:
+            continue
+        if not hasattr(provider, "_start_host_report_for_tests"):
+            provider._start_host_report_for_tests = real
+        monkeypatch.setattr(provider, "_start_host_report", lambda self: None)
+
+
+@_pytest.fixture(autouse=True)
 def _no_backlog_outside_tmp(monkeypatch):
     for module in _plugin_copies():
         real = module._backlog_file

@@ -6,7 +6,7 @@
 # GitLab plan here.
 #
 # What runs when:
-#   merge request   lint, version check, unit tests (3 jobs), wheel, and the
+#   merge request   lint, version check, release feed, unit tests (3 jobs), wheel, and the
 #                   database smoke test when a file it exercises changed
 #   master          everything
 #   tag vX.Y.Z      everything; the package job keeps the wheel and the sdist
@@ -71,6 +71,19 @@ version:
       test -f "RELEASE_NOTES_${v}.md"
       if [ -n "$CI_COMMIT_TAG" ]; then test "$CI_COMMIT_TAG" = "v${v}"; fi
       echo "version ${v}: VERSION, plugin.yaml, pyproject.toml, __init__.py and the release notes agree"
+
+# The release feed (release-feed.yml) is what installs without --ref follow:
+# Hermes's updater moves them to the commit it names. That commit is in this
+# branch's history, is the release the feed says, and its manifest names the
+# same update_url. Needs the history, so this job clones all of it; the image
+# is the full one because the slim one has no git.
+feed:
+  stage: lint
+  image: python:3.13
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - python tests/check_release_feed.py --git
 
 # ── unit tests (no database) ────────────────────────────────────────────────
 # HOME is a fresh directory outside the checkout, so nothing can touch a real

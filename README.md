@@ -14,6 +14,8 @@ hermes memory setup              # pick "oracle" from the list
 
 Then restart Hermes, and the gateway if it runs as a service. A running process does not pick up a newly installed dependency.
 
+An install made this way follows the plugin's releases through Hermes's own plugin updater; one made with `--ref <commit>` stays on that commit. [INSTALL.md](INSTALL.md#following-releases) has both.
+
 `--yes-deps` accepts the plugin's Python dependency (`oracledb`) and `--enable` enables the plugin; leave them out to be asked. Hermes installs the dependency into the environment it loads the plugin from. Do not install it with `pip` yourself: `pip` is whatever is first on your `PATH`, which is usually another Python, and the provider then reports "oracledb is not importable in this Hermes process".
 
 If you cloned the repository into the plugins directory instead (`$HERMES_HOME/plugins/oracle`), run `hermes plugins enable oracle`. It provisions the dependency in the same way. Then select the provider and restart:
@@ -67,7 +69,7 @@ Embeddings are computed inside the database, by the ONNX model that `HERMES_ORAC
 | `HERMES_ORACLE_ADD_SIMILAR_MIN` | `0.9` | Vector similarity (0 to 1) from which `oracle_add` reports a stored row as similar to the new fact; `0` turns the lookup off |
 | `HERMES_ORACLE_TRASH_DAYS` | `30` | Days a row that `oracle_delete` removed is kept in `<table>_TRASH` and can be restored. `0` = deletes are final; at most `3650` — see [Deleting and restoring](#deleting-and-restoring) |
 | `HERMES_ORACLE_RESULT_CHARS` | `20000` | Characters of row text one `oracle_get` or `oracle_search` result carries: rows come whole while they fit, the rest are listed by id and first line (`compact`), and one row asked for by its id always comes in full. `0` = no budget; a budget is at least `2000` — see [Result size](#result-size) |
-| `HERMES_ORACLE_CAPTURE` | `turn,session` | Rows the provider writes without a tool call: `turn`, `session`, `skill_usage`, a list of them, `all` or `none` — see [Rows written without a tool call](#rows-written-without-a-tool-call) |
+| `HERMES_ORACLE_CAPTURE` | `turn,session,host_report` | What the provider writes without a tool call: `turn`, `session`, `skill_usage`, `host_report`, a list of them, `all` or `none` — see [Rows written without a tool call](#rows-written-without-a-tool-call) |
 | `HERMES_ORACLE_OPTIONAL_RULES` | - | Memory rules added to the system prompt on request: `oracle_only`, `confidence_tags`, both, `all` or `none` — see [Memory rules in the system prompt](#memory-rules-in-the-system-prompt) |
 | `HERMES_ORACLE_STANDING_INDEX_CHARS` | `6000` | Under `oracle_only`: the most characters the index of the user's standing instructions takes in the system prompt (ids, grouped by the beginning they share). `0` = no index; at most `20000` — see [Standing instructions under `oracle_only`](#standing-instructions-under-oracle_only) |
 | `HERMES_ORACLE_SYNC_SKILLS_TOOL` | - | `1`, `true`, `yes` or `on`: offer the `oracle_sync_skills` tool to this profile's sessions (never to a user-scoped session) |
@@ -123,7 +125,7 @@ The plugin has an options page in Hermes: **Settings → Plugins → oracle** in
 | `schema_policy` | `HERMES_ORACLE_SCHEMA_POLICY` | Schema at start-up | list: `create_missing`, `REQUIRE_EXISTING` | `create_missing` |
 | `optional_rules` | `HERMES_ORACLE_OPTIONAL_RULES` | Optional memory rules | text | - |
 | `standing_index_chars` | `HERMES_ORACLE_STANDING_INDEX_CHARS` | Index of standing instructions (characters) | number | `6000` |
-| `capture` | `HERMES_ORACLE_CAPTURE` | Rows written without a tool call | text | `turn,session` |
+| `capture` | `HERMES_ORACLE_CAPTURE` | Rows written without a tool call | text | `turn,session,host_report` |
 | `add_similar_min` | `HERMES_ORACLE_ADD_SIMILAR_MIN` | Duplicate hint on oracle_add | number | `0.9` |
 | `trash_days` | `HERMES_ORACLE_TRASH_DAYS` | Days a deleted row can be restored | number | `30` |
 | `result_chars` | `HERMES_ORACLE_RESULT_CHARS` | Size of one result (characters) | number | `20000` |
@@ -157,15 +159,16 @@ The plugin has an options page in Hermes: **Settings → Plugins → oracle** in
 
 ### Rows written without a tool call
 
-The provider writes three kinds of rows on its own. `HERMES_ORACLE_CAPTURE` names the kinds a profile wants:
+The provider writes four things on its own. `HERMES_ORACLE_CAPTURE` names the kinds a profile wants:
 
 | Kind | Written | Default |
 |---|---|---|
 | `turn` | after each turn: up to 1,500 characters of the user's message and of the reply (`role='turn'`) | on |
 | `session` | when a session ends: the start of its last four user messages (`role='session'`) | on |
 | `skill_usage` | each time a skill is used or loaded: a `[skill_usage]` line | off |
+| `host_report` | this host's diagnostic report, as its one row of `<table>_HOSTS`: when a provider starts and the stored one is a day old, or was made by another version of the plugin. Not a row of the memory table — see [Sending a diagnostic report](#sending-a-diagnostic-report) | on |
 
-- The value is a list (`turn,session`), `all` or `none`. A name that is not a kind is ignored with a warning in the log.
+- The value is a list (`turn,session`), `all` or `none`. A name that is not a kind is ignored with a warning in the log. A list names everything that is wanted: a profile that sets `turn,session` has no `host_report` until it adds the name.
 - No search and no recall returns these rows. `oracle_get` reads them by `memory_id`, `session_id` or tag.
 - These rows are stored without an embedding: no search reads them, so they cost no in-database inference and no vector-index entry. `scripts/audit_embeddings.py` counts them apart and `scripts/reembed_embeddings.py` leaves them as they are.
 - A user-scoped session writes none of them, whatever the setting.
@@ -486,7 +489,9 @@ The plugin carries a page of its own for the Hermes desktop app and the web app:
 
 **What it does not do.** The page only reads: it has no edit and no delete. It shows shared memory only: on a host that keeps a memory per user (`HERMES_ORACLE_SCOPE_MODE` is `auto` or `required`) it answers that it is not available and reads nothing, because the page has no end user to bind a memory scope to.
 
-**Parts.** `desktop/plugin.js` is the page; Hermes copies it from the installed plugin and lists it under **Capabilities → Plugins**, where it is off until it is switched on. `dashboard/plugin_api.py` serves the page's three read-only routes under `/api/plugins/oracle/` (`/status`, `/graph`, `/row`) while the plugin is enabled, behind the app's sign-in, on the connection pool of the Hermes process. Each statement is bounded (at most 1000 rows), runs serially under the search timeout, and an error is reported to the page by its class and its `ORA-` or `DPY-` code only.
+**Parts.** `desktop/plugin.js` is the page; Hermes copies it from the installed plugin and lists it under **Capabilities → Plugins**, where it is off until it is switched on. `dashboard/plugin_api.py` serves the page's three read-only routes under `/api/plugins/oracle/` (`/status`, `/graph`, `/row`), and beside them `/diag` ([the diagnostic report](#sending-a-diagnostic-report-scriptsdiagpy)), while the plugin is enabled, behind the app's sign-in, on the connection pool of the Hermes process. Each statement is bounded (at most 1000 rows), runs serially under the search timeout, and an error is reported to the page by its class and its `ORA-` or `DPY-` code only.
+
+**A desktop app on another machine.** The desktop app loads plugin pages from the machine it runs on, not from the Hermes it is connected to. Where the app runs on one machine and Hermes on another, the page has to be installed on the app's machine as well (**Capabilities → Plugins → Install from Git** there), and that copy is not moved by an update of the plugin on the Hermes host: install it again when a release changes `desktop/plugin.js`. The diagnostic report of a host compares the page it ships with the copy on that same host only.
 
 ## Tools
 
@@ -663,6 +668,83 @@ The last line is the verdict:
 | `doctor: INCOMPLETE: not checked: …` | 3 | what was checked is fine, and the checks named were not made |
 
 `python3 scripts/doctor.py` with an interpreter that cannot import Hermes still checks the driver, the settings, the connection, the optional rules and the no-memory list. It cannot read the Hermes configuration: it says so, says how to run it so that it can, and ends with `INCOMPLETE` (or `FAILED`), never with `OK`.
+
+### Sending a diagnostic report: `scripts/diag.py`
+
+The doctor says whether one deployment is in order. The report is what a host hands to whoever debugs it: one JSON document about how the plugin is installed, every setting in force, what the database holds, what a running provider counts and what the log says. It is made to be sent.
+
+```bash
+hermes oracle diag                                              # inside Hermes
+python3 scripts/diag.py --env-file <path to your Hermes .env>   # the same, from any shell
+```
+
+| Flag | What it does |
+|---|---|
+| none | writes `<HERMES_HOME>/oracle-diag/<host id>-<UTC time>.json`, readable by its owner only, and prints a summary of some fifteen lines |
+| `--stdout` | prints the report and writes no file |
+| `--public` | leaves out the host name (the host id becomes a hash), the profile name and every path |
+| `--no-database` | does not connect |
+| `--store` | also keeps the report in the database, as this host's row of `<table>_HOSTS` |
+| `--fleet` | reads the stored report of every host of this database and prints one line a host |
+
+**What is in it.**
+
+| Section | Holds |
+|---|---|
+| `install` | the version the process runs and the one on disk, the commit, the number of local changes, what the install follows (a pinned commit, the release feed, a branch head, a hand copy), Hermes, Python, the driver, the OS, the host id, and whether the desktop page of this host is the one the plugin ships |
+| `settings` | every setting with its value and where it comes from (environment, options page, default); the four credentials as `set`, `unset` or `placeholder`; of the connection string its form, its service lane, its retry settings and short hashes; the wallet's files; the values in force |
+| `hermes` | `memory.provider`, the built-in memory switches, plugin isolation, whether unattended updates are on, and what Hermes's last update check said of the plugin |
+| `database` | whether it was reached and in how many seconds, or the error codes; its version; the embedding model (its dimensions, whether the account owns it, whether it accepts one full window of dense text); each of the plugin's tables with its rows by role and kind, with and without an embedding; long rows against the window; missing columns; the indexes and their states |
+| `running` | the counts of a live provider when the report is made inside Hermes (pool, write failures, drops, schema warnings by code); otherwise the store of rows that wait to be written again |
+| `log` | the plugin's lines of the newest 8 MB of `agent.log`, counted: by level, by error code and day, by how a warning begins, and the last `pool ready` |
+
+**What is never in it,** by how it is built and not by a filter over it: a password, a connection string, the name of the database, of its host or of the database user, and any line of a log. A credential is one of three words. A password that is only asterisks, or a `<template>`, is a `placeholder`: that is what a redacting editor leaves in a `.env`, and it reads as "set" to everything else. The names of a connection string are short hashes, the same on every host for the same name, so two reports show whether two hosts use one database without either naming it. An error is its class and its `ORA-`, `DPY-` and `TNS-` codes. A setting's value that is not a number, a switch or a name is `set, not shown`.
+
+**When the database cannot be reached,** the report says so with the codes and writes every other section. A report of its own connection gives up after 8 seconds and does not use the retries of the connection string, which keep a wallet's descriptor trying for a minute. It starts no provider, so it creates nothing: on an empty schema it finds no table and says that.
+
+```text
+plugin: 1.1.502 at 4be8d8334cc7
+updates: follows release feed
+hermes: 1.1.0; python 3.13.5; driver 26.1.0
+host id: host-a
+database settings: user, password and connection string are set
+in force: table HERMES_AGENT_MEMORY, model BGE_BASE_EN_V1_5, window 1200, parts 16, scope off, schema CREATE_MISSING
+capture: host_report, session, turn
+database: reached in 0.4 s, version 23.26.4.1.0, id 5936e4c81077
+model: 768 dimensions; one window of dense text is accepted
+memory table: 19455 rows; 901 longer than the window, 5 with later windows
+side tables: parts there, trash there, hosts there
+rows kept to be written again: 0 waiting, 0 parked
+log 2026-12-10 to 2026-12-24: 412 lines of the plugin, ORA-04036 x91, DPY-4011 x9
+report: /home/hermes/.hermes/oracle-diag/host-a-20261224T174124Z.json
+```
+
+**The hosts of one database.** With `--store` the report is this host's row of `<table>_HOSTS`: one row a host id, replaced each time. A provider keeps that row current by itself: when it starts and the stored report is a day old, or was made by another version of the plugin (`HERMES_ORACLE_CAPTURE`, kind `host_report`, on by default). So on any host of the database, without a shell on the others:
+
+```text
+$ hermes oracle diag --fleet
+host    stored            plugin   on disk  commit        follows        hermes  window  parts  model             scope  schema          table
+host-a  2026-12-24T17:41  1.1.502  1.1.502  4be8d8334cc7  release feed   1.1.0   3000    16     BGE_BASE_EN_V1_5  off    CREATE_MISSING  HERMES_AGENT_MEMORY
+host-b  2026-12-24T09:12  1.1.501  1.1.502  4be8d8334cc7  release feed   0.23.4  1200    16     BGE_BASE_EN_V1_5  off    CREATE_MISSING  HERMES_AGENT_MEMORY
+
+2 host(s). The hosts differ in: plugin, hermes, window.
+Updated on disk, running the older code until the gateway restarts: host-b.
+```
+
+- Hosts on one table must agree on `window`, `parts` and `model`: a vector one host wrote is searched with the settings of the other.
+- `plugin` is the code the host's process runs, `on disk` its files. They differ after an update until that host's gateway restarts.
+- `--fleet --stdout` prints the stored reports whole.
+- No search, no recall and no `oracle_*` tool reads `<table>_HOSTS`. The provider creates it with the first report; under `REQUIRE_EXISTING` it does not, and says once in the log which statement is missing ([INSTALL.md](INSTALL.md#step-7-security--least-privilege-operation) lists it).
+- A provider stores no report for a user-scoped session, for a sub agent, for a single command of one of the plugin's scripts, or where `HERMES_ORACLE_CAPTURE` is a list without `host_report`. The command with `--store` does, on any host.
+- Hosts on another database are not in the table. For them the file is the export.
+
+**Three doors, one report.** `scripts/diag.py` runs anywhere and needs `--env-file` in a shell that does not export the settings. `hermes oracle diag` is offered while `oracle` is the memory provider; Hermes has loaded the profile's `.env` by then. The route `/api/plugins/oracle/diag` (`?database=false` to leave the database out) serves the same report to the app, made in the Hermes process on the provider's own pool. None of them is a tool: no session's prompt grows by it.
+
+| Exit code | |
+|---|---|
+| 0 | the report was made (an unreachable database is a finding of it, not a failure) |
+| 1 | `--store` or `--fleet` could not be done; with `--store` the report is written all the same |
+| 2 | the report could not be made, or `--store` was asked together with `--public` |
 
 ### Rows from a shell: `scripts/memory_cli.py`
 

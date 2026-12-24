@@ -37,6 +37,10 @@ REQUIRED = (
     "dashboard/plugin_api.py",
     "dashboard/memory_view.py",
     "desktop/plugin.js",
+    # the diagnostic report: the provider loads the script at run time, and
+    # Hermes loads cli.py for `hermes oracle diag`
+    "scripts/diag.py",
+    "cli.py",
 )
 
 

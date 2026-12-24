@@ -479,7 +479,70 @@ class TestRoutes(unittest.TestCase):
             sys.modules[self.api._VIEW_MODULE] = self._held
 
     def test_three_routes_and_all_of_them_read(self):
-        self.assertEqual(sorted(self.api.router.routes), ["/graph", "/row", "/status"])
+        # and /diag beside them, which serves the diagnostic report (#19)
+        self.assertEqual(
+            sorted(self.api.router.routes), ["/diag", "/graph", "/row", "/status"]
+        )
+
+    def test_the_report_is_made_on_the_providers_pool(self):
+        provider = MagicMock()
+        module = MagicMock()
+        module.build_report.return_value = {"format": 1}
+        with (
+            patch.object(self.api, "_plugin", return_value=oracle_plugin),
+            patch.object(self.api, "_home", return_value="/h"),
+            patch.object(mv, "provider_for", return_value=provider),
+            patch.object(oracle_plugin, "_diag_module", return_value=module),
+        ):
+            out = self.api.router.routes["/diag"]()
+            self.assertEqual(out, {"available": True, "report": {"format": 1}})
+            module.build_report.assert_called_once_with(
+                oracle_plugin, home="/h", provider=provider, database=True
+            )
+            self.api.router.routes["/diag"](database=False)
+            self.assertFalse(module.build_report.call_args.kwargs["database"])
+
+    def test_the_report_is_made_when_no_provider_can_be_had(self):
+        """A database that cannot be reached is what the report is asked for."""
+        module = MagicMock()
+        module.build_report.return_value = {"format": 1}
+        with (
+            patch.object(self.api, "_plugin", return_value=oracle_plugin),
+            patch.object(self.api, "_home", return_value="/h"),
+            patch.object(mv, "provider_for", side_effect=mv.Unavailable("no pool")),
+            patch.object(oracle_plugin, "_diag_module", return_value=module),
+        ):
+            out = self.api.router.routes["/diag"]()
+        self.assertTrue(out["available"])
+        self.assertIsNone(module.build_report.call_args.kwargs["provider"])
+
+    def test_the_report_is_refused_where_memory_is_kept_per_user(self):
+        module = MagicMock()
+        with (
+            patch.object(self.api, "_plugin", return_value=oracle_plugin),
+            patch.object(mv, "scope_refusal", return_value="per user"),
+            patch.object(oracle_plugin, "_diag_module", return_value=module),
+        ):
+            out = self.api.router.routes["/diag"]()
+        self.assertEqual(out, {"available": False, "reason": "per user"})
+        module.build_report.assert_not_called()
+
+    def test_a_report_that_fails_is_named_and_its_text_is_not_passed_on(self):
+        module = MagicMock()
+        module.build_report.side_effect = RuntimeError(
+            "ORA-12154: cannot resolve db.internal.example"
+        )
+        with (
+            patch.object(self.api, "_plugin", return_value=oracle_plugin),
+            patch.object(self.api, "_home", return_value="/h"),
+            patch.object(mv, "provider_for", return_value=MagicMock()),
+            patch.object(oracle_plugin, "_diag_module", return_value=module),
+            self.assertLogs(self.api.logger, level="WARNING") as logs,
+        ):
+            out = self.api.router.routes["/diag"]()
+        self.assertFalse(out["available"])
+        self.assertIn("RuntimeError ORA-12154", out["reason"])
+        self.assertNotIn("db.internal.example", out["reason"] + "\n".join(logs.output))
 
     def test_the_provider_module_hermes_loaded_is_the_one_used(self):
         self.assertIs(self.api._plugin(), oracle_plugin)
