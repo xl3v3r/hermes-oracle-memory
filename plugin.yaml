@@ -1,9 +1,17 @@
 name: oracle
-version: 1.1.501
+version: 1.1.502
 description: "Oracle AI Database 26ai — vector search (HNSW), Oracle Text, fused hybrid recall, shared cross-server skill corpus, live lifecycle ingest, zombie-safe sync."
 # Oldest Hermes release with every API this plugin imports
 # (agent.memory_provider.RecallStatus, is_trivial_prompt, agent.secret_scope).
 requires_hermes: ">=0.21.6"
+# Where Hermes's plugin updater reads which release an install follows: the
+# feed on the default branch of the public copy (release-feed.yml). Hermes
+# copies this address into its install record, and while a later manifest
+# names another one it refuses every update of that install until somebody
+# runs `hermes plugins trust-update-url`: never change it without a release
+# note that says so. An install made with --ref is pinned and does not follow
+# it. INSTALL.md, "Following releases"; tests/check_release_feed.py.
+update_url: "https://raw.githubusercontent.com/xl3v3r/hermes-oracle-memory/master/release-feed.yml"
 # The tools register() adds to the plugin's own "oracle" toolset, one for each
 # entry of TOOL_SCHEMAS in __init__.py. `hermes plugins validate` refuses a
 # plugin that registers a tool it does not declare here.
@@ -112,9 +120,9 @@ config_schema:
   capture:
     type: str
     env: HERMES_ORACLE_CAPTURE
-    default: "turn,session"
+    default: "turn,session,host_report"
     label: "Rows written without a tool call"
-    description: "Which rows the plugin writes on its own: turn (after each turn), session (when a session ends), skill_usage (each use of a skill). Names separated by commas, all, or none. A user-scoped session writes none of them. Variable: HERMES_ORACLE_CAPTURE."
+    description: "What the plugin writes on its own: turn (after each turn), session (when a session ends), skill_usage (each use of a skill), host_report (this host's diagnostic report, one row of <table>_HOSTS, once a day). Names separated by commas, all, or none. A user-scoped session writes none of them. Variable: HERMES_ORACLE_CAPTURE."
   add_similar_min:
     type: float
     env: HERMES_ORACLE_ADD_SIMILAR_MIN
@@ -291,4 +299,4 @@ config_schema:
     description: "How long an idle session above the pool minimum stays open, 30 to 86400 seconds. Read when a process opens its pool. Variable: HERMES_ORACLE_POOL_IDLE_TIMEOUT."
 
 # Version badge
-# [![Version](https://img.shields.io/badge/version-1.1.501-blue.svg)](https://github.com/xl3v3r/hermes-oracle-memory)
+# [![Version](https://img.shields.io/badge/version-1.1.502-blue.svg)](https://github.com/xl3v3r/hermes-oracle-memory)

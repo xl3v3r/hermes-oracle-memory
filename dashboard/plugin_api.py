@@ -4,6 +4,7 @@
     GET /status          whether the view can be served here, and why not
     GET /graph           nodes and edges (limit, days)
     GET /row?id=...      one fact row with its text
+    GET /diag            this host's diagnostic report (scripts/diag.py)
 
 Every route only reads. The work is in memory_view.py next to this file;
 this module finds the provider module Hermes already loaded, so the view
@@ -131,3 +132,32 @@ def row(id: str = "") -> dict[str, Any]:  # noqa: A002 - the query parameter's n
         return {"found": found is not None, "row": found}
 
     return _answer(work)
+
+
+@router.get("/diag")
+def diag(database: bool = True) -> dict[str, Any]:
+    """This host's diagnostic report, made in this process: on the pool of
+    its provider when there is one, and all the same when there is none, for
+    a database that cannot be reached is what such a report is asked for.
+    Refused, like the view, on a host that keeps a memory per user."""
+    view = _view()
+    try:
+        plugin = _plugin()
+        refusal = view.scope_refusal(plugin)
+        if refusal:
+            return {"available": False, "reason": refusal}
+        home = _home()
+        try:
+            provider = view.provider_for(plugin, home)
+        except view.Unavailable:
+            provider = None
+        report = plugin._diag_module().build_report(
+            plugin, home=home, provider=provider, database=bool(database)
+        )
+        return {"available": True, "report": report}
+    except Exception as exc:
+        logger.warning("diagnostic report: %s", view.error_name(exc))
+        return {
+            "available": False,
+            "reason": f"The report could not be made ({view.error_name(exc)}).",
+        }

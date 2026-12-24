@@ -62,7 +62,7 @@ class TestTheCondition(unittest.TestCase):
         p._agent_context = "primary"
         p._tuning = dict(
             oracle_plugin._read_tuning(use_module_values=True),
-            capture=frozenset(oracle_plugin._CAPTURE_KINDS),
+            capture=frozenset(oracle_plugin._CAPTURE_ROW_KINDS),
         )
         p._queue_background_insert = MagicMock()
         p.sync_turn("what is the schedule of the billing export", "it runs nightly")
@@ -76,7 +76,8 @@ class TestTheCondition(unittest.TestCase):
         )
         p._on_skill_lifecycle_impl(action="used", skill_name="pdf", session_id="sess-1")
         calls = p._queue_background_insert.call_args_list
-        self.assertEqual(len(calls), len(oracle_plugin._CAPTURE_KINDS))
+        # host_report, the fourth kind, is no row of the memory table (#19).
+        self.assertEqual(len(calls), len(oracle_plugin._CAPTURE_ROW_KINDS))
         prefix = "[skill_usage]"
         self.assertEqual(len(prefix), 13)
         self.assertIn(prefix, oracle_plugin._TELEMETRY_PREFIXES)

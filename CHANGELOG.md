@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.502] - 2026-12-24
+
+A diagnostic report that a host can hand over (GitLab #19), and updates through Hermes's own plugin updater (GitLab #20). No tool is added or changed, and no hook. The memory table is not changed; one small table is created beside it.
+
+### Added
+- **`hermes oracle diag` and `scripts/diag.py`: one report about a deployment, made to be sent.** One JSON document: how the plugin is installed and what the install follows, every setting with its value and where it comes from, what the database holds (the model, the tables, rows by role and kind, long rows against the embedding window, index states), what a running provider counts, and the plugin's lines of the agent log, counted. It is written to `<HERMES_HOME>/oracle-diag/` with a summary on the terminal; `--stdout`, `--public` (no host name, no paths) and `--no-database` change that. README, "Sending a diagnostic report".
+- **Nothing secret is in a report, by how it is built.** A credential is `set`, `unset` or `placeholder`; a password that is only asterisks, or a `<template>`, is a placeholder. The names of a connection string are short hashes that are equal on two hosts of one database. An error is its class and its `ORA-`, `DPY-` and `TNS-` codes. No line of a log is copied. A setting's value that is not a number, a switch or a name is said to be set and is not shown.
+- **The report is made when the database cannot be reached,** with the codes in place of the database section. A connection of the report's own gives up after 8 seconds and does not use the retries of the connection string. It starts no provider and creates nothing.
+- **The hosts of one database see each other.** `--store` keeps the report as the host's row of `<table>_HOSTS`, replaced each time; `--fleet` reads every host's and prints one line a host, with the columns in which they differ (version, window, model, scope mode, what the install follows). A provider keeps its host's row current by itself, in the background: when it starts and the stored report is a day old or was made by another version (`HERMES_ORACLE_CAPTURE`, kind `host_report`). No search, recall or tool reads that table.
+- **`cli.py`:** the plugin's first command in the Hermes CLI, offered while `oracle` is the memory provider.
+- **The route `/api/plugins/oracle/diag`** serves the same report to the app, on the provider's own pool.
+- **A release feed for Hermes's plugin updater.** `plugin.yaml` names `update_url`; `release-feed.yml` names the one release, and its commit, that installs without `--ref` are moved to. The feed is changed in a merge request of its own after a release is tagged: merging that is the roll-out. `tests/check_release_feed.py` holds the rules (the commit is in the history, is the release the feed says, and its manifest names the same address and Hermes floor), and a pipeline job runs it on the full history, on GitLab and on the GitHub copy. INSTALL.md, "Following releases".
+- **Docs:** what a pinned host needs once to follow the feed; what no unattended update accepts; that a running gateway keeps the code it loaded until it restarts; that a desktop app on another machine has a copy of the page of its own (README, "Memory view").
+
+### Changed
+- **`HERMES_ORACLE_CAPTURE` has a fourth kind, `host_report`, and it is on while the setting is unset.** A profile that set a list keeps exactly its list: with `turn,session` no report is stored until the name is added. `all` now includes it and `none` excludes it.
+- **An install made without `--ref` follows the release feed** and no longer the head of `master`: it runs the commit a roll-out named, not a merge that no release names yet.
+
 ## [1.1.501] - 2026-12-19
 
 The fifteen findings of a review of eleven working sessions (GitLab #11): deletes that can be undone, one call to store a fact, long rows found by any part, results that fit, and what a session works on ranked first. The memory table is not changed. Two tables are created beside it, `<table>_PARTS` and `<table>_TRASH`; an older version of the plugin on the same table runs as before. The release notes name what to do once after the upgrade.
